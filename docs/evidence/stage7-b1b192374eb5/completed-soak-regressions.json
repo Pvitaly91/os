@@ -1,0 +1,7 @@
+[
+  {
+    "id": "R14-open-close-soak",
+    "status": "PASS",
+    "detail": "100 distinct process/window lifecycles in one boot; all VMM, shared memory, task and allocation teardown assertions passed"
+  }
+]

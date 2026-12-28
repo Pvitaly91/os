@@ -1,0 +1,101 @@
+#include "core/user_policy.hpp"
+#include "core/conio_api.h"
+#include "core/tui_api.h"
+#include "core/user_gdi.h"
+#include "core/user_gui.hpp"
+#include "core/api_error.hpp"
+#include "core/memory_api.h"
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#define CHECK(v) do { if(!(v)){std::fprintf(stderr,"api_contract.cpp:%d %s\n",__LINE__,#v);std::exit(1);} } while(0)
+using namespace os::user;
+using os::module::Id;
+static_assert(offsetof(FileInfo,name)==12 && offsetof(FileInfo,reserved)==778 &&
+    offsetof(PanelRequest,entries)==44 && offsetof(PanelResponse,surfaceToken)==1804 &&
+    offsetof(SurfaceView,address)==4 && offsetof(SurfaceSubmitRequest,x)==16 &&
+    offsetof(DocumentState,cursor)==4736,"fixed critical wire offsets");
+
+namespace {
+static_assert(sizeof(MemoryDetails)==72,"memory diagnostics wire layout");
+struct Entry { const char* name; Call call; uint32_t capability; };
+constexpr Entry entries[]={
+#define OS_SYSCALL(name, number, capability) {#name,Call::name,os::user::capability},
+#include "core/syscalls.def"
+#undef OS_SYSCALL
+};
+uint32_t byte(uint32_t h,uint32_t b){return (h^(b&255))*16777619u;}
+uint32_t word(uint32_t h,uint32_t v){for(unsigned i=0;i<4;++i)h=byte(h,v>>(8*i));return h;}
+// Independent historical ABI 18 baseline. A changed identifier, number or
+// access requirement must be reviewed explicitly rather than silently drifting.
+void numbers(){
+    CHECK(Abi==24 && os::module::Abi==34 && unsigned(Call::Capabilities)==10);
+    uint32_t hash=2166136261u;
+    for(auto e:entries){
+        // DocExecute is an additive extension; the 93 historical entries
+        // must retain their original numbers, names and capabilities.
+        if(e.call==Call::TaskMetadata){CHECK(uint32_t(e.call)==0x404u && e.capability==Tasks);continue;}
+        if(e.call==Call::TaskTerminate || e.call==Call::TaskMonitor){CHECK(uint32_t(e.call)==(e.call==Call::TaskTerminate?0x402u:0x403u) && e.capability==Tasks);continue;}
+        if(e.call==Call::SettingsCatalog || e.call==Call::SettingsLaunch){CHECK(uint32_t(e.call)==(e.call==Call::SettingsCatalog?0xc05u:0xc06u) && e.capability==Basic);continue;}
+        if(e.call==Call::SettingsEmbed || e.call==Call::SettingsHosted || e.call==Call::SettingsSelect){CHECK(uint32_t(e.call)==(e.call==Call::SettingsEmbed?0xc07u:e.call==Call::SettingsHosted?0xc08u:0xc09u) && e.capability==SystemUI);continue;}
+        if(e.call==Call::DocExecute){CHECK(uint32_t(e.call)==0xa10 && e.capability==Documents && requiredCapability(e.call)==Documents);continue;}
+        if(e.call==Call::AssociationRead || e.call==Call::AssociationWrite || e.call==Call::AssociationResolve){CHECK(e.capability==Basic && uint32_t(e.call)==(e.call==Call::AssociationRead?0xc0au:e.call==Call::AssociationWrite?0xc0bu:0xc0cu));continue;}
+        if(e.call==Call::ModalRun || e.call==Call::ModalRead || e.call==Call::ModalReply || e.call==Call::AssociationSet){CHECK(e.capability==Basic && uint32_t(e.call)==(e.call==Call::ModalRun?0x1100u:e.call==Call::ModalRead?0x1101u:e.call==Call::ModalReply?0x1102u:0xc0du));continue;}
+        if(e.call==Call::DocExecutePath){CHECK(uint32_t(e.call)==0xa11 && e.capability==Documents);continue;}
+        if(e.call==Call::FileVersion || e.call==Call::FileReadVersion || e.call==Call::FileSame){
+            CHECK(e.capability==ReadFiles && uint32_t(e.call)==(e.call==Call::FileVersion?0x105u:e.call==Call::FileReadVersion?0x106u:0x107u));continue;
+        }
+        if(e.call==Call::FileWatch){CHECK(uint32_t(e.call)==0x108u && e.capability==ReadFiles);continue;} if(e.call==Call::ApplicationMetadata){CHECK(uint32_t(e.call)==0xc0eu && e.capability==Basic);continue;} if(e.call==Call::FileSaveVersion){CHECK(uint32_t(e.call)==0x115u && e.capability==WriteFiles);continue;}
+        if(e.call==Call::DocBind){CHECK(uint32_t(e.call)==0xa12u && e.capability==Documents);continue;}
+        if(e.call==Call::MemoryDetails){CHECK(uint32_t(e.call)==0xbu && e.capability==Basic);continue;}
+        for(auto p=e.name;*p;++p)hash=byte(hash,*p);hash=byte(hash,0);
+        hash=word(word(hash,uint32_t(e.call)),e.capability);
+        CHECK(requiredCapability(e.call)==e.capability);
+        CHECK(e.capability && !(e.capability&(e.capability-1)));
+    }
+    CHECK(sizeof(entries)/sizeof(entries[0])==118 && hash==0x467275cfu);
+    for(uint32_t n=0;n<=0x1103;++n){
+        uint32_t mask=0;unsigned matches=0;
+        for(auto e:entries)if(uint32_t(e.call)==n){++matches;mask=e.capability;}
+        CHECK(matches<=1 && requiredCapability(Call(n))==mask);
+    }
+    CHECK(!requiredCapability(Call(0xffffffffu)) && !requiredCapability(Call(0x80000000u)));
+}
+void policy(){
+    CHECK(programCapabilities(Id::External,false)==(Basic|ReadFiles|Shared|Windows|Surfaces));
+    CHECK(programCapabilities(Id::Video,true)==0 && programCapabilities(Id::Gdi,false)==0);
+    CHECK(programCapabilities(Id::Home,true)==(Basic|UI|SystemUI|ReadFiles|Tasks));
+    CHECK(programCapabilities(Id::Desktop,true)==(Basic|UI|SystemUI|Surfaces|ReadFiles));
+    CHECK(programCapabilities(Id::Settings,true)==(Basic|UI|SystemUI|Documents|Surfaces));
+    CHECK(programCapabilities(Id::TaskManager,true)==(Basic|UI|SystemUI|Documents|Surfaces|Tasks));
+    CHECK(programCapabilities(Id::MouseConfig,true)==programCapabilities(Id::Settings,true));
+    CHECK(programCapabilities(Id::Home,false)==Basic && programCapabilities(Id::Desktop,false)==Basic);
+    CHECK(programCapabilities(Id::Syscall,true)==ForegroundCaps && programCapabilities(Id::Syscall,false)==Basic);
+    CHECK(programCapabilities(Id::Manager,true)==(Basic|ReadFiles|WriteFiles|Documents|Surfaces));
+    CHECK(programCapabilities(Id::Editor,false)==programCapabilities(Id::Manager,true));
+    CHECK(programCapabilities(Id::Window,false)==(Basic|Windows|Shared|Surfaces));
+    CHECK(programCapabilities(Id::FileInfo,false)==(Basic|ReadFiles));
+    CHECK(programCapabilities(Id::Ipc,false)==(Basic|Ipc|Shared|Sync));
+    CHECK(programCapabilities(Id::Worker,false)==Basic && programCapabilities(Id::Probe,false)==Basic && programCapabilities(Id::Cpu,false)==Basic);
+    const Id services[]={Id::Taskbar,Id::DisplayServer,Id::WindowManager};
+    const uint32_t expected[]={Basic|PanelService|Surfaces,Basic|DisplayService,Basic|WmService};
+    for(unsigned i=0;i<3;++i){
+        auto caps=programCapabilities(services[i],false);
+        CHECK(caps==expected[i] && programCapabilities(services[i],true)==caps);
+        CHECK(!os::module::independentProgram(services[i]) && !os::module::foregroundProgram(services[i]));
+        for(auto e:entries)if(e.capability==Basic){
+            bool safe=e.call==Call::Exit||e.call==Call::Current||e.call==Call::Log||e.call==Call::Version||e.call==Call::Capabilities;
+            CHECK(serviceBasicAllowed(caps,e.call,false)==safe);
+            CHECK(serviceBasicAllowed(caps,e.call,true)==(safe||(i==0&&(e.call==Call::LibraryOpen||e.call==Call::LibraryInfo))));
+        }
+    }
+}
+}
+int main(){
+    numbers();policy();
+    CHECK(failed(OutOfMemory) && failed(WindowLimit) && failed(TaskLimit) && failed(InvalidImage) && !failed(Ok));
+    CHECK(fileError(OutOfMemory)==os::Error::outOfMemory && fileError(BadAddress)==os::Error::invalid);
+    CHECK(fileError(WindowLimit)==os::Error::busy && fileError(NoPeer)==os::Error::notFound);
+    CHECK(apiError(OutOfMemory)!=apiError(WindowLimit) && apiError(WindowLimit)!=apiError(TaskLimit));
+    std::puts("PASS ABI 24: frozen call ids/capabilities, wire layouts and typed API errors");
+}

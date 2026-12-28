@@ -1,0 +1,33 @@
+#pragma once
+#include "core/identity.hpp"
+#include "core/user_calls.hpp"
+
+namespace os::user {
+// Single capability policy for the syscall broker and independent validation.
+// `foreground` is derived from the scheduler, never provided by an application.
+inline uint32_t programCapabilities(module::Id id,bool foreground) {
+    using module::Id;
+    if(module::panelProgram(id))return Basic|PanelService|Surfaces;
+    if(module::displayProgram(id))return Basic|DisplayService;
+    if(module::wmProgram(id))return Basic|WmService;
+    if(foreground && id==Id::Syscall)return ForegroundCaps;
+    if(module::systemProgram(id)) {
+        if(!foreground)return Basic;
+        if(module::settingsClient(id))return Basic|UI|SystemUI|Documents|Surfaces|
+            (id==Id::TaskManager?Tasks:0u)|((id==Id::OtherConfig || id==Id::KeyboardConfig || id==Id::SystemInfo)?Devices:0u);
+        return Basic|UI|SystemUI|(id==Id::Home?ReadFiles|Tasks:Surfaces|ReadFiles);
+    }
+    if(module::documentProgram(id))return Basic|ReadFiles|WriteFiles|Documents|Surfaces;
+    if(id==Id::Ipc)return Basic|Ipc|Shared|Sync;
+    if(module::windowProgram(id))return Basic|Shared|Windows|Surfaces|((id==Id::External || id==Id::Dialog)?ReadFiles:0u);
+    if(id==Id::FileInfo)return Basic|ReadFiles;
+    return module::userProgram(id)?Basic:0;
+}
+// Services cannot block on unrelated calls while holding an IPC snapshot.
+inline bool serviceBasicAllowed(uint32_t caps,Call call,bool activePanelDraw) {
+    if(!(caps&(PanelService|DisplayService|WmService)))return true;
+    return call==Call::Exit || call==Call::Log || call==Call::Current ||
+        call==Call::Version || call==Call::Capabilities ||
+        ((caps&PanelService) && activePanelDraw && (call==Call::LibraryOpen || call==Call::LibraryInfo));
+}
+}

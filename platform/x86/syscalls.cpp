@@ -1,0 +1,673 @@
+#include "core/user_policy.hpp"
+#include "syscalls.hpp"
+#include "window_runtime.hpp"
+#include "document_runtime.hpp"
+#include "task_runtime.hpp"
+#include "physical.hpp"
+#include "virtual.hpp"
+#include "interrupts.hpp"
+#include "ipc_runtime.hpp"
+#include "shared_runtime.hpp"
+#include "sync_runtime.hpp"
+#include "application_runtime.hpp"
+#include "library_runtime.hpp"
+#include "core/user_calls.hpp"
+#include "core/session.hpp"
+#include "apps/desktop.hpp"
+#include "apps/desktop_items.hpp"
+#include "core/associations.hpp"
+#include <string.h>
+
+namespace os::x86 {
+namespace {
+using namespace user;
+static_assert(MaxPath==PathCapacity && MaxName==NameCapacity,"wire name capacities");
+uint32_t code(Error e) { return static_cast<uint32_t>(e); }
+bool span(uint32_t p,uint32_t n,bool write) { return !n || vm::userRange(p,n,write); }
+template<class T> bool request(uint32_t p,T& data) {
+    if (!span(p,sizeof(T),false)) return false;
+    memcpy(&data,reinterpret_cast<const void*>(p),sizeof(T)); return true;
+}
+template<class T> bool output(uint32_t p) { return span(p,sizeof(T),true); }
+template<class T> void put(uint32_t p,const T& data) { memcpy(reinterpret_cast<void*>(p),&data,sizeof(T)); }
+bool string(uint32_t p,char* dest,unsigned limit) {
+    for (unsigned i=0;i<limit;++i) {
+        if (!span(p,1,false)) return false;
+        const char ch=*reinterpret_cast<const char*>(p++);
+        dest[i]=ch;
+        if (!ch) return true;
+    }
+    return false;
+}
+uint32_t path(uint32_t p,Path& result) {
+    char text[MaxPath];
+    if (!string(p,text,sizeof(text))) return BadAddress;
+    return code(Path::parse(text,result));
+}
+FileInfo info(const Entry& e) {
+    FileInfo f{};
+    f.size=e.size;
+    f.flags=(e.directory?Directory:0)|(e.readOnly?ReadOnly:0)|(e.hidden?Hidden:0)|
+            (e.system?System:0)|(e.archive?Archive:0);
+    memcpy(f.name,e.name,strlen(e.name)+1);
+    return f;
+}
+struct ListContext {
+    uint32_t skip,address,capacity,count;
+    bool more;
+};
+bool entry(void* context,const Entry& e) {
+    auto& c=*static_cast<ListContext*>(context);
+    if (c.skip) { --c.skip; return true; }
+    if (c.count==c.capacity) { c.more=true; return false; }
+    put(c.address+c.count*sizeof(FileInfo),info(e));
+    ++c.count;
+    return true;
+}
+uint32_t files(Call call,uint32_t arg,const app::Storage& fs) {
+    switch (call) {
+    case Call::FileMask: return fs.mountedMask();
+    case Call::FileSpace: {
+        SpaceRequest r; if (!request(arg,r) || !output<DiskInfo>(r.out)) return BadAddress;
+        if (r.drive<'A' || r.drive>'Z') return BadArgument;
+        Space native{}; const auto e=fs.space(char(r.drive),native);
+        if (e==Error::ok) {
+            DiskInfo result{}; result.capacity=native.capacity; result.free=native.free;
+            for (unsigned i=0;i<sizeof(result.type)-1 && native.type && native.type[i];++i) result.type[i]=native.type[i];
+            put(r.out,result);
+        }
+        return code(e);
+    }
+    case Call::FileStat: {
+        StatRequest r; if (!request(arg,r) || !output<FileInfo>(r.out)) return BadAddress;
+        Path p; if (auto e=path(r.path,p)) return e;
+        Entry e{}; const auto rc=fs.stat(p,e);
+        if (rc==Error::ok) put(r.out,info(e));
+        return code(rc);
+    }
+    case Call::FileList: {
+        ListRequest r; if (!request(arg,r)) return BadAddress;
+        if (!r.capacity || r.capacity>MaxEntries || r.first>UINT32_MAX-MaxEntries) return BadArgument;
+        if (!span(r.entries,r.capacity*sizeof(FileInfo),true) || !output<ListResult>(r.result)) return BadAddress;
+        Path p; if (auto e=path(r.path,p)) return e;
+        ListContext c{r.first,r.entries,r.capacity,0,false};
+        const auto rc=fs.list(p,entry,&c);
+        put(r.result,ListResult{c.count,c.more?r.first+c.count:Invalid});
+        return code(rc);
+    }
+    case Call::FileRead: {
+        ReadRequest r; if (!request(arg,r)) return BadAddress;
+        if (r.bytes>MaxTransfer) return BadArgument;
+        if (!span(r.buffer,r.bytes,true) || !output<uint32_t>(r.count)) return BadAddress;
+        Path p; if (auto e=path(r.path,p)) return e;
+        size_t done=0;
+        auto e=fs.read(p,reinterpret_cast<void*>(r.buffer),r.bytes,done,(uint64_t(r.offsetHigh)<<32)|r.offsetLow);
+        put(r.count,uint32_t(done)); return code(e);
+    }
+    case Call::FileVersion: {
+        StatRequest r;if(!request(arg,r)||!output<FileVersion>(r.out))return BadAddress;
+        Path p;if(auto e=path(r.path,p))return e;
+        FileVersion v{};auto e=documentVersion(p,v);if(e==Error::ok)put(r.out,v);return code(e);
+    }
+    case Call::FileReadVersion: {
+        ReadVersionRequest r;if(!request(arg,r))return BadAddress;
+        if(r.bytes>vm::HeapEnd-vm::HeapBase)return BadArgument;
+        if(!span(r.buffer,r.bytes,true)||!output<uint32_t>(r.count)||!output<FileVersion>(r.version))return BadAddress;
+        Path p;if(auto e=path(r.path,p))return e;
+        size_t n=0;FileVersion v{};auto e=documentReadVersion(p,reinterpret_cast<void*>(r.buffer),r.bytes,n,v);
+        put(r.count,uint32_t(n));if(e==Error::ok)put(r.version,v);return code(e);
+    }
+    case Call::FileWatch: {
+        FileWatchRequest r;if(!request(arg,r)||!output<FileWatchResult>(r.out))return BadAddress;
+        const bool forever=r.timeout==FileWatchForever;
+        if(!r.mask || (r.mask&~FileWatchDrives) || (!forever && r.timeout>0x7fffffffu))return BadArgument;
+        const uint32_t deadline=timerTicks()+r.timeout;
+        for(;;){
+            const FileWatchResult result{fileRevision(),fileChangesSince(r.since,r.mask)};
+            if(result.changed || !r.timeout){put(r.out,result);return Ok;}
+            if(!forever && uint32_t(timerTicks()-deadline)<0x80000000u){put(r.out,result);return Timeout;}
+            if(!waitFileChange(r.since,r.mask,deadline,forever))return Interrupted;
+        }
+    }
+    case Call::FileSame: {
+        SameFileRequest r;if(!request(arg,r)||!output<uint32_t>(r.out))return BadAddress;
+        Path a,b;if(auto e=path(r.first,a))return e;if(auto e=path(r.second,b))return e;
+        bool same=false;auto e=documentSameFile(a,b,same);if(e==Error::ok)put(r.out,uint32_t(same));return code(e);
+    }
+    case Call::FileSaveVersion: {
+        SaveVersionRequest r;if(!request(arg,r))return BadAddress;
+        if(r.bytes>vm::HeapEnd-vm::HeapBase)return BadArgument;
+        FileVersion expected{},next{};
+        if(!span(r.buffer,r.bytes,false)||!output<FileVersion>(r.next)||
+           (r.expected && !request(r.expected,expected))||(r.primary && !output<uint32_t>(r.primary)))return BadAddress;
+        Path p;if(auto e=path(r.path,p))return e;
+        if(app::systemPath(p))return code(Error::denied);
+        Error primary=Error::ok;
+        auto e=documentSaveVersion(p,reinterpret_cast<const void*>(r.buffer),r.bytes,r.expected?&expected:nullptr,next,&primary);
+        if(e==Error::ok)put(r.next,next);if(r.primary)put(r.primary,code(primary));return code(e);
+    }
+    case Call::FileCreate: case Call::FileSave: {
+        WriteRequest r; if (!request(arg,r)) return BadAddress;
+        if (r.bytes>MaxTransfer) return BadArgument;
+        if (!span(r.buffer,r.bytes,false)) return BadAddress;
+        Path p; if (auto e=path(r.path,p)) return e;
+        if (app::systemPath(p)) return code(Error::denied);
+        auto* data=reinterpret_cast<const void*>(r.buffer);
+                if(r.primary && !output<uint32_t>(r.primary))return BadAddress;
+        Error primary=Error::ok;
+        auto rc=call==Call::FileCreate ? fs.create(p,data,r.bytes) : fs.save(p,data,r.bytes,&primary);
+        if(r.primary)put(r.primary,code(primary));
+        return code(rc);
+    }
+    case Call::FileCopy: {
+        CopyRequest r; if (!request(arg,r)) return BadAddress;
+        if (r.replace>1) return BadArgument;
+        Path a,b; if (auto e=path(r.source,a)) return e;
+        if (auto e=path(r.destination,b)) return e;
+        if (app::systemPath(b)) return code(Error::denied);
+                if(r.primary && !output<uint32_t>(r.primary))return BadAddress;
+        Error primary=Error::ok;
+        runtime.log("DISK COPY START\r\n");
+        auto rc=fs.copy(a,b,r.replace?Replace::yes:Replace::no,&primary);
+        runtime.log(rc==Error::ok?"DISK COPY END OK\r\n":"DISK COPY END ERROR\r\n");
+        if(r.primary)put(r.primary,code(primary));
+        return code(rc);
+    }
+    case Call::FileMkdir: case Call::FileRemove: {
+        Path p; if (auto e=path(arg,p)) return e;
+        if (app::systemPath(p) || p.root()) return code(Error::denied);
+        const auto rc=call==Call::FileMkdir ? fs.mkdir(p) : fs.remove(p);
+        return code(rc);
+    }
+    default: return Invalid;
+    }
+}
+uint32_t ui(Call call,uint32_t arg,const app::Services& api,const app::Session& session,bool shell) {
+    // A projected console may never paint the shared desktop framebuffer.
+    const auto mode=projectedConsole()?::VideoMode{}:session.mode;
+    const auto* d=api.display;
+    switch (call) {
+    case Call::ConsoleField: {
+        FieldRequest r; char text[MaxText];
+        if (!request(arg,r)) return BadAddress;
+        if (r.x<0 || r.x>=80 || r.y<0 || r.y>=25 || r.width<=0 || r.width>80-r.x || r.attr>255) return BadArgument;
+        if (!string(r.text,text,sizeof(text))) return BadAddress;
+        if(!projectedField(r.x,r.y,r.width,r.attr,text))api.conio->field(r.x,r.y,r.width,r.attr,text); return Ok;
+    }
+    case Call::VideoMode:
+        if (!output<::VideoMode>(arg)) return BadAddress;
+        put(arg,mode); return Ok;
+    case Call::VideoFill: {
+        FillRequest r; if (!request(arg,r)) return BadAddress;
+        if (!mode.width || !d->fill) return Unavailable;
+        if (r.x<0 || r.y<0 || r.w<=0 || r.h<=0 || unsigned(r.x)>=mode.width ||
+            unsigned(r.y)>=mode.height || unsigned(r.w)>mode.width-unsigned(r.x) ||
+            unsigned(r.h)>mode.height-unsigned(r.y) || r.rgb>0xffffff) return BadArgument;
+        if(shell && (r.y+r.h>app::desktop::Layout(mode).barY || !systemLegacyDraw()))return Denied; d->fill(r.x,r.y,r.w,r.h,r.rgb); return Ok;
+    }
+    case Call::VideoText: {
+        TextRequest r; char text[MaxText]; if (!request(arg,r)) return BadAddress;
+        if (!mode.width || !d->text) return Unavailable;
+        if (r.x<0 || r.y<0 || unsigned(r.x)>=mode.width || unsigned(r.y)>=mode.height || r.rgb>0xffffff) return BadArgument;
+        if (!string(r.text,text,sizeof(text))) return BadAddress;
+        if(shell && (r.y+10>app::desktop::Layout(mode).barY || !systemLegacyDraw()))return Denied; d->text(r.x,r.y,r.rgb,text); return Ok;
+    }
+    case Call::Present:
+        if (d->present) d->present(); return Ok;
+    case Call::InputEvent: {
+        if (arg && !output<Pointer>(arg)) return BadAddress;
+        Pointer pointer{};
+        const int key=projectedEvent(arg?&pointer:nullptr);
+        if (arg) put(arg,pointer);
+        return uint32_t(key);
+    }
+    default: return Invalid;
+    }
+}
+uint32_t device(Call call,uint32_t arg,const app::Services& api) {
+    switch (call) {
+    case Call::Tone:
+        if (!api.tone) return Unavailable;
+        if (arg && (arg<20 || arg>20000)) return BadArgument;
+        api.tone(arg); return Ok;
+    case Call::Link: return api.link ? uint32_t(api.link()!=0) : Unavailable;
+    case Call::IrqStats: {
+        if (!api.interruptStats) return Unavailable;
+        if (!output<InterruptStats>(arg)) return BadAddress;
+        InterruptStats s{}; api.interruptStats(&s); put(arg,s); return Ok;
+    }
+    default: return Invalid;
+    }
+}
+uint32_t management(Call call,uint32_t arg,module::Id program) {
+    if(call==Call::TaskMetadata){
+        TaskMetadataRequest r{};if(!request(arg,r)||!output<ApplicationMetadataResult>(r.out))return BadAddress;
+        ApplicationMetadataResult meta{};if(!taskMetadata(r.pid,meta))return NoPeer;
+        put(r.out,meta);return Ok;
+    }
+    if(call==Call::TaskTerminate)return program==module::Id::TaskManager?runtime.api.terminate(arg):Denied;
+    if(call==Call::TaskMonitor)return program!=module::Id::TaskManager?Denied:arg>1?BadArgument:runtime.api.monitor(arg!=0)?Ok:Unavailable;
+    if (call==Call::TaskStart) {
+        const auto id=static_cast<module::Id>(arg);
+        if (!module::independentProgram(id)) return BadArgument;
+        return runtime.api.startBackground(id)?Ok:Busy;
+    }
+    TaskListRequest r; if (!request(arg,r)) return BadAddress;
+    if (!r.capacity || r.capacity>app::MaxTasks) return BadArgument;
+    if (!span(r.records,r.capacity*sizeof(TaskRecord),true) || !output<uint32_t>(r.count)) return BadAddress;
+    app::TaskInfo rows[app::MaxTasks]{};
+    if(r.totals && (program!=module::Id::TaskManager || !output<TaskSummary>(r.totals)))return program!=module::Id::TaskManager?Denied:BadAddress;
+    app::TaskTotals totals{};
+    const auto n=r.totals?runtime.api.snapshot(rows,r.capacity,totals):runtime.api.list(rows,r.capacity);
+    const auto count=n<r.capacity?n:r.capacity;
+    for (unsigned i=0;i<count;++i) {
+        const auto& t=rows[i];
+        put(r.records+i*sizeof(TaskRecord),TaskRecord{t.id,t.parent,uint32_t(t.program),uint32_t(t.state),
+            t.privilege,t.background,t.stackBytes,t.dispatches,t.preemptions,
+            program==module::Id::TaskManager?t.addressSpace:0,t.cpuTicks,t.ramKiB,t.flags});
+    }
+    put(r.count,count);if(r.totals)put(r.totals,TaskSummary{totals.ticks,totals.busyTicks,totals.totalKiB,totals.freeKiB});return Ok;
+}
+uint32_t systemUI(Call call,uint32_t arg,const UserContext& ctx) {
+    auto& s=*ctx.session;const auto& a=*ctx.services;const auto& d=*a.display;
+    const bool home=ctx.program==module::Id::Home,shell=ctx.program==module::Id::Desktop;
+    const unsigned count=d.count<SystemModeCount?d.count:SystemModeCount;
+    switch(call) {
+    case Call::SystemState: {
+        if(!output<SystemSnapshot>(arg))return BadAddress;
+        SystemSnapshot r{};
+        r.prefs={s.homeCursor,uint32_t(s.launchModule),s.prefs.accent,s.prefs.pointerSpeed,s.prefs.videoMode,s.prefs.startupGraphics};
+        r.prefsSaveFailed=preferencesSaveFailed();
+        r.caller=uint32_t(s.caller);r.mouse=a.mouse;r.tone=a.tone!=nullptr;r.link=a.link!=nullptr;r.count=count;r.graphics=app::nativeWindow(a,s,ctx.program);
+        r.mode={s.mode.width,s.mode.height,s.mode.format};
+        for(unsigned i=0;i<count;++i)r.modes[i]={d.modes[i].width,d.modes[i].height,d.modes[i].format};
+        if(s.notice)for(unsigned i=0;i+1<sizeof r.notice && s.notice[i];++i)r.notice[i]=s.notice[i];
+        put(arg,r);return Ok;
+    }
+    case Call::SystemUpdate: {
+        SystemPreferences r;if(!request(arg,r))return BadAddress;
+        if(r.accent>2 || r.pointerSpeed<1 || r.pointerSpeed>2 || r.startupGraphics>1 || r.videoMode>=(count?count:1))return BadArgument;
+        if((!home && r.homeCursor!=s.homeCursor) ||
+            ((!home && !shell) && r.launchModule!=uint32_t(s.launchModule)) ||
+            (r.launchModule!=uint32_t(s.launchModule) && r.launchModule!=uint32_t(module::Id::Syscall)) ||
+            ((home || shell) && (r.accent!=s.prefs.accent || r.pointerSpeed!=s.prefs.pointerSpeed || r.startupGraphics!=s.prefs.startupGraphics)) ||
+            (home && r.videoMode!=s.prefs.videoMode))return Denied;
+        if(module::settingsClient(ctx.program)) {
+            // A provider owns only its fields; never commit stale values from another window.
+            auto p=s.prefs;
+            using module::Id;
+            if(ctx.program==Id::DisplayConfig)p.videoMode=r.videoMode;
+            else if(ctx.program==Id::MouseConfig)p.pointerSpeed=r.pointerSpeed;
+            else if(ctx.program==Id::OtherConfig){p.accent=r.accent;p.startupGraphics=r.startupGraphics;}
+            else return Denied;
+            updatePreferences(p);
+            return persistPreferences(p)?Ok:Unavailable;
+        }
+        s.homeCursor=r.homeCursor;s.launchModule=module::Id(r.launchModule);
+        s.prefs={r.accent,r.pointerSpeed,r.videoMode,r.startupGraphics};
+        if(!home && !shell)updatePreferences(s.prefs);
+        return !home && !persistPreferences(s.prefs)?Unavailable:Ok;
+    }
+    case Call::SystemGlyph:
+        return shell?Denied:arg<=0xffff?a.conio->glyph(uint8_t(arg>>8),uint8_t(arg)):BadArgument;
+    case Call::SystemOpen: {
+        if(!home && !shell)return Denied;
+        Path p;if(auto e=path(arg,p))return e;
+        app::Action action=app::Action::Rejected;
+        const auto rc=openDesktopItem(a.fs,s,p,home,action);
+        return rc==Error::ok?app::desktop::OpenResult+uint32_t(action):code(rc);
+    }
+    case Call::SystemPanel: {
+        if(!shell || !s.mode.width || !a.panel)return Denied;
+        SystemPanelRequest r;if(!request(arg,r))return BadAddress;
+        if(!((r.x==-1 && r.y==-1) ||
+           (r.x>=0 && r.y>=0 && unsigned(r.x)<s.mode.width && unsigned(r.y)<s.mode.height)))return BadArgument;
+        if(r.x==-1)desktopSelection(r.selected);
+        app::Bar bar{s.mode,0,s.prefs.accent,r.x,r.y};return uint32_t(a.panel(&a,bar));
+    }
+    default:return Invalid;
+    }
+}
+uint32_t messaging(Call call,uint32_t arg) {
+    switch (call) {
+    case Call::IpcOpen: case Call::IpcFind: {
+        if (!arg) return call==Call::IpcOpen ? ipcOpen(nullptr) : BadAddress;
+        char name[IpcNameBytes];
+        if (!string(arg,name,sizeof(name))) return BadAddress;
+        return call==Call::IpcOpen ? ipcOpen(name) : ipcFind(name);
+    }
+    case Call::IpcSend: {
+        IpcSendRequest r;
+        if (!request(arg,r)) return BadAddress;
+        if (r.bytes>IpcPayload) return BadArgument;
+        if (!span(r.buffer,r.bytes,false)) return BadAddress;
+        uint8_t data[IpcPayload]{};
+        if (r.bytes) memcpy(data,reinterpret_cast<const void*>(r.buffer),r.bytes);
+        return ipcSend(r,data);
+    }
+    case Call::IpcReceive: {
+        IpcReceiveRequest r;
+        if (!request(arg,r) || !output<IpcMessage>(r.out)) return BadAddress;
+        IpcMessage message{};
+        const auto result=ipcReceive(message,r.timeout);
+        // CR3 is restored when the sleeping task resumes. Never retain a
+        // pointer into a different task or consume a message for bad output.
+        if (result==Ok) put(r.out,message);
+        return result;
+    }
+    case Call::IpcClose: return ipcClose();
+    default: return Invalid;
+    }
+}
+uint32_t sharing(Call call,uint32_t arg) {
+    switch (call) {
+    case Call::SharedCreate: return sharedCreate(arg);
+    case Call::SharedGrant: {
+        SharedGrantRequest r;
+        if (!request(arg,r)) return BadAddress;
+        return sharedGrant(r);
+    }
+    case Call::SharedMap: {
+        SharedMapRequest r;
+        if (!request(arg,r) || !output<SharedView>(r.out)) return BadAddress;
+        SharedView view{};
+        const auto rc=sharedMap(r.handle,r.rights,view);
+        if (rc==Ok) put(r.out,view);
+        return rc;
+    }
+    case Call::SharedUnmap: return sharedUnmap(arg);
+    case Call::SharedClose: return sharedClose(arg);
+    case Call::SharedInfo: {
+        SharedInfoRequest r;
+        if (!request(arg,r) || !output<SharedRecord>(r.out)) return BadAddress;
+        SharedRecord record{};
+        const auto rc=sharedInfo(r.handle,record);
+        if (rc==Ok) put(r.out,record);
+        return rc;
+    }
+    default: return Invalid;
+    }
+}
+uint32_t synchronizing(Call call,uint32_t arg) {
+    switch (call) {
+    case Call::SyncCreate: {
+        SyncCreateRequest r; return request(arg,r)?syncCreate(r):BadAddress;
+    }
+    case Call::SyncGrant: {
+        SyncGrantRequest r; return request(arg,r)?syncGrant(r):BadAddress;
+    }
+    case Call::SyncWait: {
+        SyncWaitRequest r; return request(arg,r)?syncWait(r):BadAddress;
+    }
+    case Call::SyncSignal: {
+        SyncSignalRequest r; return request(arg,r)?syncSignal(r):BadAddress;
+    }
+    case Call::SyncReset: return syncReset(arg);
+    case Call::SyncClose: return syncClose(arg);
+    case Call::SyncInfo: {
+        SyncInfoRequest r;
+        if (!request(arg,r) || !output<SyncRecord>(r.out)) return BadAddress;
+        SyncRecord record{};
+        const auto rc=syncInfo(r.handle,record);
+        if (rc==Ok) put(r.out,record);
+        return rc;
+    }
+    default: return Invalid;
+    }
+}
+uint32_t windowCalls(Call call,uint32_t arg,const UserContext& ctx) {
+    switch(call) {
+    case Call::WindowCreate: {
+        WindowCreateRequest r; char title[WindowTitleBytes]; WindowInfo info{};
+        if(!request(arg,r) || !output<WindowInfo>(r.out) || !string(r.title,title,sizeof(title)))return BadAddress;
+        const auto rc=createWindow(*ctx.services,*ctx.session,title,r.width,r.height,info);
+        windowLaunchFailure(rc);
+        if(rc==Ok)put(r.out,info);
+        return rc;
+    }
+    case Call::WindowPresent: {
+        WindowPresentRequest r;
+        return request(arg,r)?presentWindow(*ctx.services,r):BadAddress;
+    }
+    case Call::WindowEvent: {
+        WindowEventRequest r; WindowEvent e{};
+        if(!request(arg,r) || !output<WindowEvent>(r.out))return BadAddress;
+        const auto rc=readWindow(r.handle,r.timeout,e);
+        if(rc==Ok)put(r.out,e);
+        return rc;
+    }
+    case Call::WindowInfo: {
+        WindowInfoRequest r; WindowInfo info{};
+        if(!request(arg,r) || !output<WindowInfo>(r.out))return BadAddress;
+        const auto rc=queryWindow(r.handle,info);
+        if(rc==Ok)put(r.out,info);
+        return rc;
+    }
+    case Call::WindowClose:return closeWindow(*ctx.services,arg);
+    default:return Invalid;
+    }
+}
+uint32_t applicationCalls(Call call,uint32_t arg) {
+    switch (call) {
+    case Call::AppLaunch: {
+        AppLaunchRequest r;
+        if (!request(arg,r)) return BadAddress;
+        if (r.bytes>AppMaxArguments) return BadArgument;
+        if (!span(r.arguments,r.bytes,false)) return BadAddress;
+        return launchApplication(static_cast<module::Id>(r.program),r.flags,reinterpret_cast<const void*>(r.arguments),r.bytes);
+    }
+    case Call::AppInfo: {
+        AppInfoRequest r; if (!request(arg,r) || !output<AppRecord>(r.out)) return BadAddress;
+        AppRecord record{}; const auto rc=applicationInfo(r.pid,record);
+        if (rc==Ok) put(r.out,record); return rc;
+    }
+    case Call::AppArguments: {
+        AppArgumentsRequest r; if (!request(arg,r)) return BadAddress;
+        if (r.capacity>AppMaxArguments) return BadArgument;
+        if (!span(r.buffer,r.capacity,true)) return BadAddress;
+        return applicationArguments(reinterpret_cast<void*>(r.buffer),r.capacity);
+    }
+    case Call::AppWait: {
+        AppWaitRequest r; if (!request(arg,r) || !output<AppRecord>(r.out)) return BadAddress;
+        AppRecord record{}; const auto rc=applicationWait(r,record);
+        if (rc==Ok) put(r.out,record); return rc;
+    }
+    case Call::AppDetach: return applicationDetach(arg);
+    default: return Invalid;
+    }
+}
+}
+namespace {
+uint32_t modalCalls(Call call,uint32_t arg,const UserContext& ctx){
+    using namespace user;
+    if(call==Call::ModalRun){
+        if(!(ctx.caps&Surfaces) || ctx.program==module::Id::Dialog)return Denied;
+        ModalRunRequest r{};if(!request(arg,r)||!span(r.request,sizeof(ModalRequest),false)||!output<ModalResponse>(r.out))return BadAddress;
+        const auto& q=*reinterpret_cast<const ModalRequest*>(r.request);
+        if(q.kind<ModalOpen || q.kind>ModalChooseApplication || q.path[MaxPath-1] || q.name[MaxPath-1] ||
+           q.filter[sizeof q.filter-1] || q.extensions[sizeof q.extensions-1] ||
+           (q.kind==ModalOpenWith && ctx.program!=module::Id::Manager) ||
+           (q.kind==ModalChooseApplication && ctx.program!=module::Id::AssociationConfig))return BadArgument;
+        if(q.kind!=ModalChooseApplication && !(ctx.caps&ReadFiles))return Denied;
+        ModalResponse reply{};const auto rc=runModal(q,reply);if(rc==Ok)put(r.out,reply);return rc;
+    }
+    if(ctx.program!=module::Id::Dialog)return Denied;
+    if(call==Call::ModalRead){
+        if(!output<ModalRequest>(arg))return BadAddress;
+        ModalRequest q{};const auto rc=readModal(q);if(rc==Ok)put(arg,q);return rc;
+    }
+    ModalResponse r{};if(!request(arg,r))return BadAddress;
+    if(r.status< -1 || r.status>3 || r.path[MaxPath-1] || r.option>1)return BadArgument;
+    if(r.status==1){Path p;if(Path::parse(r.path,p)!=Error::ok || p.root())return BadArgument;}
+    return replyModal(r);
+}
+uint32_t associateSelected(uint32_t arg,const UserContext& ctx){
+    using namespace app::associations;
+    if(ctx.program!=module::Id::Manager)return Denied;
+    AssociationSetRequest r{};char name[MaxName],program[TargetSize],key[KeySize];
+    if(!request(arg,r) || !string(r.name,name,sizeof name)||!string(r.program,program,sizeof program))return BadAddress;
+    if(!keyFor(name,key) || !validTarget(program))return BadArgument;
+    Path p;Entry entry{};if(Path::parse(program,p)!=Error::ok || ctx.services->fs.stat(p,entry)!=Error::ok || entry.directory)return NoPeer;
+    const auto& old=associationSnapshot();Catalog catalog;if(!catalog.parse(old.text))return Unavailable;
+    unsigned i=0;for(;i<catalog.count;++i){char k[KeySize],v[TargetSize];catalog.get(old.text,i,k,v);if(app::file_open::same(k,key))break;}
+    AssociationSnapshot next{};next.revision=old.revision;
+    if(!change(old.text,i,key,program,false,next.text))return BadArgument;
+    return saveAssociations(next);
+}
+}
+uint32_t userCall(uint32_t number,uint32_t arg) {
+    using namespace user;
+    UserContext ctx{};
+    if (!userContext(ctx)) return Invalid;
+    const auto call=static_cast<Call>(number);
+    const auto cap=requiredCapability(call);
+    if (!cap) return Invalid;
+    if (!(ctx.caps&cap)) return Denied;
+    // A panel service may only identify itself, report diagnostics, exit,
+    // and exchange its bounded RPC records. It cannot sleep inside a request,
+    // allocate arbitrary memory, load libraries or open unrelated endpoints.
+    if(cap==Basic && !serviceBasicAllowed(ctx.caps,call,(ctx.caps&PanelService) && panelDrawActive()))return Denied;
+    switch (call) {
+    case Call::Exit: userExit(arg);
+    case Call::ModalRun:case Call::ModalRead:case Call::ModalReply:return modalCalls(call,arg,ctx);
+    case Call::AssociationSet:return associateSelected(arg,ctx);
+            case Call::AssociationResolve: {
+        AssociationLookup query{};char name[MaxName];Path target;
+        if(!request(arg,query)||!string(query.name,name,sizeof name)||!output<AssociationTarget>(query.out))return BadAddress;
+        if(!resolveAssociation(name,target))return NoPeer;
+        AssociationTarget result{};memcpy(result.path,target.text(),strlen(target.text())+1);put(query.out,result);return Ok;
+    }
+    case Call::ApplicationMetadata: {
+        ApplicationMetadataRequest r{};if(!request(arg,r)||!output<ApplicationMetadataResult>(r.out))return BadAddress;
+        Path p;if(auto e=path(r.path,p))return e;
+        module::PortableMetadata meta{};
+        storageCall(true);
+        const bool found=app::readApplicationMetadata(ctx.services->fs,p,meta);
+        storageCall(false);
+        if(!found)return NoPeer;
+        ApplicationMetadataResult result{};memcpy(result.name,meta.name,sizeof result.name);result.art=meta.art;
+        put(r.out,result);return Ok;
+    }
+    case Call::AssociationRead:
+        if(!output<AssociationSnapshot>(arg))return BadAddress;
+        put(arg,associationSnapshot());return Ok;
+    case Call::AssociationWrite: {
+        if(ctx.program!=module::Id::AssociationConfig)return Denied;
+        AssociationSnapshot snapshot{};if(!request(arg,snapshot))return BadAddress;
+        return saveAssociations(snapshot);
+    }
+    case Call::SettingsCatalog:
+        if(!output<SettingsCatalog>(arg))return BadAddress;
+        memcpy(reinterpret_cast<void*>(arg),settingsCatalog(),SettingsCatalogCapacity);return Ok;
+    case Call::SettingsLaunch: {
+        Path p;if(auto e=path(arg,p))return e;
+        // The broker, not the aggregator, resolves and authorizes the provider.
+        return launchSettingsProvider(app::file_open::installed(p));
+    }
+    case Call::SettingsEmbed: {
+        SettingsEmbedRequest r{};if(!request(arg,r))return BadAddress;
+        Path p;if(auto e=path(r.path,p))return e;
+        return embedSettingsProvider(app::file_open::installed(p),r.index);
+    }
+    case Call::SettingsHosted:return settingsHosted();
+    case Call::SettingsSelect:return selectSettingsPage(arg);
+    case Call::Current: return currentTask();
+    case Call::Allocate: return reinterpret_cast<uint32_t>(appMemory.allocate(arg));
+    case Call::Release: return appMemory.release(reinterpret_cast<void*>(arg));
+    case Call::Stats:
+        if (!output<MemoryStats>(arg)) return 0;
+        appMemory.stats(reinterpret_cast<MemoryStats*>(arg)); return 1;
+    case Call::MemoryDetails: {
+        if(!output<MemoryDetails>(arg))return BadAddress;
+        MemoryDetails details{};memoryDetails(details);put(arg,details);return Ok;
+    }
+    case Call::Sleep: return userSleep(arg);
+    case Call::Log: {
+        char text[MaxLog]; if (!string(arg,text,sizeof(text))) return 0;
+        runtime.log(text); return 1;
+    }
+    case Call::Ticks: return timerTicks();
+    case Call::StopRequested: return userStopping();
+    case Call::Version: return Abi;
+    case Call::Capabilities: return ctx.caps;
+    case Call::PanelReceive: {
+        if(!output<PanelRequest>(arg))return BadAddress;
+        PanelRequest r{};const auto rc=panelReceive(r);if(rc==Ok)put(arg,r);return rc;
+    }
+    case Call::PanelReply: {
+        PanelResponse r{};if(!request(arg,r))return BadAddress;
+        return panelReply(r);
+    }
+    case Call::DisplayReceive: {
+        if(!output<DisplayRequest>(arg))return BadAddress;
+        DisplayRequest r{};const auto rc=displayReceive(r);if(rc==Ok)put(arg,r);return rc;
+    }
+    case Call::DisplayReply: {
+        DisplayResponse r{};if(!request(arg,r))return BadAddress;
+        return displayReply(r);
+    }
+    case Call::WmReceive: {
+        if(!output<WmRequest>(arg))return BadAddress;
+        WmRequest r{};const auto rc=wmReceive(r);if(rc==Ok)put(arg,r);return rc;
+    }
+    case Call::WmReply: {
+        WmResponse r{};if(!request(arg,r))return BadAddress;return wmReply(r);
+    }
+    case Call::LibraryOpen: case Call::LibraryInfo: {
+        LibraryRequest r;if(!request(arg,r) || !output<LibraryView>(r.out))return BadAddress;
+        LibraryView view{};
+        const auto id=static_cast<module::Id>(r.module); if((ctx.caps&PanelService) && id!=module::Id::Gdi)return Denied;
+        const auto rc=call==Call::LibraryOpen?libraryOpen(id,r.abi,view):libraryInfo(id,r.abi,view);
+        if(rc==Ok)put(r.out,view);
+        return rc;
+    }
+    default: break;
+    }
+    if (cap==Ipc) return messaging(call,arg);
+    if (cap==Shared) return sharing(call,arg);
+    if (cap==Sync) return synchronizing(call,arg);
+    if (cap==Applications || call==Call::AppInfo || call==Call::AppArguments) return applicationCalls(call,arg);
+    if (!ctx.services || !ctx.session) return Unavailable;
+    if(call==Call::FileWatch)return files(call,arg,ctx.services->fs); // no live storage transaction while waiting
+    if (cap==ReadFiles || cap==WriteFiles) {
+        storageCall(true);
+        const auto result=files(call,arg,ctx.services->fs);
+        storageCall(false);
+        return result;
+    }
+    if (cap==Surfaces) {
+        if((ctx.caps&PanelService) && !panelDrawActive())return Denied;
+        if(call==Call::SurfaceFont) {
+            if(!span(arg,SurfaceFontBytes,true))return BadAddress;
+            if(!ctx.services->display->fontRows)return Unavailable;
+            ctx.services->display->fontRows(reinterpret_cast<uint8_t*>(arg));return Ok;
+        }
+        SurfaceAcquireRequest acquire{};SurfaceSubmitRequest submit{};SurfaceReleaseRequest release{};SurfaceView view{};
+        uint32_t window=0,token=0;
+        if(call==Call::SurfaceAcquire){if(!request(arg,acquire)||!output<SurfaceView>(acquire.out))return BadAddress;window=acquire.window;}
+        else if(call==Call::SurfaceSubmit){if(!request(arg,submit))return BadAddress;window=submit.window;}
+        else {if(!request(arg,release))return BadAddress;window=release.window;token=release.token;}
+        const auto rc=(ctx.caps&Documents)?documentSurface(ctx,call,window,token,&submit,&view):
+            module::windowProgram(ctx.program)?windowSurface(*ctx.services,call,window,token,&submit,&view):systemSurfaceCall(ctx,call,window,token,&submit,&view);
+        if(rc==Ok && call==Call::SurfaceAcquire){if(!output<SurfaceView>(acquire.out))return BadAddress;put(acquire.out,view);}
+        return rc;
+    }
+    if (cap==Windows) return windowCalls(call,arg,ctx);
+    if (cap==Documents) return documentCall(call,arg,ctx);
+    if (cap==SystemUI) return systemUI(call,arg,ctx);
+    if (cap==UI) {
+        // The graphical shell is the only system client that paints the full
+        // display. Desktop/Settings have console access, including projection.
+        if(ctx.caps&SystemUI) {
+            const bool shell=ctx.program==module::Id::Desktop;
+
+            if((shell && call==Call::ConsoleField) ||
+               (!shell && (call==Call::VideoFill || call==Call::VideoText || call==Call::Present)) ||
+                 (module::settingsClient(ctx.program) && app::nativeWindow(*ctx.services,*ctx.session,ctx.program) && (call==Call::ConsoleField || call==Call::InputEvent)))return Denied;
+        }
+        return ui(call,arg,*ctx.services,*ctx.session,ctx.program==module::Id::Desktop);
+    }
+    if (cap==Devices) return device(call,arg,*ctx.services);
+    return management(call,arg,ctx.program);
+}
+}

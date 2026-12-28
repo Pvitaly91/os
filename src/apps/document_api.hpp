@@ -1,0 +1,17 @@
+#pragma once
+#include "core/program.hpp"
+#include "core/file_dialog.hpp"
+namespace os::app {
+void runDocument(ProgramMain);
+int chooseFileDialog(GuiWindow&,const user::FileDialogRequest&,user::FileDialogResult&);
+uint32_t executeFile(module::Id);
+uint32_t executePath(const Path&,const Path&);
+uint32_t startDocumentWindowResult();
+bool commitSystemPreferences();
+Error documentVersion(const Path&,FileVersion&);
+Error documentReadVersion(const Path&,void*,size_t,size_t&,FileVersion&);
+Error documentSaveVersion(const Path&,const void*,size_t,const FileVersion*,FileVersion&,Error*);
+Error documentSameFile(const Path&,const Path&,bool&);
+bool bindDocument(const Path&,bool readOnly);
+void runSystem(ProgramMain,module::Id);
+}

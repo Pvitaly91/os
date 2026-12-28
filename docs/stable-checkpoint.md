@@ -12,4 +12,3 @@ This is a tested intermediate development state, not a production-ready OS.
 See [Stage 7 report](stabilization-stage7.md) and the published [test summary](evidence/stage7-b1b192374eb5/complete-suite.csv), [memory teardown](evidence/stage7-b1b192374eb5/memory-teardown.csv), [benchmarks](evidence/stage7-b1b192374eb5/benchmark-comparison.csv), and [tested artifact hashes](evidence/stage7-b1b192374eb5/artifacts.sha256).
 
 The repository includes source, build/test scripts, configuration and required demo assets. Complete raw logs, historical evidence, images of virtual disks and generated binaries stay in the local workspace; references to raw evidence in historical reports may therefore be local-only. The seven Stage 7 audit follow-ups remain open. Physical hardware, ARM and SMP have not been tested.
-
