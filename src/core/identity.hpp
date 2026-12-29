@@ -22,17 +22,20 @@ constexpr Folder location(Id id) {
 }
 // Only these libraries have a user-safe callback ABI and preserved fixups.
 // Stable slots are architecture-local virtual addresses, never caller-supplied.
-constexpr unsigned UserLibraryCount=4;
-constexpr unsigned userLibrarySlot(Id id) {return id==Id::Conio?0u:id==Id::Tui?1u:id==Id::Gdi?2u:id==Id::Gui?3u:UserLibraryCount;}
+constexpr unsigned UserLibraryCount=5;
+constexpr unsigned userLibrarySlot(Id id) {return id==Id::Conio?0u:id==Id::Tui?1u:id==Id::Gdi?2u:id==Id::Gui?3u:id==Id::ClipboardLib?4u:UserLibraryCount;}
 constexpr bool userLibrary(Id id) {return userLibrarySlot(id)<UserLibraryCount;}
 // Independent programs never receive the foreground Session or display pointers.
-inline bool windowProgram(Id id) {return id==Id::Window || id==Id::External || id==Id::Dialog;}
+inline bool windowProgram(Id id) {return id==Id::Window || id==Id::External || id==Id::Dialog || id==Id::TransferManager || id==Id::RecycleBin || id==Id::Search || id==Id::AppManager;}
 inline bool independentProgram(Id id) { return id==Id::Worker || id==Id::Cpu || id==Id::Probe || id==Id::Ipc || id==Id::FileInfo || windowProgram(id); }
 inline bool panelProgram(Id id) { return id==Id::Taskbar; }
 inline bool displayProgram(Id id) { return id==Id::DisplayServer; }
 inline bool wmProgram(Id id) { return id==Id::WindowManager; }
+inline bool clipboardProgram(Id id) { return id==Id::Clipboard; }
+inline bool fileOpsProgram(Id id) { return id==Id::FileOps; }
+inline bool lazyService(Id id) {return clipboardProgram(id) || fileOpsProgram(id);}
 // System service is not a publicly launchable independent application.
-inline bool backgroundProgram(Id id) { return independentProgram(id) || panelProgram(id) || displayProgram(id) || wmProgram(id); }
+inline bool backgroundProgram(Id id) { return independentProgram(id) || panelProgram(id) || displayProgram(id) || wmProgram(id) || lazyService(id); }
 inline bool documentProgram(Id id) {return id==Id::Manager || id==Id::Editor;}
 constexpr bool settingsProvider(Id id) {return location(id)==Folder::SETTINGS;}
 constexpr bool settingsClient(Id id) {return id==Id::Settings || settingsProvider(id);}
@@ -53,6 +56,10 @@ inline constexpr AppMetadata metadata(Id id){
     case Id::KeyboardConfig:return {"Keyboard",KeyboardArt};
     case Id::SystemInfo:return {"System info",InfoArt};
     case Id::OtherConfig:return {"Other",OtherArt};
+    case Id::TransferManager:return {"File transfers",FilesArt};
+    case Id::RecycleBin:return {"Recycle bin",FilesArt};
+    case Id::Search:return {"File search",FilesArt};
+    case Id::AppManager:return {"Applications",SettingsArt};
     case Id::TaskManager:return {"Task manager",TasksArt};
     case Id::AssociationConfig:return {"File types",AssociationArt};
     default:return {nullptr,-1};

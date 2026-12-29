@@ -264,6 +264,9 @@ typedef struct {
 #if FF_FS_CRTIME
 	WORD	crdate;			/* Date of object createion */
 	WORD	crtime;			/* Time of object createion */
+	WORD	acdate;			/* OS extension: last access date */
+	WORD	actime;			/* OS extension: exFAT access time (FAT has date only) */
+	BYTE	actime_valid;
 #endif
 	BYTE	fattrib;		/* Object attribute */
 #if FF_USE_LFN

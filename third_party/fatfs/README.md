@@ -33,3 +33,11 @@
 The local f_stat patch reloads the validated FAT long-name entries before returning FILINFO. It reports the stored name instead of the spelling used in a case-insensitive lookup or an 8.3 alias. exFAT already returns the stored name. Name lookup and name registration are unchanged.
 
 Current ff.c SHA-256: 1E5BE6350EF876C390C72FFC3FEAC34FE822EF23E4CBAB8474FC9DC395FFC210
+
+## OS project patch: file properties timestamps
+
+FF_FS_CRTIME is enabled to expose creation metadata. The local FILINFO extension reads last-access date from FAT and access date/time from exFAT, without updating the filesystem or fabricating missing values. Existing on-disk structures are unchanged. Current source hashes:
+
+- ff.c: 744F8A29385733B3DDB975F4E980129848B9994F739528DC2177010B0EE3204E
+- ff.h: 66CEBF6633568033A04DBEE09A46382869A06776C20E37C09066501856B93462
+- ffconf.h: 1AB78CA3CA24C449766C4691D193318A3CE1A6FF0CD09D125F864D7B04852E22

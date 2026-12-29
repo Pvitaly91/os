@@ -1,4 +1,4 @@
-# Invoked by tools/vm.ps1 -Test in its private disks folder.
+﻿# Invoked by tools/vm.ps1 -Test in its private disks folder.
 $ErrorActionPreference = 'Stop'
 $serialEncoding = [Text.UTF8Encoding]::new($false)
 function Record-Result([string]$message) {
@@ -143,13 +143,13 @@ function Check-Memory([string]$name,[string]$seen,[int]$ramMiB) {
     Record-Result "PASS memory $name / $ramMiB MiB / managed=$total KiB / peak=$peak KiB / all blocks released"
 }
 function Check-Libraries([string]$name,[string]$seen) {
-    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0}; $opened=@{}
+    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0}; $opened=@{}
     foreach($event in ($seen -split '\r?\n')) {
         if($event -match '^LIB MAP pid=(\d+) slot=(\d+) code=(\d+) data=(\d+) ro=(\d+) rw=(\d+) users=(\d+)$') {
             $tid=[long]$Matches[1]; $slot=[int]$Matches[2];$code=[long]$Matches[3];$data=[long]$Matches[4]
             $ro=[long]$Matches[5];$rw=[long]$Matches[6];$users=[int]$Matches[7]
             $key="$slot/$tid"
-            if($slot -notin 0,1,2,3 -or $active.ContainsKey($key) -or
+            if($slot -notin 0,1,2,3,4 -or $active.ContainsKey($key) -or
                $code -lt 1MB -or $data -lt 1MB -or $code%4096 -or $data%4096 -or $ro%4096 -or $rw%4096 -or
                !$ro -or !$rw -or ($data -ge $code -and $data -lt $code+$ro)) {throw "Bad library map / $event"}
             if($loaded.ContainsKey($slot)) {
@@ -186,7 +186,8 @@ function Check-Libraries([string]$name,[string]$seen) {
     }
     if($name -eq 'windows' -and ($peak[0] -lt 3 -or $peak[1] -lt 3 -or $peak[2] -lt 3 -or $peak[3] -lt 3)){throw 'No simultaneous shared document libraries'}
     if($name -eq 'libraries' -and ($peak[0] -lt 2 -or $peak[1] -lt 2 -or $peak[2] -lt 2 -or $peak[3] -lt 2)){throw 'No shared library probe'}
-    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI)\.LIB\r?$'){throw 'GDI or GUI loaded in Ring 0'}
+    if($name -eq 'clipboard-library' -and $peak[4] -lt 2){throw 'No simultaneous Clipboard library users'}
+    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|CLIPBRD)\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
     foreach($m in [regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:SHELL|WINDOW)\.APP\r?$')) {
         $tid=$m.Groups[1].Value
         if(!$opened.ContainsKey("2/$tid")){throw "Graphics client $tid did not load GDI"}
@@ -209,7 +210,7 @@ function Check-Tasks([string]$name,[string]$seen) {
             $tid=[long]$Matches[1]; $dir=[long]$Matches[2]
             if ($dirs.ContainsKey($tid) -or $mapped.ContainsKey($tid) -or $dirs.ContainsValue($dir) -or
                 $dir -lt 1MB -or $dir%4096 -or [long]$Matches[3] -ne 3221225472 -or
-                [long]$Matches[4] -ne 3221295104) { throw "Invalid or shared page directory / $event" }
+                [long]$Matches[4] -ne $(if($hasFileClipboardUI){3221327872}else{3221295104})) { throw "Invalid or shared page directory / $event" }
             $dirs[$tid]=$dir; $mapped[$tid]=$dir
         } elseif ($event -match '^VMM FREE id=(\d+) cr3=(\d+)$') {
             $tid=[long]$Matches[1]; $dir=[long]$Matches[2]
@@ -231,6 +232,10 @@ function Check-Tasks([string]$name,[string]$seen) {
         if($modalIds.ContainsKey($child) -or $child -le $owner){throw 'Invalid modal task link'}
         if($seen -notmatch "(?m)^USER CALL id=$child cpl=3\r?$"){throw 'Modal dialog did not enter Ring 3'}
         $modalIds[$child]=$owner
+    }
+    $appLaunchers=@{}
+    foreach($m in [regex]::Matches($seen,'(?m)^APP LAUNCH pid=(\d+) launcher=(\d+) bytes=\d+ flags=\d+ \S+\r?$')){
+        $appLaunchers[[long]$m.Groups[1].Value]=[long]$m.Groups[2].Value
     }
     $chain=[Collections.Generic.List[object]]::new()
     $live=@{}
@@ -254,8 +259,13 @@ function Check-Tasks([string]$name,[string]$seen) {
             $modal=$modalIds.ContainsKey($tid)
             if($modal -ne ($program -eq 'DIALOG.APP') -or ($modal -and (!$live.ContainsKey($modalIds[$tid]) -or $live[$modalIds[$tid]].State -ne 'running'))){throw 'Invalid modal owner'}
             $panel=$program -in 'TASKBAR.APP','DISPLAY.APP','WINMGR.APP'
-            $bg=$panel -or $win -or $modal -or $program -in 'WORKER.APP','CPU.APP','PROBE.APP','IPC.APP','FILEINFO.APP','WINDOW.APP','USER.APP'
-            if ($pending -or $tid -le $last -or ($bg -and ($parent -or (!$panel -and !$win -and !$modal -and (!$top -or $top.State -ne 'running')))) -or
+            $bg=$panel -or $win -or $modal -or $program -in 'WORKER.APP','CPU.APP','PROBE.APP','IPC.APP','FILEINFO.APP','WINDOW.APP','USER.APP','CLIPBRD.APP','FILEOPS.APP','TRANSFER.APP','RECYCLE.APP','SEARCH.APP','APPMGR.APP'
+            # Independent retained Files windows may outlive the foreground
+            # shell/launcher and lazily start the clipboard service.
+            $menuParent=if($appLaunchers.ContainsKey($tid)){$live[$appLaunchers[$tid]]}else{$null}
+            $menuCaller=$program -in 'USER.APP','SEARCH.APP','APPMGR.APP' -and $menuParent -and $menuParent.State -eq 'running' -and ($menuParent.Program -eq 'APPMGR.APP' -or ($menuParent.Program -eq 'FILES.APP' -and $windowIds.ContainsKey($menuParent.Id)))
+            $managedCaller=$program -eq 'CLIPBRD.APP' -and @($live.Values | Where-Object {$_.Program -eq 'FILES.APP' -and $_.State -eq 'running' -and $windowIds.ContainsKey($_.Id)}).Count -gt 0
+            if ($pending -or $tid -le $last -or ($bg -and ($parent -or (!$panel -and !$win -and !$modal -and !$managedCaller -and !$menuCaller -and (!$top -or $top.State -ne 'running')))) -or
                 (!$bg -and ((!$top -and $parent) -or
                 ($top -and ($parent -ne $top.Id -or $top.State -ne 'waiting'))))) {
                 throw "Invalid task or parent in $name / $event"
@@ -328,7 +338,7 @@ function Check-Tasks([string]$name,[string]$seen) {
     }
     if ($name -eq 'ram-reserve' -and ($editors -ne 5 -or $resumes -ne 4)) { throw "Repeated child test failed" }
     if ($seen -notmatch '(?m)^USER READY GDT TSS INT80 IOPL=0\r?$') { throw 'Missing Ring 3 initialization' }
-    $userStarts=[regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:WORKER|CPU|PROBE|SYSCALL|IPC|FILEINFO|WINDOW|USER)\.APP\r?$')
+    $userStarts=[regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:WORKER|CPU|PROBE|SYSCALL|IPC|FILEINFO|WINDOW|USER|CLIPBRD|FILEOPS|SEARCH|APPMGR)\.APP\r?$')
     $documentStarts=[regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:FILES|EDITOR)\.APP\r?$')
     foreach ($start in $documentStarts) {
         $uid=$start.Groups[1].Value
@@ -432,6 +442,34 @@ function Check-Tasks([string]$name,[string]$seen) {
     foreach ($start in $userStarts) {
         $uid=$start.Groups[1].Value
         if ($seen -notmatch "(?m)^USER CALL id=$uid cpl=3\r?$") { throw "Task $uid did not enter Ring 3" }
+    }
+    if($name -eq 'clipboard'){
+        if([regex]::Matches($seen,'(?m)^CLIP SERVICE EXIT\r?$').Count -ne 1 -or
+           [regex]::Matches($seen,'(?m)^CLIP WRITER PASS\r?$').Count -ne 3 -or
+           [regex]::Matches($seen,'(?m)^CLIP LARGE TRANSFER PASS\r?$').Count -ne 2){
+            throw 'Clipboard service teardown or large transfer regression'
+        }
+        Record-Result 'PASS Clipboard Ring 3 / two owner-exit snapshots, text/GUI transitions, 128 KiB transfers, retained data freed on shutdown'
+    }
+    if($name -eq 'clipboard-library'){
+        if($hasClipboardHistory -and [regex]::Matches($seen,'(?m)^CLIP HISTORY FORMATS PASS\r?$').Count -ne 2){throw 'Clipboard typed data and history regression failed'}
+        foreach($marker in 'CLIP LIB CHECK PASS','CLIP LIB NOTIFY PEER PASS','CLIP LIB FIFO ISOLATION PASS','CLIP LIB LATE REPLY PASS','CLIP LIB LARGE TRANSFER PASS'){
+            if([regex]::Matches($seen,'(?m)^'+[regex]::Escape($marker)+'\r?$').Count -ne 2){throw "Missing $marker"}
+        }
+        if([regex]::Matches($seen,'(?m)^CLIP SERVICE READY\r?$').Count -ne 1 -or
+           [regex]::Matches($seen,'(?m)^CLIP SERVICE EXIT\r?$').Count -ne 1 -or
+           $seen -match 'CLIP LIB .*ERROR'){throw 'Clipboard library service lifecycle failed'}
+        Record-Result 'PASS Clipboard.lib / isolated full IPC FIFO, concurrent Ring 3 clients, change notification, stale snapshots, timeout and late reply cleanup'
+    }
+    if($name -eq 'fileops'){
+        foreach($marker in 'FILEOPS CHECK PASS','FILEOPS PARALLEL JOBS PASS','FILEOPS CANCEL PASS','FILEOPS CONFLICT PASS','FILEOPS CLIPBOARD PASTE PASS'){
+            if([regex]::Matches($seen,'(?m)^'+[regex]::Escape($marker)+'\r?$').Count -ne 2){throw "Missing $marker"}
+        }
+        if([regex]::Matches($seen,'(?m)^FILEOPS SERVICE READY\r?$').Count -ne 1 -or [regex]::Matches($seen,'(?m)^FILEOPS SERVICE EXIT\r?$').Count -ne 1 -or $seen -match 'FILEOPS .*ERROR'){throw 'FileOps service lifecycle failed'}
+        if($seen -notmatch '(?m)^FILEOPS DETACHED PASS\r?$'){throw 'Detached file job was not preserved'}
+        if($hasContextMenu -and [regex]::Matches($seen,'(?m)^CONTEXT FILE CUT PASTE PASS\r?$').Count -ne 2){throw 'Context Menu Cut/Paste file adapter failed'}
+        if($hasFileClipboardUI -and [regex]::Matches($seen,'(?m)^FILEOPS MANAGED PASTE PASS\r?$').Count -ne 2){throw 'Managed Paste regression failed'}
+        Record-Result 'PASS FileOps / queued copy and move, pause/cancel, conflict policies, clipboard paste, singleton teardown'
     }
     if ($name -eq 'ring3') {
         if ($seen -match 'USER PROBE ERROR|PANIC' -or
@@ -757,6 +795,7 @@ function Invoke-Guest([string]$name, [scriptblock]$actions, [bool]$single=$false
         if ($noManager) { $expectedApps=@('EDITOR.APP','SETTINGS.APP') }
         if ($name -eq 'negative-editor') { $expectedApps=@('FILES.APP','SETTINGS.APP') }
         if ($name -eq 'desktop-reopen') { $expectedApps+= 'SETTINGS.APP' }
+        if ($name -eq 'app-registry-reboot') { $expectedApps+= 'USER.APP' }
         $listedApps=@([regex]::Matches((Read-Serial),'(?m)^APP ([A-Z0-9]{1,8}\.APP)\r?$') | ForEach-Object { $_.Groups[1].Value })
         if (($listedApps -join ',') -cne ($expectedApps -join ',')) { throw "Incorrect desktop catalog: $($listedApps -join ',')" }
         if ((Read-Serial) -match '(?m)^TOOL ') { throw 'Tools listed before opening developer catalog' }
@@ -958,7 +997,21 @@ function Invoke-Guest([string]$name, [scriptblock]$actions, [bool]$single=$false
 Record-Result ((& $qemu --version) -join [Environment]::NewLine)
 Record-Result ([Environment]::OSVersion.VersionString + ' / x86 BIOS pc TCG 1 CPU')
 Record-Result "VM $run $(Get-Date -Format o)"
+$preClipboard=Test-PreClipboardBuild $guest
+$preClipboardLib=Test-PreClipboardLibBuild $guest
+$preFileOps=Test-PreFileOpsBuild $guest
+$hasClipboardHistory=(Get-Content -LiteralPath "$guest\version.txt") -contains 'Clipboard History: 1.0'
+$hasContextMenu=(Get-Content -LiteralPath "$guest\version.txt") -contains 'Context Menu API: 1.0'
+$hasFileClipboardUI=(Get-Content -LiteralPath "$guest\version.txt") -contains 'File Clipboard UI: 1.0'
+if($env:OS_QEMU_STOCK_GROUP -in 'editor-clipboard','editor-clipboard-large' -and (Get-Content -LiteralPath "$guest\version.txt") -notcontains 'Editor Clipboard UI: 1.0'){throw 'Selected image predates Editor clipboard integration'}
+if(!$hasContextMenu -and $env:OS_QEMU_STOCK_GROUP -eq 'context-menu'){throw 'Selected image predates Context Menu API'}
+if($preFileOps -and $env:OS_QEMU_STOCK_GROUP -eq 'fileops'){throw 'Selected image predates file operations support'}
+if($preClipboard -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard'){throw 'Selected image predates clipboard support'}
+if($preClipboardLib -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard-library'){throw 'Selected image predates clipboard library support'}
 foreach ($f in (@('kernel.bin','version.txt','diskboot.bin') + @((Get-ModuleSpecs).Name))) {
+    if($preClipboard -and $f -ceq 'CLIPBRD.APP'){continue}
+    if($preClipboardLib -and $f -ceq 'CLIPBRD.LIB'){continue}
+    if($preFileOps -and $f -ceq 'FILEOPS.APP'){continue}
     Record-Result "artifact $f SHA256 $((Get-FileHash -LiteralPath "$guest\$f").Hash)"
 }
 foreach ($d in 'C','D') {
@@ -1562,7 +1615,7 @@ if($env:OS_QEMU_SETTINGS_MODULAR -eq '1') {
 
 
 # A selected group runs on a new private fixture; no skipped group reports PASS.
-if($env:OS_QEMU_STOCK_GROUP -and $env:OS_QEMU_STOCK_GROUP -notin @('preferences','defaults','desktop','many-windows','compact-windows','display','clock','icons','associations','services','window-api','low-ram','scheduler','ring3','task-manager','syscalls','memory','ipc','applications','editor','double-click','windows','cache','storage','desktop-folder','negative','pages')){throw "Unknown stock acceptance group"}
+if($env:OS_QEMU_STOCK_GROUP -and $env:OS_QEMU_STOCK_GROUP -notin @('preferences','defaults','desktop','many-windows','compact-windows','display','clock','icons','associations','services','window-api','low-ram','scheduler','ring3','task-manager','syscalls','memory','ipc','clipboard','clipboard-library','fileops','recursive-fileops','transfer-manager','recycle-manager','recycle-desktop','history-manager','drag-drop','file-properties','file-search','app-registry','context-menu','files-context','multi-selection','desktop-selection','selection-pages','applications','editor','editor-clipboard','editor-clipboard-large','clipboard-history','double-click','windows','cache','storage','desktop-folder','negative','pages')){throw "Unknown stock acceptance group"}
 function Test-StockGroup([string]$name){ return (!$env:OS_QEMU_STOCK_GROUP -or $env:OS_QEMU_STOCK_GROUP -eq $name) }
 
 function Test-SettingsPersistence {
@@ -1959,8 +2012,13 @@ Invoke-Guest 'desktop-live-icons' {
     Send-Keys 'esc' 'WM CLOSE'
     Wait-Serial 'READY'
     Move-To 780 545
-    Send-Keys 'end delete' 'REMOVE CONFIRM C:\DESKTOP\live'
-    Send-Keys 'y' 'REMOVED C:\DESKTOP\live'
+    if(Test-Path -LiteralPath "$guest\RECYCLE.APP"){
+        Send-Keys 'end delete' 'DELETE CONFIRM'
+        Send-Keys 'y' 'FILEOPS DELETE COMPLETE'
+    } else {
+        Send-Keys 'end delete' 'REMOVE CONFIRM C:\DESKTOP\live'
+        Send-Keys 'y' 'REMOVED C:\DESKTOP\live'
+    }
     Start-Sleep -Milliseconds 300
     Screenshot 'desktop-live-deleted'
     Assert-Pixel 'desktop-live-deleted' 42 272 0xffe39a $false
@@ -1973,8 +2031,13 @@ Invoke-Guest 'desktop-live-icons' {
     Screenshot 'desktop-live-copied'
     Assert-Pixel 'desktop-live-copied' 45 265 0xf5faff
     Assert-TaskSlots 'desktop-live-copied' 1
-    Send-Keys 'delete' 'REMOVE CONFIRM C:\DESKTOP\HELLO.TXT'
-    Send-Keys 'y' 'REMOVED C:\DESKTOP\HELLO.TXT'
+    if(Test-Path -LiteralPath "$guest\RECYCLE.APP"){
+        Send-Keys 'delete' 'DELETE CONFIRM'
+        Send-Keys 'y' 'FILEOPS DELETE COMPLETE'
+    } else {
+        Send-Keys 'delete' 'REMOVE CONFIRM C:\DESKTOP\HELLO.TXT'
+        Send-Keys 'y' 'REMOVED C:\DESKTOP\HELLO.TXT'
+    }
     Start-Sleep -Milliseconds 300
     Screenshot 'desktop-live-copy-removed'
     Assert-Pixel 'desktop-live-copy-removed' 45 265 0xf5faff $false
@@ -2424,6 +2487,679 @@ Invoke-Guest 'sync' {
     Send-Keys 'esc' 'DESKTOP READY'
 } -ramMiB 3
 }
+if((Test-StockGroup 'clipboard') -and !$preClipboard){
+Invoke-Guest 'clipboard' {
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'f4' 'TOOLS READY'
+    Send-Keys 'end' 'TOOL SELECT IPC.APP'
+    Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+    Send-Keys 'ret' 'SYSCALL TEXT READY'
+    Send-Keys 'c' 'CLIP WRITER PASS'
+    Wait-Serial 'DESKTOP READY'
+    Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'f4' 'SYSCALL GUI READY'
+    Send-Keys 'v' 'CLIP OWNER EXIT SNAPSHOT PASS'
+    Wait-Serial 'CLIP READER PASS'
+    Send-Keys 'c' 'CLIP WRITER PASS'
+    Wait-Serial 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'f4' 'TOOLS READY'
+    Send-Keys 'end' 'TOOL SELECT IPC.APP'
+    Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+    Send-Keys 'ret' 'SYSCALL TEXT READY'
+    Send-Keys 'v' 'CLIP READER PASS'
+    # Retain clipboard contents through shutdown to test service-owned cleanup.
+    Send-Keys 'c' 'CLIP WRITER PASS'
+    Wait-Serial 'DESKTOP READY'
+    $seen=Read-Serial
+    if([regex]::Matches($seen,'(?m)^CLIP SERVICE READY\r?$').Count -ne 1 -or
+       [regex]::Matches($seen,'(?m)^CLIP OWNER EXIT SNAPSHOT PASS\r?$').Count -ne 2 -or
+       $seen -match 'CLIP (?:SERVICE|WRITER|READER) ERROR'){throw 'Clipboard singleton or snapshot verification failed'}
+} -ramMiB 8
+}
+if((Test-StockGroup 'clipboard-library') -and !$preClipboardLib){
+Invoke-Guest 'clipboard-library' {
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'f4' 'TOOLS READY'
+    Send-Keys 'end' 'TOOL SELECT IPC.APP'
+    Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+    Send-Keys 'ret' 'SYSCALL TEXT READY'
+    Send-Keys 'b' 'CLIP LIB CHECK PASS'
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'f4' 'SYSCALL GUI READY'
+    Send-Keys 'b' 'CLIP LIB CHECK PASS'
+    Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'esc' 'DESKTOP READY'
+} -ramMiB 8
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'app-registry'){
+    Invoke-Guest 'app-registry' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'down ret' 'OPEN D:\'
+        Send-Keys 'home ret' 'OPEN D:\Apps'
+        Send-Keys 'f5' 'CLIPBOARD D:\Apps\Photo.app'
+        Send-Keys 'backspace backspace home ret' 'OPEN C:\'
+        Send-Keys 'f6' 'COPY D:\Apps\Photo.app -> C:\Photo.app'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Move-To 24 585;Click-Left;Wait-Serial 'APP MENU READY';Start-Sleep -Milliseconds 250
+        Screenshot 'registry-start'
+        Send-Keys 'end delete' 'APP UNREGISTER OK'
+        Send-Keys 'f2' 'FILE DIALOG WINDOW READY'
+        Send-Keys 'c'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='shift'},@{type='qcode';data='semicolon'});'hold-time'=60}
+        Start-Sleep -Milliseconds 120
+        Send-Keys 'backslash p h o t o dot a p p ret' 'APP REGISTER OK'
+        Screenshot 'registry-registered'
+        if((Read-Serial) -match '(?m)^ASSOCIATION SAVE OK'){throw 'Registration replaced a user default'}
+        Send-Keys 'f3' 'APP SHORTCUT OK'
+        Send-Keys 'f4 ret' 'APP DEFAULTS OK'
+        Send-Keys 'ret' 'LOAD C:\Photo.app';Wait-Serial 'PHOTO VIEWER READY'
+        if((Read-Serial) -notmatch '(?m)^APP MENU LAUNCH\r?$'){Wait-Serial 'APP MENU LAUNCH'}
+        Screenshot 'registry-photo'
+        Move-To 24 585;Click-Left;Wait-Serial 'APP MENU READY';Start-Sleep -Milliseconds 250
+        Screenshot 'registry-retained-start'
+        Send-Keys 'home down ret' 'EDITOR GUI READY';Wait-Serial 'EDITOR NEW'
+        Send-Keys 'esc' 'WM CLOSE'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS registry portable registration/removal, metadata, shortcut, defaults, direct and retained Start launch'
+    } -ramMiB 64
+    Invoke-Guest 'app-registry-reboot' {
+        if((Read-Serial) -notmatch '(?m)^APP REGISTRY LOAD OK\r?$'){throw 'Registry did not load after reboot'}
+        Send-Keys 'esc' 'DESKTOP READY';Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Move-To 24 585;Click-Left;Wait-Serial 'APP MENU READY';Start-Sleep -Milliseconds 250
+        Send-Keys 'end';Screenshot 'registry-reboot'
+        Send-Keys 'ret' 'LOAD C:\Photo.app';Wait-Serial 'PHOTO VIEWER READY'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR';Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS persisted application registry and portable launch after reboot'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'file-search'){
+    Invoke-Guest 'file-search' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 's' 'SEARCH UI READY'
+        Screenshot 'search-filters'
+        Send-Keys 'h e l l o ret' 'SEARCH START'
+        Wait-Serial 'SEARCH END matches=' 30 -Prefix
+        if((Read-Serial) -notmatch '(?m)^SEARCH END matches=[1-9][0-9]* visited=[1-9][0-9]* skipped=0 error=0\r?$'){throw 'All-drive search missed HELLO or encountered an error'}
+        $allVisited=[long]([regex]::Matches((Read-Serial),'(?m)^SEARCH END matches=1 visited=(\d+) skipped=0 error=0\r?$') | Select-Object -Last 1).Groups[1].Value
+        Screenshot 'search-all-drives'
+        Send-Keys 'ret' 'SEARCH REVEAL'
+        Start-Sleep -Milliseconds 350
+        Screenshot 'search-reveal'
+        Send-Keys 'esc' 'WM CLOSE'
+        Send-Keys 'esc' 'WM CLOSE'
+        Wait-Serial 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'home ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'ret' 'OPEN C:\'
+        Send-Keys 's' 'SEARCH UI READY'
+        Send-Keys 'h e l l o ret' 'SEARCH START'
+        Wait-Serial 'SEARCH END matches=1 ' 30 -Prefix
+        $scopedVisited=[long]([regex]::Matches((Read-Serial),'(?m)^SEARCH END matches=1 visited=(\d+) skipped=0 error=0\r?$') | Select-Object -Last 1).Groups[1].Value
+        if($env:OS_QEMU_SEARCH_PHOTO -eq '1' -and $scopedVisited -ge $allVisited){throw 'Scoped scan did not exclude populated D:'}
+        Screenshot 'search-scoped'
+        Send-Keys 'esc' 'WM CLOSE'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'home right ret' 'EDITOR GUI READY';Wait-Serial 'EDITOR NEW'
+        Send-Keys 'f3' 'EDITOR OPEN';Wait-Serial 'FILE DIALOG WINDOW READY'
+        Send-Keys 'f3' 'SEARCH UI READY'
+        Send-Keys 'h e l l o ret' 'SEARCH START'
+        Wait-Serial 'SEARCH END matches=1 ' 30 -Prefix
+        Send-Keys 'ret' 'SEARCH DIALOG SELECT'
+        Screenshot 'search-dialog-selection'
+        Send-Keys 'ret' 'EDIT C:\HELLO.TXT'
+        Send-Keys 'f4' 'EDITOR SAVE AS';Wait-Serial 'FILE DIALOG WINDOW READY'
+        Send-Keys 'f3' 'SEARCH UI READY'
+        Send-Keys 'h e l l o ret' 'SEARCH START'
+        Wait-Serial 'SEARCH END matches=1 ' 30 -Prefix
+        Send-Keys 'ret' 'SEARCH DIALOG SELECT'
+        Send-Keys 'esc';Wait-Serial 'MODAL COMPLETE owner=' -Prefix
+        Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS File search: independent Desktop/Files launch, recursive all-drive and scoped search, reveal, Open/Save integration'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'file-properties'){
+    Invoke-Guest 'file-properties' {
+        function Right-Click {
+            foreach($down in $true,$false){Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='right';down=$down}})};Start-Sleep -Milliseconds 60}
+        }
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        # The foreground desktop has no other graphical window.
+        Move-To 32 125;Right-Click;Wait-Serial 'DESKTOP CONTEXT MENU OPEN'
+        Send-Keys 'end ret' 'FILE PROPERTIES READY';Screenshot 'properties-desktop-general'
+        Send-Keys 'f2';Screenshot 'properties-shortcut'
+        Send-Keys 'c'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='shift'},@{type='qcode';data='semicolon'});'hold-time'=60}
+        Start-Sleep -Milliseconds 100
+        Send-Keys 'backslash h e l l o dot t x t ret' 'PROPERTIES SHORTCUT SAVED'
+        Start-Sleep -Milliseconds 250
+        Move-To 32 125;Double-Click-Left;Wait-Serial 'EDIT C:\hello.txt'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'home ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'f11' 'FILES GUI MAXIMIZED'
+        Move-To 45 166;Click-Left;Wait-Serial 'OPEN C:\'
+        # No history entries exist: Properties is four enabled items before Recycle bin.
+        Move-To 250 132;Right-Click;Wait-Serial 'FILES CONTEXT MENU OPEN'
+        Send-Keys 'end up up up up ret' 'FILE PROPERTIES READY';Screenshot 'properties-file'
+        Send-Keys 'esc';Wait-Serial 'MODAL COMPLETE owner=' -Prefix
+        # Folder with files and nested directories.
+        Move-To 250 184;Right-Click;Wait-Serial 'FILES CONTEXT MENU OPEN'
+        Send-Keys 'end up up up up ret' 'FILE PROPERTIES READY'
+        Wait-Serial 'PROPERTIES FOLDER bytes=' 30 -Prefix
+        $found=[regex]::Matches((Read-Serial),'(?m)^PROPERTIES FOLDER bytes=(\d+) files=(\d+) folders=(\d+)\r?$')
+        if(!$found.Count -or [long]$found[$found.Count-1].Groups[1].Value -lt 10000 -or [long]$found[$found.Count-1].Groups[3].Value -lt 3){throw 'Recursive properties scan did not count the system tree'}
+        Screenshot 'properties-folder';Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'READY'
+        Send-Keys 'home down down ret' 'OPEN C:\OS'
+        Send-Keys 'home down down down ret' 'OPEN C:\OS\Apps'
+        Move-To 250 132;Right-Click;Wait-Serial 'FILES CONTEXT MENU OPEN'
+        Send-Keys 'end up up up ret' 'FILE PROPERTIES READY'
+        if((Read-Serial) -notmatch '(?m)^PROPERTIES MODULE HEADER\r?$'){throw 'OSM1 module header not read'}
+        Send-Keys 'tab';Screenshot 'properties-module';Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'READY'
+        Send-Keys 'backspace' 'OPEN C:\OS'
+        Send-Keys 'end up ret' 'OPEN C:\OS\Libs'
+        Move-To 250 132;Right-Click;Wait-Serial 'FILES CONTEXT MENU OPEN'
+        Send-Keys 'end up up up ret' 'FILE PROPERTIES READY'
+        if(([regex]::Matches((Read-Serial),'(?m)^PROPERTIES MODULE HEADER\r?$')).Count -lt 2){throw 'OSM1 library header not read'}
+        Send-Keys 'tab';Screenshot 'properties-library';Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'READY'
+        Send-Keys 'f11' 'FILES GUI RESTORED'
+        Move-To 32 203;Right-Click;Wait-Serial 'DESKTOP CONTEXT MENU OPEN'
+        Send-Keys 'end up ret' 'FILE PROPERTIES READY';Screenshot 'properties-retained-desktop'
+        Send-Keys 'esc';Wait-Serial 'MODAL COMPLETE owner=' -Prefix
+        Start-Sleep -Milliseconds 500
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS File Properties: direct/retained Desktop, shortcut edit and launch, file, recursive folder, OSM1 application and library'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'drag-drop'){
+    Invoke-Guest 'drag-drop' {
+        function Modifier([string]$key,[bool]$down){
+            Invoke-Qmp 'input-send-event' @{events=@(@{type='key';data=@{down=$down;key=@{type='qcode';data=$key}}})}
+        }
+        function Drag-File([int]$x,[int]$y,[int]$toX,[int]$toY,[string[]]$modifiers=@()){
+            Move-To $x $y
+            Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='left';down=$true}})}
+            Wait-Serial 'DRAG ARMED'
+            foreach($m in $modifiers){Modifier $m $true}
+            Start-Sleep -Milliseconds 80
+            Move-To $toX $toY
+            Wait-Serial 'DRAG START'
+            Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='left';down=$false}})}
+            Start-Sleep -Milliseconds 150
+            foreach($m in $modifiers){Modifier $m $false}
+        }
+        function Chord([string]$key,[string]$expected=''){
+            Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data=$key});'hold-time'=60}
+            Start-Sleep -Milliseconds 150;if($expected){Wait-Serial $expected}
+        }
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'ret' 'OPEN C:\'
+        Send-Keys 'f11' 'FILES GUI MAXIMIZED'
+        # Select the two documents and start a drag on a selected member.
+        Move-To 250 132;Click-Left;Start-Sleep -Milliseconds 150
+        Move-To 250 158;Modifier 'shift' $true;Start-Sleep -Milliseconds 100;Click-Left;Start-Sleep -Milliseconds 100;Modifier 'shift' $false
+        Wait-Serial 'FILES SELECTED 2'
+        $before=(Read-Serial).Length
+        Drag-File 250 132 45 190 @('ctrl')
+        Wait-Serial 'FILES DROP QUEUED';Wait-Serial 'FILEOPS PASTE COMPLETE'
+        if(([regex]::Matches((Read-Serial).Substring($before),'(?im)^COPY C:\\[^\r\n]+ -> D:\\[^\r\n]+\r?$')).Count -ne 2){throw 'Group drag did not copy both'}
+        Send-Keys 'backspace down ret' 'OPEN D:\'
+        Chord 'a' 'FILES SELECTED 2'
+        Send-Keys 'f11' 'FILES GUI RESTORED'
+        # Normal frame at x=60,y=54; release on exposed desktop, forcing move.
+        $before=(Read-Serial).Length
+        Drag-File 250 188 32 450 @('shift')
+        Wait-Serial 'DRAG DROP DESKTOP';Wait-Serial 'DESKTOP DROP QUEUED';Wait-Serial 'FILEOPS PASTE COMPLETE'
+        if(([regex]::Matches((Read-Serial).Substring($before),'(?im)^MOVE D:\\[^\r\n]+ -> C:\\Desktop\\[^\r\n]+\r?$')).Count -ne 2){throw 'Group drag did not move both to desktop'}
+        Start-Sleep -Milliseconds 350
+        # Drag the fourth desktop item to the Files window, default cross-volume copy.
+        Drag-File 32 280 400 300
+        Wait-Serial 'DRAG DROP WINDOW';Wait-Serial 'FILES DROP QUEUED';Wait-Serial 'FILEOPS PASTE COMPLETE'
+        # Link creation and undo/redo retain original contents.
+        Drag-File 32 280 400 300 @('ctrl','shift')
+        $dropOffset=$script:offset;Wait-Serial 'FILES DROP QUEUED';$script:offset=$dropOffset;Wait-Serial 'FILEOPS LINK CREATED';Wait-Serial 'FILEOPS PASTE COMPLETE'
+        Chord 'z' 'FILEOPS UNDO COMPLETE';Chord 'y' 'FILEOPS REDO COMPLETE'
+        Move-To 32 125;Double-Click-Left;Wait-Serial 'EDITOR GUI READY';Wait-Serial 'EDITOR NEW'
+        Drag-File 32 280 400 300
+        Wait-Serial 'DRAG DROP WINDOW';Wait-Serial 'EDITOR DROP RECEIVED';Wait-Serial 'EDIT C:\Desktop\HELLO.TXT'
+        Screenshot 'drop-editor'
+        Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'READY'
+        Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS Drag & Drop / Ctrl copy, default group copy, Shift move, retained desktop, Link, Undo/Redo, Editor'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'history-manager'){
+    Invoke-Guest 'history-manager' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'h'
+        foreach($event in 'HISTORY COPY PASS','HISTORY MOVE PASS','HISTORY RENAME PASS','HISTORY TREE PASS','HISTORY BATCH STACK PASS','HISTORY CONFLICT PASS','HISTORY OVERWRITE BARRIER PASS','HISTORY PERMANENT BARRIER PASS','HISTORY FIXTURE PASS'){Wait-Serial $event 40}
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'home f2'
+        Send-Keys 'backspace backspace backspace backspace backspace backspace backspace backspace backspace a l i a s dot l n k ret'
+        Wait-Serial 'FILEOPS RENAMED'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='z'});'hold-time'=60}
+        Wait-Serial 'FILEOPS UNDO COMPLETE'
+        Start-Sleep -Milliseconds 250
+        Send-Keys 'home'
+        Send-Keys 'ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='y'});'hold-time'=60}
+        Wait-Serial 'FILEOPS REDO COMPLETE'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='z'});'hold-time'=60}
+        Wait-Serial 'FILEOPS UNDO COMPLETE'
+        Send-Keys 'ret' 'OPEN C:\'
+        Send-Keys 'home' 'SELECT HELLO.TXT'
+        Send-Keys 'f2' 'RENAME INPUT'
+        Send-Keys 'end backspace backspace backspace backspace backspace backspace backspace backspace backspace u i dot t x t ret' 'FILEOPS RENAMED'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='z'});'hold-time'=60}
+        Wait-Serial 'FILEOPS UNDO COMPLETE'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='y'});'hold-time'=60}
+        Wait-Serial 'FILEOPS REDO COMPLETE'
+        Send-Keys 't' 'TRANSFER UI READY'
+        Send-Keys 'h' 'TRANSFER HISTORY READY'
+        Screenshot 'file-history'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='z'});'hold-time'=60}
+        Wait-Serial 'FILEOPS UNDO COMPLETE'
+        Send-Keys 'esc esc' 'TRANSFER UI CLOSED'
+        Wait-Serial 'READY'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Start-Sleep -Milliseconds 350
+        if((Read-Serial).Substring($script:offset) -match '(?m)^GRAPHICS END\r?$'){Wait-Serial 'DESKTOP READY'}else{Send-Keys 'esc' 'DESKTOP READY'}
+        Record-Result 'PASS history manager / copy, move, rename, recursive copy, group recycle, stack, external change, overwrite and permanent barriers, Files/Desktop/Transfer UI'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'recycle-manager'){
+    Invoke-Guest 'recycle-manager' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'g' 'RECYCLE FIXTURE PASS'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'b' 'RECYCLE UI READY'
+        Screenshot 'recycle-bin'
+        Send-Keys 'r' 'RECYCLE COMPLETE'
+        Send-Keys 'esc' 'RECYCLE UI CLOSED'
+        Send-Keys 'ret' 'OPEN C:\'
+        Send-Keys 'home' 'SELECT HELLO.TXT'
+        Send-Keys 'f2' 'RENAME INPUT'
+        Send-Keys 'end backspace backspace backspace backspace backspace backspace backspace backspace backspace g u i dot t x t'
+        Send-Keys 'ret' 'FILEOPS RENAMED'
+        Send-Keys 'home'
+        Send-Keys 'delete' 'DELETE CONFIRM'
+        Send-Keys 'y' 'FILEOPS DELETE COMPLETE'
+        Send-Keys 'b' 'RECYCLE UI READY'
+        Send-Keys 'delete';Screenshot 'recycle-purge-confirm'
+        Send-Keys 'ret' 'RECYCLE COMPLETE'
+        Send-Keys 'esc' 'RECYCLE UI CLOSED'
+        Send-Keys 'end up'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='shift'},@{type='qcode';data='delete'});'hold-time'=60}
+        Wait-Serial 'DELETE CONFIRM';Send-Keys 'y' 'FILEOPS DELETE COMPLETE'
+        Send-Keys 'd' 'OPEN C:\Desktop'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='a'});'hold-time'=60}
+        Wait-Serial 'FILES SELECTED 3';Send-Keys 'delete' 'DELETE CONFIRM';Send-Keys 'y' 'FILEOPS DELETE COMPLETE'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS recycle manager / group recycle, restore, conflict protection, rename, permanent recursive delete, FAT32/exFAT, GUI restore'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'recycle-desktop'){
+    Invoke-Guest 'recycle-desktop' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'home f2'
+        Send-Keys 'backspace backspace backspace backspace backspace backspace backspace backspace backspace a l i a s dot l n k ret'
+        Wait-Serial 'FILEOPS RENAMED'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='a'});'hold-time'=60}
+        Start-Sleep -Milliseconds 150
+        Send-Keys 'delete ret'
+        Wait-Serial 'FILEOPS RECYCLED';Wait-Serial 'FILEOPS RECYCLED';Wait-Serial 'FILEOPS RECYCLED'
+        Wait-Serial 'FILEOPS DELETE COMPLETE'
+        Send-Keys 'b' 'RECYCLE UI READY'
+        Send-Keys 'r' 'RECYCLE COMPLETE'
+        Send-Keys 'esc' 'RECYCLE UI CLOSED';Wait-Serial 'READY';Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS graphical Desktop rename, group delete and Recycle bin restore'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'transfer-manager'){
+    if((Get-Content -LiteralPath "$guest\version.txt") -notcontains 'File Transfer Manager: 1.0'){throw 'Selected image predates transfer manager'}
+    Invoke-Guest 'transfer-manager' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'y' 'TRANSFER FIXTURE PASS'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 't' 'TRANSFER UI READY'
+        Screenshot 'transfer-conflict'
+        $decisionOffset=$script:offset;Send-Keys 'a k' 'TRANSFER APPLY ALL';$script:offset=$decisionOffset
+        Wait-Serial 'FILEOPS PASTE COMPLETE' 30
+        Screenshot 'transfer-queue'
+        Move-To 717 98;Click-Left;Wait-Serial 'WM MINIMIZE'
+        Screenshot 'transfer-minimized'
+        Move-To 370 582;Click-Left;Wait-Serial 'WM RESTORE'
+        Screenshot 'transfer-restored'
+        Send-Keys 'esc' 'TRANSFER UI CLOSED'
+        Send-Keys 't' 'TRANSFER UI READY'
+        Send-Keys 'home p' 'TRANSFER RESUME'
+        Send-Keys 'down delete' 'TRANSFER CANCEL'
+        Send-Keys 'esc' 'TRANSFER UI CLOSED'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'z' 'TRANSFER VERIFY PASS'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Record-Result 'PASS Transfer Manager GUI / desktop launch, conflict dialog Apply all, queue survives close, resume and cancel, disk readback'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'recursive-fileops'){
+    if((Get-Content -LiteralPath "$guest\version.txt") -notcontains 'Recursive File Operations: 1.0'){throw 'Selected image predates recursive operations'}
+    Invoke-Guest 'recursive-fileops' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'r'
+        foreach($marker in 'FILEOPS TREE ANCESTRY PASS','FILEOPS TREE COPY PASS','FILEOPS TREE KEEP BOTH PASS','FILEOPS TREE MOVE PASS','FILEOPS TREE CANCEL PASS','FILEOPS TREE BATCH PASS','FILEOPS RECURSIVE PASS'){
+            Wait-Serial $marker 60
+        }
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'ret' 'OPEN C:\'
+        Send-Keys 'end'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='c'});'hold-time'=60}
+        Wait-Serial 'CLIPBOARD C:\FO-MOVED'
+        Send-Keys 'd' 'OPEN C:\DESKTOP'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='v'});'hold-time'=60}
+        Wait-Serial 'COPY C:\FO-MOVED -> C:\Desktop\FO-MOVED' 60
+        Wait-Serial 'FILEOPS PASTE COMPLETE' 30
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Move-To 55 280;Click-Left;Start-Sleep -Milliseconds 200
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='x'});'hold-time'=60}
+        Wait-Serial 'DESKTOP CUT'
+        Send-Keys 'home ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'f11' 'FILES GUI MAXIMIZED'
+        Move-To 50 190;Click-Left;Wait-Serial 'OPEN D:\'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='v'});'hold-time'=60}
+        Wait-Serial 'MOVE C:\Desktop\FO-MOVED -> D:\FO-MOVED' 60
+        Wait-Serial 'FILEOPS PASTE COMPLETE' 30
+        Record-Result 'PASS recursive FileOps: nested and empty directories, 20 children, exact bytes/size, FAT alias ancestry, conflict/keep both, move, cancellation and managed batch; GUI Files copy and Desktop cut/paste'
+    } -ramMiB 64
+}
+if((Test-StockGroup 'fileops') -and !$preFileOps){
+Invoke-Guest 'fileops' {
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'f4' 'TOOLS READY'
+    Send-Keys 'end' 'TOOL SELECT IPC.APP'
+    Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+    Send-Keys 'ret' 'SYSCALL TEXT READY'
+    Send-Keys 'j'; Wait-Serial 'FILEOPS CHECK PASS' 40
+    Send-Keys 'k' 'FILEOPS DETACHED QUEUED'
+    Wait-Serial 'DESKTOP READY'
+    Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'f4' 'SYSCALL GUI READY'
+    Send-Keys 'n' 'FILEOPS DETACHED PASS'
+    Send-Keys 'j'; Wait-Serial 'FILEOPS CHECK PASS' 40
+    Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'esc' 'DESKTOP READY'
+} -ramMiB 8
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'context-menu' -and $hasContextMenu){
+Invoke-Guest 'context-menu' {
+    function Right-Click {
+        foreach($down in $true,$false){
+            Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='right';down=$down}})}
+            Start-Sleep -Milliseconds 60
+        }
+    }
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'ret' 'FILES GUI READY'
+    Wait-Serial 'READY'
+    Send-Keys 'down ret' 'OPEN D:\'
+    Start-Sleep -Milliseconds 650
+    Send-Keys 'home ret' 'OPEN D:\Apps'
+    Start-Sleep -Milliseconds 350
+    Send-Keys 'ret' 'LOAD D:\Apps\Photo.app'
+    Wait-Serial 'PHOTO OPEN D:\Photos\Lake.bmp' 15
+    Wait-Serial 'PHOTO VIEWER READY'
+    Send-Keys 'f11' 'PHOTO RESIZED'
+    Move-To 200 100; Right-Click; Wait-Serial 'CONTEXT MENU OPEN'
+    Screenshot 'context-menu-open'
+    Add-Type -AssemblyName System.Drawing
+    $bmp=[Drawing.Bitmap]::new("$directory\context-menu-open.png")
+    try {
+        $hits=0
+        for($x=196;$x -lt 400;++$x){for($y=96;$y -lt 294;++$y){if(($bmp.GetPixel($x,$y).ToArgb() -band 0xffffff) -eq 0x7892a4){++$hits}}}
+        if($hits -lt 100){throw 'Popup was not rendered in the guest surface'}
+    } finally {$bmp.Dispose()}
+    # Cut is disabled in this read-only client, then choose Copy by mouse.
+    Move-To 220 169; Click-Left; Start-Sleep -Milliseconds 120
+    Move-To 220 145; Click-Left; Wait-Serial 'CONTEXT MENU COPY PASS'
+    Send-Keys 'right' 'PHOTO OPEN D:\Photos\Mountain-lake.png'
+    Move-To 200 100; Right-Click; Wait-Serial 'CONTEXT MENU OPEN'
+    Move-To 220 192; Click-Left; Wait-Serial 'PHOTO OPEN D:\Photos\Lake.bmp'
+    Wait-Serial 'CONTEXT MENU PASTE PASS'
+    # Clamp near the bottom/right edges, then open a submenu by keyboard.
+    Move-To 785 530; Right-Click; Wait-Serial 'CONTEXT MENU OPEN'
+    Send-Keys 'end right'
+    Screenshot 'context-menu-submenu'
+    Send-Keys 'end ret' 'CONTEXT MENU CUSTOM PASS'
+    Send-Keys 'f7' 'CONTEXT MENU OPEN'
+    Send-Keys 'esc' 'CONTEXT MENU DISMISS'
+    Send-Keys 'f7' 'CONTEXT MENU OPEN'
+    Move-To 20 100; Click-Left; Wait-Serial 'CONTEXT MENU DISMISS'
+    # Click the title bar (outside the client); then focus another window.
+    Send-Keys 'f7' 'CONTEXT MENU OPEN'
+    Move-To 220 12; Click-Left; Wait-Serial 'CONTEXT MENU DISMISS'
+    Send-Keys 'f7' 'CONTEXT MENU OPEN'
+    Send-Keys 'f12'; Wait-Serial 'CONTEXT MENU DISMISS'
+    Send-Keys 'f1' 'R3 WINDOW READY'
+    Send-Keys 'esc' 'R3 WINDOW CLOSED'
+    # A right click on the exposed portion of the inactive Photo Viewer
+    # should focus it and deliver the same input, never activate Files.
+    Move-To 785 530; Right-Click; Wait-Serial 'CONTEXT MENU OPEN'
+    Screenshot 'context-menu-refocused'
+    Send-Keys 'esc' 'CONTEXT MENU DISMISS'
+    if($hasClipboardHistory){
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='c'});'hold-time'=60}
+        Wait-Serial 'PHOTO IMAGE COPY PASS'
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data='v'});'hold-time'=60}
+        Wait-Serial 'PHOTO IMAGE PASTE PASS'
+        Screenshot 'photo-clipboard-pasted'
+        Record-Result 'PASS Photo Viewer typed image clipboard round trip'
+    }
+    Send-Keys 'esc' 'PHOTO VIEWER CLOSED'
+    Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'esc' 'DESKTOP READY'
+    $serial=Read-Serial
+    foreach($marker in 'CONTEXT MENU COPY PASS','CONTEXT MENU PASTE PASS','CONTEXT MENU CUSTOM PASS'){
+        if([regex]::Matches($serial,'(?m)^'+[regex]::Escape($marker)+'\r?$').Count -ne 1){throw "Menu command not dispatched exactly once: $marker"}
+    }
+    if([regex]::Matches($serial,'(?m)^CONTEXT MENU DISMISS\r?$').Count -ne 5 -or
+       [regex]::Matches($serial,'(?m)^PHOTO VIEWER CLOSED\r?$').Count -ne 1){throw 'Menu close or owner lifecycle failed'}
+    Record-Result 'PASS Context Menu / real right click, disabled Cut, Copy/Paste via Clipboard.lib, nested custom command, Escape, outside clicks and focus'
+} -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'desktop-selection'){
+    if((Get-Content -LiteralPath "$guest\version.txt") -notcontains 'File Selection UI: 1.0'){throw 'Selected image predates File Selection UI'}
+    Invoke-Guest 'desktop-selection' {
+        function Chord([string]$key){
+            Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data=$key});'hold-time'=60}
+            Start-Sleep -Milliseconds 180
+        }
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Chord 'a';Screenshot 'desktop-all-selected'
+        Move-To 32 124
+        Invoke-Qmp 'input-send-event' @{events=@(@{type='key';data=@{down=$true;key=@{type='qcode';data='ctrl'}}})}
+        Start-Sleep -Milliseconds 100;Click-Left;Start-Sleep -Milliseconds 100
+        Invoke-Qmp 'input-send-event' @{events=@(@{type='key';data=@{down=$false;key=@{type='qcode';data='ctrl'}}})}
+        Start-Sleep -Milliseconds 150;Screenshot 'desktop-deselected-editor'
+        Chord 'c';Wait-Serial 'DESKTOP COPY'
+        Send-Keys 'home ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'down ret' 'OPEN D:\'
+        Chord 'v';Wait-Serial 'FILEOPS PASTE COMPLETE' 30
+        $seen=Read-Serial
+        if($seen -notmatch '(?im)^COPY C:\\Desktop\\FILES\.LNK -> D:\\FILES\.LNK\r?$' -or $seen -notmatch '(?im)^COPY C:\\Desktop\\SETTINGS\.LNK -> D:\\SETTINGS\.LNK\r?$' -or $seen -match '(?im)^COPY C:\\Desktop\\EDITOR\.LNK'){throw 'Foreground desktop Ctrl+A/Ctrl-click did not preserve exact membership'}
+        Record-Result 'PASS foreground desktop Ctrl+A, Ctrl-click deselect, Ctrl+C and two exact link copies'
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'multi-selection'){
+    if((Get-Content -LiteralPath "$guest\version.txt") -notcontains 'File Selection UI: 1.0'){throw 'Selected image predates File Selection UI'}
+    Invoke-Guest 'multi-selection' {
+        function Chord([string]$key,[string]$expected=''){
+            Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data=$key});'hold-time'=60}
+            Start-Sleep -Milliseconds 180;if($expected){Wait-Serial $expected}
+        }
+        function Modified-Click([string]$modifier,[int]$x,[int]$y){
+            Move-To $x $y
+            Invoke-Qmp 'input-send-event' @{events=@(@{type='key';data=@{down=$true;key=@{type='qcode';data=$modifier}}})}
+            Start-Sleep -Milliseconds 100;Click-Left;Start-Sleep -Milliseconds 100
+            Invoke-Qmp 'input-send-event' @{events=@(@{type='key';data=@{down=$false;key=@{type='qcode';data=$modifier}}})}
+            Start-Sleep -Milliseconds 150
+        }
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'ret' 'FILES GUI READY';Wait-Serial 'READY'
+        Send-Keys 'ret' 'OPEN C:\'
+        Send-Keys 'f11' 'FILES GUI MAXIMIZED'
+        Move-To 250 132;Click-Left;Start-Sleep -Milliseconds 150
+        Modified-Click 'ctrl' 250 158;Wait-Serial 'FILES SELECTED 2'
+        Modified-Click 'ctrl' 250 158;Wait-Serial 'FILES SELECTED 1'
+        Modified-Click 'shift' 250 132;Wait-Serial 'FILES SELECTED 2'
+        Screenshot 'files-two-selected'
+        Chord 'c' 'COPY GROUP 2'
+        Send-Keys 'backspace down ret' 'OPEN D:\'
+        Chord 'v';Wait-Serial 'FILEOPS PASTE COMPLETE' 30
+        $seen=Read-Serial
+        if($seen -notmatch '(?im)^COPY C:\\HELLO\.TXT -> D:\\HELLO\.TXT\r?$' -or ([regex]::Matches($seen,'(?im)^COPY C:\\[^\r\n]+ -> D:\\[^\r\n]+\r?$')).Count -lt 2){throw 'Two-file clipboard copy did not commit'}
+        Chord 'a' 'FILES SELECTED 2'
+        Chord 'x' 'CUT GROUP 2'
+        Send-Keys 'f11' 'FILES GUI RESTORED'
+        Move-To 32 400;Click-Left;Start-Sleep -Milliseconds 200
+        Chord 'v';Wait-Serial 'DESKTOP PASTE QUEUED' 12;Wait-Serial 'FILEOPS PASTE COMPLETE' 30
+        if(([regex]::Matches((Read-Serial),'(?im)^MOVE D:\\[^\r\n]+ -> C:\\Desktop\\[^\r\n]+\r?$')).Count -ne 2){throw 'Retained desktop did not move both files'}
+        Start-Sleep -Milliseconds 350
+        # Fourth and fifth icons on the retained desktop are the copied files.
+        Move-To 32 280;Click-Left;Start-Sleep -Milliseconds 150
+        Modified-Click 'shift' 32 358
+        Screenshot 'desktop-two-selected'
+        Chord 'c' 'DESKTOP COPY'
+        # Return to Files with a focus click; Paste both files back to D.
+        Move-To 500 300;Click-Left;Start-Sleep -Milliseconds 250
+        Chord 'v';Wait-Serial 'FILEOPS PASTE COMPLETE' 30
+        if(([regex]::Matches((Read-Serial),'(?im)^COPY C:\\Desktop\\[^\r\n]+ -> D:\\[^\r\n]+\r?$')).Count -ne 2){throw 'Desktop group copy did not commit'}
+        # Two existing regular targets: ordinary Paste now asks the manager.
+        Send-Keys 'backspace up ret' 'OPEN C:\'
+        if((Get-Content -LiteralPath "$guest\version.txt") -contains 'File Transfer Manager: 1.0'){
+            Send-Keys 'home';Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='shift'},@{type='qcode';data='down'});'hold-time'=60};Wait-Serial 'FILES SELECTED 2'
+            Chord 'c' 'COPY GROUP 2'
+            Send-Keys 'backspace down ret' 'OPEN D:\'
+            Chord 'v';Wait-Serial 'TRANSFER UI READY'
+            $decisionOffset=$script:offset;Send-Keys 'a s' 'TRANSFER APPLY ALL';$script:offset=$decisionOffset;Wait-Serial 'FILEOPS PASTE INCOMPLETE'
+            Send-Keys 'esc' 'TRANSFER UI CLOSED'
+            Chord 'v';Wait-Serial 'TRANSFER UI READY'
+            $decisionOffset=$script:offset;Send-Keys 'a r' 'TRANSFER APPLY ALL';$script:offset=$decisionOffset;Wait-Serial 'FILEOPS PASTE COMPLETE'
+            Send-Keys 'esc' 'TRANSFER UI CLOSED'
+            Record-Result 'PASS multi-selection / Ctrl-click, Shift-click, Ctrl+A/C/X/V, retained desktop focus, interactive Skip/Replace all'
+        }else{
+            Chord 'a';Wait-Serial 'FILES SELECTED 4'
+            Chord 'c' 'COPY GROUP 4'
+            Send-Keys 'backspace down ret' 'OPEN D:\'
+            Chord 'v';Wait-Serial 'FILES PASTE BLOCKED' -Prefix
+            if(([regex]::Matches((Read-Serial),'(?m)^FILEOPS PASTE QUEUED\r?$')).Count -ne 3){throw 'Conflicting selection queued a partial transfer'}
+            Record-Result 'PASS multi-selection / Ctrl-click, Shift-click, Ctrl+A/C/X/V, retained desktop focus, atomic conflict rejection'
+        }
+    } -ramMiB 64
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'files-context' -and $hasFileClipboardUI){
+Invoke-Guest 'files-context' {
+    function Right-Click {
+        foreach($down in $true,$false){
+            Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='right';down=$down}})}
+            Start-Sleep -Milliseconds 60
+        }
+    }
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'ret' 'FILES GUI READY'
+    Wait-Serial 'READY'
+    Send-Keys 'ret' 'OPEN C:\'
+    Send-Keys 'f11' 'FILES GUI MAXIMIZED'
+    Move-To 250 132; Right-Click; Wait-Serial 'FILES CONTEXT MENU OPEN'
+    Screenshot 'files-copy-menu'
+    Send-Keys 'home down ret' 'CLIPBOARD C:\HELLO.TXT'
+    Send-Keys 'backspace down ret' 'OPEN D:\'
+    Move-To 250 200; Right-Click; Wait-Serial 'FILES CONTEXT MENU OPEN'
+    Send-Keys 'home ret'
+    Wait-Serial 'FILEOPS PASTE COMPLETE' 20
+    if((Read-Serial) -notmatch '(?im)^COPY C:\\HELLO\.TXT -> D:\\HELLO\.TXT\r?$'){throw 'Copy did not commit'}
+    Move-To 250 132; Right-Click; Wait-Serial 'FILES CONTEXT MENU OPEN'
+    Send-Keys 'home down down ret' 'CUT CLIPBOARD D:\HELLO.TXT'
+    Send-Keys 'f11' 'FILES GUI RESTORED'
+    # Leave Files open: the retained desktop must accept the right click.
+    Move-To 32 400; Right-Click; Wait-Serial 'DESKTOP CONTEXT MENU OPEN'
+    Screenshot 'desktop-paste-menu'
+    # The additional Search item introduces menu scrolling on 800x600.
+    $pasteY=if((Get-Content -LiteralPath "$guest\version.txt") -contains "File Search API: 1.0"){416}else{403}
+    Move-To 70 $pasteY; Click-Left
+    Wait-Serial 'FILEOPS PASTE COMPLETE' 20
+    $seen=Read-Serial
+    if($seen -notmatch '(?im)^MOVE D:\\HELLO\.TXT -> C:\\Desktop\\HELLO\.TXT\r?$' -or $seen -notmatch '(?m)^FILEOPS CUT CONSUMED\r?$'){throw 'Desktop move or Cut consumption failed'}
+    Start-Sleep -Milliseconds 500
+    Screenshot 'desktop-after-paste'
+    Send-Keys 'd' 'OPEN C:\DESKTOP'
+    Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+    # The foreground Shell uses the same clipboard. Copy the fourth icon
+    # (the new file), then attempt Paste on the same desktop; no overwrite.
+    Move-To 55 280; Right-Click; Wait-Serial 'DESKTOP CONTEXT MENU OPEN'
+    Screenshot 'desktop-copy-menu'
+    Send-Keys 'home down ret' 'DESKTOP COPY'
+    Move-To 300 300; Right-Click; Wait-Serial 'DESKTOP CONTEXT MENU OPEN'
+    if((Get-Content -LiteralPath "$guest\version.txt") -contains 'File Transfer Manager: 1.0'){
+        Send-Keys 'home ret' 'TRANSFER UI READY'
+        Send-Keys 's' 'TRANSFER SKIP'
+        Send-Keys 'esc' 'TRANSFER UI CLOSED'
+    }else{
+        Send-Keys 'home ret' 'DESKTOP PASTE BLOCKED'
+        Send-Keys 'home ret' 'FILES GUI READY'
+        Wait-Serial 'READY'
+    }
+    Send-Keys 'f11' 'FILES GUI MAXIMIZED'
+    # Navigate to D: using the fixed sidebar and paste the desktop file.
+    Move-To 50 190; Click-Left; Wait-Serial 'OPEN D:\'
+    Move-To 250 200; Right-Click; Wait-Serial 'FILES CONTEXT MENU OPEN'
+    Send-Keys 'home ret'; Wait-Serial 'FILEOPS PASTE COMPLETE' 20
+    if((Read-Serial) -notmatch '(?im)^COPY C:\\Desktop\\HELLO\.TXT -> D:\\HELLO\.TXT\r?$'){throw 'Copy from Desktop did not commit'}
+    Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'esc' 'DESKTOP READY'
+    Record-Result 'PASS Files and Desktop / real right click, shared clipboard, background copy and Cut/Paste while Files stays open'
+} -ramMiB 64
+}
 if(Test-StockGroup 'applications'){
 Invoke-Guest 'applications' {
     Send-Keys 'esc' 'DESKTOP READY'
@@ -2449,6 +3185,128 @@ Invoke-Guest 'applications' {
 # Move from an arbitrary cursor position to exact coordinates using bounded PS/2 packets.
 # Open the Editor shortcut as the first graphical application, before Files
 # has ever initialized the native GUI backend. Exercise the actual open dialog.
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'editor-clipboard'){
+Invoke-Guest 'editor-clipboard' {
+    function Chord([string]$modifier,[string]$key,[string]$expected='') {
+        Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data=$modifier},@{type='qcode';data=$key});'hold-time'=60}
+        Start-Sleep -Milliseconds 150
+        if($expected){Wait-Serial $expected}
+    }
+    function Right-Click {
+        foreach($down in $true,$false){Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='right';down=$down}})};Start-Sleep -Milliseconds 60}
+    }
+    Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'ret' 'FILES GUI READY';Wait-Serial 'READY'
+    Send-Keys 'ret' 'OPEN C:\'
+    Send-Keys 'f5' 'CLIPBOARD C:\HELLO.TXT'
+    Send-Keys 'down ret' 'EDITOR GUI READY'
+    Wait-Serial 'EDIT C:\Привіт.txt'
+    Chord 'ctrl' 'a' 'EDITOR SELECT ALL'
+    Chord 'ctrl' 'v' 'EDITOR PASTE BLOCKED' # file-list clipboard cannot replace selected text
+    Screenshot 'editor-selected-utf8'
+    Chord 'ctrl' 'c' 'EDITOR COPY'
+    # Click the exposed desktop's Editor shortcut while two windows remain open.
+    Move-To 32 124;Double-Click-Left;Wait-Serial 'EDITOR GUI READY';Wait-Serial 'EDITOR NEW'
+    Chord 'ctrl_r' 'v' 'EDITOR PASTE'
+    # Shift+Left selects the CRLF as a unit, Cut removes it, and Paste restores it.
+    Chord 'shift' 'left'
+    Chord 'ctrl' 'x' 'EDITOR CUT'
+    Send-Keys 'f2' 'EDITOR SAVE AS';Wait-Serial 'FILE DIALOG WINDOW READY'
+    Send-Keys 'c l i p c u t dot t x t ret' 'SAVED C:\clipcut.txt'
+    Chord 'ctrl' 'v' 'EDITOR PASTE'
+    Send-Keys 'f4' 'EDITOR SAVE AS';Wait-Serial 'FILE DIALOG WINDOW READY'
+    Send-Keys 'c l i p o u t dot t x t ret' 'SAVED C:\clipout.txt'
+    # Mouse selection of the first Cyrillic code point, then context-menu Copy.
+    Send-Keys 'f11';Start-Sleep -Milliseconds 250
+    Move-To 18 72
+    Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='left';down=$true}})}
+    Start-Sleep -Milliseconds 80;Move-Pointer 9 0;Start-Sleep -Milliseconds 150
+    Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='left';down=$false}})}
+    Start-Sleep -Milliseconds 150;Screenshot 'editor-mouse-selected'
+    Add-Type -AssemblyName System.Drawing
+    $bmp=[Drawing.Bitmap]::new("$directory\editor-mouse-selected.png")
+    try {if(($bmp.GetPixel(21,83).ToArgb() -band 0xffffff) -ne 0xb8dcea){throw 'Selected glyph background not rendered'}}finally{$bmp.Dispose()}
+    Right-Click;Wait-Serial 'EDITOR CONTEXT MENU OPEN';Screenshot 'editor-clipboard-menu'
+    Send-Keys 'home ret' 'EDITOR COPY'
+    Chord 'ctrl' 'a' 'EDITOR SELECT ALL'
+    Chord 'ctrl' 'v' 'EDITOR PASTE'
+    Send-Keys 'f4' 'EDITOR SAVE AS';Wait-Serial 'FILE DIALOG WINDOW READY'
+    Send-Keys 'c l i p c h dot t x t ret' 'SAVED C:\clipch.txt'
+    Send-Keys 'esc' 'WM CLOSE'
+    Send-Keys 'esc' 'WM CLOSE'
+    Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+    Send-Keys 'esc' 'DESKTOP READY'
+    Send-Keys 'home down ret' 'EDITOR TEXT READY';Wait-Serial 'EDITOR NEW'
+    Chord 'ctrl' 'v' 'EDITOR PASTE'
+    Send-Keys 'f2' 'EDITOR SAVE AS'
+    Send-Keys 'c l i p t e x t dot t x t ret' 'SAVED C:\cliptext.txt'
+    Send-Keys 'esc' 'DESKTOP READY'
+} -ramMiB 64
+# Independent FAT32 byte-level readback of the bytes saved through Editor.
+$original="Привіт, світе!`r`n"
+foreach($case in @(@{sfn='CLIPCUT TXT';expected=$original.Substring(0,$original.Length-2)},@{sfn='CLIPOUT TXT';expected=$original},@{sfn='CLIPCH  TXT';expected=$original.Substring(0,1)},@{sfn='CLIPTEXTTXT';expected=$original.Substring(0,1)})){
+    $result=& "$root\tools\verify-system.ps1" -Directory $directory -Guest $guest -ProbeRootSfn $case.sfn
+    $hex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($case.expected))
+    if($result -notmatch ('ROOT PROBE HEX='+[regex]::Escape($hex)+' SHA256=')){throw "Incorrect saved bytes for $($case.sfn): $result"}
+    Record-Result "PASS Clipboard Editor byte readback $($case.sfn) $hex"
+}
+Record-Result 'PASS Editor clipboard / actual Ctrl+C/X/V/A, Shift selection, mouse selection, menu Copy, file-data rejection, independent Ring 3 clients and text mode'
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'clipboard-history'){
+    if(!$hasClipboardHistory){throw 'Selected image predates Clipboard History'}
+    Invoke-Guest 'clipboard-history' {
+        function Chord([string]$key,[string]$expected=''){
+            Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data=$key});'hold-time'=60}
+            Start-Sleep -Milliseconds 150
+            if($expected){Wait-Serial $expected}
+        }
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'down ret' 'EDITOR GUI READY';Wait-Serial 'EDITOR NEW'
+        Send-Keys 'a';Chord 'a' 'EDITOR SELECT ALL';Chord 'c' 'EDITOR COPY'
+        Send-Keys 'b';Chord 'a' 'EDITOR SELECT ALL';Chord 'c' 'EDITOR COPY'
+        Move-To 200 180
+        foreach($down in $true,$false){Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='right';down=$down}})};Start-Sleep -Milliseconds 60}
+        Wait-Serial 'EDITOR CONTEXT MENU OPEN'
+        Send-Keys 'home down down down right home'
+        Screenshot 'clipboard-history-menu'
+        Send-Keys 'ret' 'CLIP HISTORY RESTORE'
+        Chord 'a' 'EDITOR SELECT ALL';Chord 'v' 'EDITOR PASTE'
+        Send-Keys 'f2' 'EDITOR SAVE AS';Wait-Serial 'FILE DIALOG WINDOW READY'
+        Send-Keys 'h i s t o r y dot t x t ret' 'SAVED C:\history.txt'
+        Send-Keys 'esc' 'WM CLOSE'
+        Send-Keys 'esc' 'DESKTOP READY'
+    } -ramMiB 64
+    $result=& "$root\tools\verify-system.ps1" -Directory $directory -Guest $guest -ProbeRootSfn 'HISTORY TXT'
+    if($result -notmatch 'ROOT PROBE HEX=61 SHA256='){throw "History restore did not produce the original byte: $result"}
+    Record-Result 'PASS clipboard history restored through Editor context menu, then pasted and saved, verified byte 61'
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'editor-clipboard-large'){
+    Push-Location -LiteralPath $directory
+    try {& "$build\x64\tests\Release\fs_checks.exe" large-editor-write;if($LASTEXITCODE){throw 'Cannot prepare large Editor fixture'}}finally{Pop-Location}
+    Invoke-Guest 'editor-clipboard-large' {
+        function Chord([string]$key,[string]$expected) {
+            Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data='ctrl'},@{type='qcode';data=$key});'hold-time'=60}
+            Wait-Serial $expected 20
+        }
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'home right ret' 'EDITOR GUI READY';Wait-Serial 'EDITOR NEW'
+        Send-Keys 'f3' 'EDITOR OPEN';Wait-Serial 'FILE DIALOG WINDOW READY'
+        Send-Keys 'l a r g e minus e d i t o r dot t x t ret' 'EDIT C:\large-editor.txt'
+        Chord 'a' 'EDITOR SELECT ALL';Chord 'c' 'EDITOR COPY'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'home down ret' 'EDITOR TEXT READY';Wait-Serial 'EDITOR NEW'
+        Chord 'v' 'EDITOR PASTE'
+        Send-Keys 'x f2' 'EDITOR SAVE AS'
+        Send-Keys 'l a r g e minus e d i t o r dot t x t ret' 'EDITOR REPLACE?'
+        Send-Keys 'y' 'EDITOR VERSION REPLACE?'
+        Send-Keys 'y' 'SAVED C:\large-editor.txt'
+        Send-Keys 'esc' 'DESKTOP READY'
+    } -ramMiB 64
+    Push-Location -LiteralPath $directory
+    try {$result=& "$build\x64\tests\Release\fs_checks.exe" large-editor-verify;if($LASTEXITCODE){throw 'Large clipboard byte verification failed'};Record-Result ($result -join "`n")}finally{Pop-Location}
+    Record-Result 'PASS large Editor clipboard / copied a >16 KiB Unicode document from GUI to a fresh text-mode Editor, grew storage and verified all saved bytes'
 }
 if(Test-StockGroup 'editor'){
 Invoke-Guest 'editor-shell' {
@@ -2901,6 +3759,45 @@ function Test-BootFixture([string]$kind) {
                 Send-Keys 'esc' 'READY'
                 Send-Keys 'f5' 'CLIPBOARD C:\HELLO.TXT'
             } -single $true
+        } elseif ($kind -eq 'pages' -and $env:OS_QEMU_STOCK_GROUP -eq 'selection-pages') {
+            Invoke-Guest 'selection-pages' {
+                function Chord([string]$modifier,[string]$key,[string]$expected=''){
+                    Invoke-Qmp 'send-key' @{keys=@(@{type='qcode';data=$modifier},@{type='qcode';data=$key});'hold-time'=60}
+                    Start-Sleep -Milliseconds 180;if($expected){Wait-Serial $expected}
+                }
+                Send-Keys 'esc' 'DESKTOP READY'
+                Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+                Send-Keys 'ret' 'FILES GUI READY';Wait-Serial 'READY'
+                Send-Keys 'ret' 'OPEN C:\'
+                Send-Keys 'end ret' 'OPEN C:\PAGES'
+                Send-Keys 'f11' 'FILES GUI MAXIMIZED'
+                Chord 'ctrl' 'a' 'FILES SELECTED 17'
+                Chord 'ctrl' 'c' 'COPY GROUP 17'
+                Send-Keys 'pgdn';Screenshot 'selected-page-two'
+                Send-Keys 'home'
+                Chord 'shift' 'end' 'FILES SELECTED 17'
+                Chord 'ctrl' 'c' 'COPY GROUP 17'
+                Send-Keys 'd' 'OPEN C:\DESKTOP'
+                Chord 'ctrl' 'v'
+                Wait-Serial 'FILEOPS PASTE COMPLETE' 60
+                $seen=Read-Serial
+                if(([regex]::Matches($seen,'(?im)^COPY C:\\PAGES\\[^\r\n]+ -> C:\\Desktop\\[^\r\n]+\r?$')).Count -ne 17){throw 'Dynamic queue did not transfer all 17 files'}
+                if((Get-Content -LiteralPath "$guest\version.txt") -contains 'File Transfer Manager: 1.0'){
+                    Chord 'ctrl' 'v';Wait-Serial 'TRANSFER UI READY'
+                    $decisionOffset=$script:offset;Send-Keys 'a k' 'TRANSFER APPLY ALL';$script:offset=$decisionOffset
+                }else{
+                    Chord 'ctrl' 'v';Wait-Serial 'FILES PASTE BLOCKED' -Prefix
+                    Send-Keys 'pgdn'
+                    Move-To 250 500
+                    foreach($down in $true,$false){Invoke-Qmp 'input-send-event' @{events=@(@{type='btn';data=@{button='right';down=$down}})};Start-Sleep -Milliseconds 60}
+                    Wait-Serial 'FILES CONTEXT MENU OPEN'
+                    Send-Keys 'home down ret'
+                }
+                Wait-Serial 'FILEOPS PASTE COMPLETE' 60
+                if(([regex]::Matches((Read-Serial),'(?im)^COPY C:\\PAGES\\[^\r\n]+ -> C:\\Desktop\\[^\r\n]+ \(copy 2\)\.[^\r\n]+\r?$')).Count -ne 17){throw 'Keep both did not commit all 17 siblings'}
+                if((Get-Content -LiteralPath "$guest\version.txt") -contains 'File Transfer Manager: 1.0'){Send-Keys 'esc' 'TRANSFER UI CLOSED'}
+                Record-Result 'PASS cross-page selection and dynamic queue / 17 files copied, 17 explicit Keep-both siblings'
+            } -single $true -ramMiB 64
         } else {
             Invoke-Guest 'pages' {
                 Send-Keys 'ret' 'OPEN C:\'
@@ -3189,6 +4086,7 @@ Record-Result 'PASS optional Display Server missing, kernel fallback and indepen
 Test-BootFixture 'no-wm'
 Record-Result 'PASS optional Window Manager missing, kernel fallback and independent Editor'
 }
+if($env:OS_QEMU_STOCK_GROUP -eq 'selection-pages'){Test-BootFixture 'pages'}
 if(Test-StockGroup 'pages'){
 Test-BootFixture 'pages'
 Record-Result 'PASS paging, persistent graphics session, all modes, settings and editor readback on separate copy'

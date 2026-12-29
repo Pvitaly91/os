@@ -2706,6 +2706,9 @@ static void get_fileinfo (
 #if FF_FS_CRTIME
 		fno->crtime = ld_16(fs->dirbuf + XDIR_CrtTime + 0);	/* Created time */
 		fno->crdate = ld_16(fs->dirbuf + XDIR_CrtTime + 2);	/* Created date */
+		fno->actime = ld_16(fs->dirbuf + XDIR_AccTime);
+		fno->acdate = ld_16(fs->dirbuf + XDIR_AccTime + 2);
+		fno->actime_valid = 1;
 #endif
 		return;
 	} else
@@ -2792,6 +2795,9 @@ static void get_fileinfo (
 #if FF_FS_CRTIME
 	fno->crtime = ld_16(dp->dir + DIR_CrtTime + 0);	/* Created time */
 	fno->crdate = ld_16(dp->dir + DIR_CrtTime + 2);	/* Created date */
+	fno->acdate = ld_16(dp->dir + DIR_LstAccDate);
+	fno->actime = 0;
+	fno->actime_valid = 0;
 #endif
 }
 

@@ -29,6 +29,9 @@ struct Entry {
     char name[NameCapacity];
     FileSize size;
     bool directory, readOnly, hidden, system, archive;
+    // Native FAT packed date/time (date in high word); zero means absent.
+    uint32_t created,modified,accessed;
+    bool accessTime;
 };
 struct Space {
     const char* type;
@@ -57,6 +60,8 @@ public:
     virtual Error read(void*, size_t length, size_t& done) = 0;
     virtual Error closeRead() = 0;
     virtual Error createNew(const Path&) = 0;
+    // Open an existing regular file for append only if its length matches.
+    virtual Error openAppend(const Path&,FileSize) { return Error::denied; }
     virtual Error write(const void*, size_t length) = 0;
     virtual Error closeWrite() = 0;
 protected:
@@ -76,6 +81,17 @@ struct FileVersion {
     uint8_t digest[32];
 };
 static_assert(sizeof(FileVersion)==40,"file version wire layout");
+// Private state of a phased file operation. The trusted Ring 3 service owns
+// it; each call reopens and closes the files under the storage lock.
+enum class TransferPhase : uint32_t { Begin=1, Step, Commit, Abort, RemoveEmptyDir };
+struct TransferState {
+    FileVersion previous;
+    FileSize total,done;
+    uint32_t hadOld,committed;
+    char temporary[13]; uint8_t padding[3];
+};
+static_assert(sizeof(TransferState)==80,"transfer wire layout");
+constexpr FileSize TransferQuantum=64*1024;
 class Files {
     Volume* volumes_[26]{};
     uint32_t recoveryMask_{};
@@ -95,6 +111,7 @@ public:
     Error mkdir(const Path&);
     Error remove(const Path&);
     Error rename(const Path&, const Path&);
+    Error mutate(const Path&,const Path*,bool directory,FileSize expectedSize);
     Error create(const Path&, const void*, size_t);
     // Save an existing regular file using the same staged replacement as copy.
     Error save(const Path&, const void*, size_t, Error* primary = nullptr);
@@ -107,6 +124,7 @@ public:
     Error read(const Path&, void*, size_t, size_t& done, FileSize offset = 0);
     // On recovery failure, also report the original operation's error.
     Error copy(const Path&, const Path&, Replace replace = Replace::no, Error* primary = nullptr);
+    Error fileTransfer(const Path&,const Path&,TransferPhase,bool move,bool replace,TransferState&);
 };
 }
 

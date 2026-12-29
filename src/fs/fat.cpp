@@ -32,6 +32,10 @@ static void describe(const FILINFO& fi, Entry& out) {
     out.hidden = (fi.fattrib & AM_HID) != 0;
     out.system = (fi.fattrib & AM_SYS) != 0;
     out.archive = (fi.fattrib & AM_ARC) != 0;
+    out.modified = (uint32_t(fi.fdate)<<16)|fi.ftime;
+    out.created = (uint32_t(fi.crdate)<<16)|fi.crtime;
+    out.accessed = (uint32_t(fi.acdate)<<16)|fi.actime;
+    out.accessTime = fi.actime_valid != 0;
 }
 void FatVolume::native(const Path& p, char* dest) const {
     dest[0] = char('0' + slot_);
@@ -178,6 +182,15 @@ Error FatVolume::createNew(const Path& p) {
     FRESULT r=f_open(&out_,path,FA_CREATE_NEW | FA_WRITE);
     trace_io("create",slot_,r,0,0);
     return result(r);
+}
+Error FatVolume::openAppend(const Path& p,FileSize expected) {
+    char path[PathCapacity];native(p,path);
+    auto e=result(f_open(&out_,path,FA_WRITE|FA_OPEN_EXISTING));
+    if(e!=Error::ok)return e;
+    if(f_size(&out_)!=expected)e=Error::conflict;
+    else e=result(f_lseek(&out_,expected));
+    if(e!=Error::ok)closeWrite();
+    return e;
 }
 Error FatVolume::write(const void* buf, size_t len) {
     const BYTE* data = static_cast<const BYTE*>(buf);

@@ -5,6 +5,13 @@
 #include "core/windows.hpp"
 #include "core/display_protocol.hpp"
 #include "core/wm_protocol.hpp"
+#ifdef OS_KERNEL_GUI
+#include "core/drag_drop.hpp"
+#include "core/clipboard_store.hpp"
+#include "core/session.hpp"
+#include "physical.hpp"
+#include "interrupts.hpp"
+#endif
 
 namespace {
 using namespace os::app;
@@ -24,7 +31,7 @@ bool compositorFailed;
 os::wm::Decide manager;
 bool (*managedPanel)(Bar&);
 void (*desktopPainter)();
-void (*desktopLauncher)(int,const Pointer*,bool);
+bool (*desktopLauncher)(int,const Pointer*,bool);
 bool desktopFresh,desktopRetained;
 unsigned panelAccent;
 uint32_t panelTime;
@@ -33,6 +40,13 @@ int screenW,screenH,barY;
 unsigned reserved=os::window::None;
 uint32_t pendingOwner;
 Pointer pendingPointer;
+#ifdef OS_KERNEL_GUI
+char* dragData{};
+os::drag::Info dragInfo{};
+uint32_t dragSource{},dragTarget{},dragDeadline{},pressOwner{};
+int pressX{},pressY{};
+bool held{},dragStarted{},dropNotice{};
+#endif
 using os::window::None;
 void log(const char* s) {if(logger)logger(s);}
 unsigned layer(unsigned i) {return SURFACE_WINDOW+i;}
@@ -180,6 +194,9 @@ void remove(uint32_t pid) {
     const Rect old=windows.at(i)->frame;
     const uint32_t parent=windows.at(i)->modalParent;const bool wasFocused=windows.focus()==i;
     if(pendingOwner==pid)pendingOwner=0;
+#ifdef OS_KERNEL_GUI
+    os::drag::detach(pid);
+#endif
     windows.remove(i); g->target(SURFACE_SCREEN); g->dropWindow(layer(i));
     if(parent && wasFocused && windows.find(parent)!=None)activate(windows.find(parent));
     repaint(old); taskbar();
@@ -189,15 +206,26 @@ void remove(uint32_t pid) {
 }
 int pending(uint32_t pid,Pointer* p) {
     auto* r=windows.at(windows.find(pid)); if(!r || !focused(pid))return 0;
+    #ifdef OS_KERNEL_GUI
+    if(dragTarget==pid && dropNotice){
+        dropNotice=false;if(p){*p={};p->x=dragInfo.x;p->y=dragInfo.y;}return K_DROP;
+    }
+#endif
     if(pendingOwner==pid){if(p)*p=pendingPointer;pendingOwner=0;return K_POINTER;}
     if(r->refresh && !r->minimized){r->refresh=false;return K_WINDOW_REFRESH;}
     return 0;
 }
 int route(uint32_t pid,int key,const Pointer* p) {
     const auto i=windows.find(pid); if(i==None)return 1;
+    // Start is an application launcher, not a minimize-all command. Route
+    // the left click through the same retained Desktop broker as its menus.
+    if(desktopLauncher&&key==K_POINTER&&p&&(p->pressed&1)&&!windows.at(i)->capture&&
+        desktop::Layout({unsigned(screenW),unsigned(screenH),PIXEL_XRGB8888}).desktopButton().contains(p->x,p->y)){
+        if(desktopLauncher(K_START,p,true))return 0;
+    }
     WmRequest q{};q.kind=WmRoute;q.width=screenW;q.height=screenH;q.barY=barY;
     q.slot=i;q.key=key==K_POINTER && !p?0:key;q.x=q.y=-1;
-    if(q.key==K_POINTER){q.x=p->x;q.y=p->y;q.buttons=p->buttons;q.pressed=p->pressed;}
+    if(q.key==K_POINTER){q.x=p->x;q.y=p->y;q.buttons=p->buttons&PointerButtons;q.pressed=p->pressed;}
     for(unsigned n=0;n<windows.count();++n){const auto j=windows.atZ(n);const auto& row=*windows.at(j);
         // A blocked modal owner resolves back to its dialog. Exclude that
         // alias from the keyboard cycle so F12 can actually leave the dialog.
@@ -205,13 +233,19 @@ int route(uint32_t pid,int key,const Pointer* p) {
         q.rows[q.count++]={j,unsigned(row.minimized?WmMinimized:0)|unsigned(row.capture?WmCaptured:0),wire(row.frame)};}
     // Only policy-changing input needs an RPC. Ordinary keys/motion do not
     // change the active window; keep delivery to the existing owner local.
-    WmResponse r{};if(!decide(q,r,key==K_F12 || (key==K_POINTER && p && (p->pressed&1))))return 0;
+    WmResponse r{};if(!decide(q,r,key==K_F12 || (key==K_POINTER && p && (p->pressed&3))))return 0;
+    // The document broker coalesces refresh notifications even for an
+    // inactive Files client. Dismiss its local popup after a press routed
+    // outside the owner or a keyboard focus change, before it can dispatch
+    // a command on the next focus. Native clients use WinDismissPopup.
+    if(!r.deliver && ((key==K_POINTER && p && (p->pressed&3)) || key==K_F12))
+        if(auto* previous=windows.at(i))previous->fileChanged=true;
     for(unsigned j=0;j<WmSlots;++j)if(r.minimize&(1u<<j))minimize(j);
     if(r.activate!=WmNone){const auto target=modalTarget(r.activate);activate(target);if(r.forward && target==r.activate){pendingOwner=windows.at(target)->owner;pendingPointer=*p;}}
     if(desktopLauncher){
         const bool desktop=key==K_POINTER && p && p->y<barY &&
             !windows.at(i)->capture && windows.hit(p->x,p->y)==None;
-        desktopLauncher(key,p,desktop && (!(p->pressed&1) || !r.deliver));
+        if(desktopLauncher(key,p,desktop && (!(p->pressed&1) || !r.deliver)))return 0;
     }
     return int(r.deliver);
 }
@@ -356,7 +390,7 @@ int inputCore(GuiWindow* win,int k,const Pointer* p) {
     GuiWindow& w=*win;
     if (k==K_POINTER && p) { w.pointerX=p->x; w.pointerY=p->y; }
     auto q=geometryRequest(w,WmGeometry);q.key=k==K_POINTER && !p?0:k;
-    if(q.key==K_POINTER){q.buttons=p->buttons;q.pressed=p->pressed;}
+    if(q.key==K_POINTER){q.buttons=p->buttons&PointerButtons;q.pressed=p->pressed;}
     WmResponse r{};
     if(!decide(q,r,w.managed && (k==K_F11 || (!w.capture && k==K_POINTER && p && (p->pressed&1)))))return GUI_PASS;
     if(w.cached && g->prepareWindow && (r.state.frame.w!=w.frame.w || r.state.frame.h!=w.frame.h)){
@@ -452,6 +486,92 @@ int readDialog(const GuiWindow*,TuiDialog*){return TUI_CANCEL;}
 #endif
 }
 #ifdef OS_KERNEL_GUI
+namespace os::drag {
+void clear(){
+    if(dragData)x86::release(dragData,memory::Owner::Kernel);
+    dragData=nullptr;dragInfo={};dragSource=dragTarget=dragDeadline=0;
+    dragStarted=dropNotice=false;
+}
+void detach(uint32_t pid){if(pid==dragTarget || (pid==dragSource && !dragTarget))clear();}
+uint32_t begin(uint32_t owner,const char* data,uint32_t bytes,uint32_t items,int x,int y){
+    if(dragTarget && int32_t(x86::timerTicks()-dragDeadline)>=0)clear();
+    if(dragData)return user::Busy;
+    if(!held || pressOwner!=owner || pressX!=x || pressY!=y || !data || !bytes ||
+       bytes>clipboard::MaxBytes || !items || items>clipboard::MaxItems)return user::Denied;
+    auto* next=static_cast<char*>(x86::allocate(bytes,memory::Owner::Kernel));
+    if(!next)return user::OutOfMemory;
+    memcpy(next,data,bytes);
+    if(!clipboard::validPaths(reinterpret_cast<const uint8_t*>(next),bytes,items)){
+        x86::release(next,memory::Owner::Kernel);return user::BadArgument;
+    }
+    dragData=next;dragSource=owner;dragInfo={items,bytes,Default,fileRevision(),x,y};
+    log("DRAG ARMED\r\n");return user::Ok;
+}
+uint32_t control(uint32_t pid,const Request& r,bool desktopClient){
+    const uint32_t owner=desktopClient?Desktop:pid;
+    if(dragTarget && int32_t(x86::timerTicks()-dragDeadline)>=0)clear();
+    if(r.op==Register){
+        auto* row=windows.at(windows.find(pid));if(!row)return user::Denied;
+        row->dropTarget=true;return user::Ok;
+    }
+    if(r.op==Begin)return begin(owner,reinterpret_cast<const char*>(r.data),r.bytes,r.items,r.x,r.y);
+    if(r.op==Cancel){if(owner!=dragSource && owner!=dragTarget)return user::Denied;clear();return user::Ok;}
+    if(!dragData || dragTarget!=owner)return user::Empty;
+    if(fileRevision()!=dragInfo.revision){clear();return uint32_t(Error::conflict);}
+    if(r.op==Query){*reinterpret_cast<Info*>(r.out)=dragInfo;return user::Ok;}
+    if(r.op==Take){
+        if(r.bytes<dragInfo.bytes)return user::BadArgument;
+        memcpy(reinterpret_cast<void*>(r.data),dragData,dragInfo.bytes);
+        *reinterpret_cast<Info*>(r.out)=dragInfo;clear();return user::Ok;
+    }
+    return user::BadArgument;
+}
+int input(int key,const Pointer& p,bool managed){
+    if(dragTarget && int32_t(x86::timerTicks()-dragDeadline)>=0)clear();
+    if(key!=K_POINTER){
+        if(key==K_ESC && dragData && !dragTarget){clear();held=false;log("DRAG CANCEL\r\n");return -1;}
+        return 0;
+    }
+    const bool down=(p.buttons&1)!=0;
+    if(p.pressed&1){
+        auto slot=managed?windows.hit(p.x,p.y):None;
+        pressOwner=slot==None?Desktop:windows.at(slot)->owner;
+        // Do not arm a drag on a hidden/modal-blocked client or window chrome.
+        if(slot!=None){const auto& row=*windows.at(slot);
+            if(modalTarget(slot)!=slot || row.capture || p.y<row.frame.y+28 || p.x<=row.frame.x ||
+               p.x>=row.frame.x+row.frame.w-1 || p.y>=row.frame.y+row.frame.h-1)pressOwner=0;}
+        if(managed && p.y>=barY)pressOwner=0;
+        pressX=p.x;pressY=p.y;
+    }
+    held=down;
+    if(!dragData || dragTarget)return 0;
+    if(!dragStarted && moved(p.x,p.y,dragInfo.x,dragInfo.y)){
+        dragStarted=true;log("DRAG START\r\n");
+    }
+    if(down)return dragStarted?-1:0;
+    if(!dragStarted){clear();return 0;}
+    if(fileRevision()!=dragInfo.revision){clear();log("DRAG STALE\r\n");return -1;}
+    dragInfo.effect=effect(p.buttons);dragInfo.x=p.x;dragInfo.y=p.y;
+    const auto slot=managed?windows.hit(p.x,p.y):None;
+    if(managed && p.y>=barY){clear();return -1;}
+    if(slot!=None){
+        const auto* row=windows.at(slot);
+        if(!row->dropTarget || modalTarget(slot)!=slot || row->capture || p.y<row->frame.y+28 ||
+           p.x<=row->frame.x || p.x>=row->frame.x+row->frame.w-1 || p.y>=row->frame.y+row->frame.h-1){
+            clear();log("DRAG REJECTED\r\n");return -1;
+        }
+        dragTarget=row->owner;dropNotice=true;dragDeadline=x86::timerTicks()+1000;
+        activate(slot);log("DRAG DROP WINDOW\r\n");return -1;
+    }
+    dragTarget=Desktop;dragDeadline=x86::timerTicks()+1000;
+    log("DRAG DROP DESKTOP\r\n");
+    if(!managed)return K_DROP;
+    if(!desktopLauncher || !desktopLauncher(K_DROP,&p,true))clear();
+    return -1;
+}
+}
+#endif
+#ifdef OS_KERNEL_GUI
 void gui_backend_window_table(os::window::Table* table){windowTable=table;}
 #endif
 void gui_backend_set_modal(uint32_t child,uint32_t parent){windows.setModal(windows.find(child),parent);}
@@ -495,7 +615,7 @@ void os::app::gui_backend_panel(bool (*render)(Bar&)) {managedPanel=render;}
 void os::app::gui_backend_desktop(void (*paint)(),bool fresh) {
     desktopPainter=paint;desktopFresh=fresh;desktopRetained=false;
 }
-void os::app::gui_backend_desktop_launch(void (*launch)(int,const Pointer*,bool)) {desktopLauncher=launch;}
+void os::app::gui_backend_desktop_launch(bool (*launch)(int,const Pointer*,bool)) {desktopLauncher=launch;}
 void os::app::gui_backend_refresh(uint32_t except) {
     for(unsigned n=0;n<windows.count();++n)if(auto* r=windows.at(windows.atZ(n)))if(r->owner!=except)r->refresh=true;
 }

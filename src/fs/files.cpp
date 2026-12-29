@@ -54,7 +54,11 @@ static Path journalPath(char drive) {
     Path p;Path::parse(name,p);return p;
 }
 static bool reserved(const Path& p) {
-    return p.name()==p.text()+3 && equalName(p.name(),"OSRECV.JRN");
+    if(p.name()==p.text()+3 && equalName(p.name(),"OSRECV.JRN"))return true;
+    const char* s=p.name();
+    if(strlen(s)!=12 || (s[0]!='F' && s[0]!='f') || (s[1]!='O' && s[1]!='o') || !equalName(s+8,".TMP"))return false;
+    for(unsigned i=2;i<8;++i)if(!strchr("0123456789ABCDEFabcdef",s[i]))return false;
+    return true;
 }
 // The kernel serializes all filesystem calls. Never mutate a volume while an
 // unresolved transaction is present (including an unrecognized journal).
@@ -151,6 +155,22 @@ Error Files::rename(const Path& a, const Path& b) {
     auto e=writable(*v,a);if(e==Error::ok)e=writable(*v,b);
     return e==Error::ok?v->rename(a,b):e;
 }
+Error Files::mutate(const Path& a,const Path* b,bool directory,FileSize size){
+    StorageGuard guard;if(!guard)return Error::busy;
+    if(a.root() || (b && (b->root() || a.drive()!=b->drive())))return Error::denied;
+    auto* v=get(a.drive());if(!v)return Error::missingDrive;
+    auto e=writable(*v,a);if(e!=Error::ok)return e;
+    Entry info{};e=v->stat(a,info);if(e!=Error::ok)return e;
+    if(info.readOnly || info.hidden || info.system)return Error::denied;
+    if(info.directory!=directory || (!directory && info.size!=size))return Error::conflict;
+    if(b){
+        e=writable(*v,*b);if(e!=Error::ok)return e;
+        Entry existing{};e=v->stat(*b,existing);if(e!=Error::notFound)return e==Error::ok?Error::exists:e;
+        e=v->rename(a,*b);
+    }else e=v->remove(a);
+    if(e==Error::ok && v->sync()!=Error::ok)return Error::recovery;
+    return e;
+}
 Error Files::read(const Path& p, void* buf, size_t len, size_t& done, FileSize pos) {
     StorageGuard storageGuard;if(!storageGuard)return Error::busy;
     done = 0;
@@ -185,8 +205,9 @@ Error Files::create(const Path& p, const void* buf, size_t len) {
 }
 
 // Never reuse a pre-existing scratch file, even after an interrupted operation.
-static Error unused(Volume& v, const Path& dst, bool backup, Path& path) {
+static Error unused(Volume& v, const Path& dst, bool backup, Path& path,bool job=false) {
     char name[] = "OS000000.TMP";
+    if(job){name[0]='F';name[1]='O';}
     if (backup) memcpy(name + 9, "BAK", 3);
     Path parent;
     Error e = dst.child("..", parent);
@@ -304,7 +325,7 @@ FileVersion journalDigest(const Journal& j) {
     return fingerprint(start,size_t(j.checksum-start));
 }
 bool scratch(const char* s,const char* suffix) {
-    if(strlen(s)!=12 || memcmp(s,"OS000",5) || strcmp(s+8,suffix))return false;
+    if(strlen(s)!=12 || (memcmp(s,"OS000",5) && (memcmp(s,"FO000",5) || strcmp(suffix,".TMP"))) || strcmp(s+8,suffix))return false;
     for(unsigned i=5;i<8;++i)if(!strchr("0123456789ABCDEF",s[i]))return false;
     return true;
 }
@@ -510,6 +531,87 @@ Error Files::copy(const Path& a, const Path& b, Replace replace, Error* primary)
     if(e!=Error::ok)return abortJournal(*dst,b.drive(),e,primary);
 
     return publish(*dst,target,output,backup,true,primary);
+}
+
+Error Files::fileTransfer(const Path& a,const Path& b,TransferPhase phase,bool move,bool replace,TransferState& s) {
+    StorageGuard guard;if(!guard)return Error::busy;
+    auto* src=get(a.drive());auto* dst=get(b.drive());
+    if(!src || !dst)return Error::missingDrive;
+    if(a.root() || b.root() || reserved(a) || reserved(b))return Error::denied;
+    if(phase==TransferPhase::RemoveEmptyDir){
+        if(!move || replace || s.temporary[0] || s.committed)return Error::invalid;
+        if(a.drive()==b.drive() && equalName(a.text(),b.text()))return Error::invalid;
+        Entry from{},to{};auto e=src->stat(a,from);if(e!=Error::ok)return e;
+        e=dst->stat(b,to);if(e!=Error::ok)return e;
+        if(!from.directory || !to.directory || from.readOnly || from.system || from.hidden)return Error::denied;
+        // Check type and unlink under the same storage lock. A newly created
+        // regular file at the old directory name must never be removed.
+        e=writable(*src,a);if(e!=Error::ok)return e;
+        e=src->remove(a);if(e==Error::ok)e=src->sync();return e;
+    }
+    auto e=writable(*dst,b);if(e!=Error::ok)return e;
+    Path parent,temp;
+    if(b.child("..",parent)!=Error::ok)return Error::invalid;
+    if(phase==TransferPhase::Begin){
+        if(s.temporary[0] || s.committed)return Error::invalid;
+        Entry input{},old{};
+        e=src->stat(a,input);if(e!=Error::ok)return e;
+        if(input.directory || (move && (input.readOnly || input.system || input.hidden)))return Error::denied;
+        if(move){e=writable(*src,a);if(e!=Error::ok)return e;}
+        e=dst->stat(b,old);const bool exists=e==Error::ok;
+        if(!exists && e!=Error::notFound)return e;
+        if(exists && src==dst){bool same=false;e=src->sameFile(a,b,same);if(e!=Error::ok)return e;if(same)return Error::invalid;}
+        if(exists && (old.directory || old.readOnly || old.system || old.hidden))return Error::denied;
+        TransferState next{};next.total=input.size;next.hadOld=exists;
+        if(exists){e=versionOf(*dst,b,next.previous);if(e!=Error::ok)return e;}
+        // An Ask/Replace response applies only to the version that caused
+        // the conflict, not to a newer document created while the UI waited.
+        if(s.hadOld && (!exists || !sameVersion(s.previous,next.previous)))return Error::conflict;
+        if(exists && !replace){s=next;return Error::exists;}
+        e=unused(*dst,b,false,temp,true);if(e!=Error::ok)return e;
+        e=dst->createNew(temp);if(e!=Error::ok)return e;
+        e=finish(*dst,temp,Error::ok);if(e!=Error::ok)return e;
+        memcpy(next.temporary,temp.name(),13);s=next;return Error::ok;
+    }
+    if(s.committed || s.hadOld>1 || s.done>s.total || !terminated(s.temporary,sizeof s.temporary) ||
+       memcmp(s.temporary,"FO000",5) || !scratch(s.temporary,".TMP") || parent.child(s.temporary,temp)!=Error::ok)return Error::invalid;
+    if(phase==TransferPhase::Abort){
+        e=dst->remove(temp);if(e==Error::notFound)e=Error::ok;
+        if(e==Error::ok)e=dst->sync();if(e==Error::ok)s.temporary[0]=0;
+        return e;
+    }
+    if(phase==TransferPhase::Step){
+        if(s.done==s.total)return Error::ok;
+        FileSize n=s.total-s.done;if(n>TransferQuantum)n=TransferQuantum;
+        e=src->openRead(a,s.done);if(e!=Error::ok)return e;
+        e=dst->openAppend(temp,s.done);
+        if(e!=Error::ok){src->closeRead();return e;}
+        e=transfer(*src,*dst,n);
+        const auto r=src->closeRead(),w=dst->closeWrite();
+        if(e==Error::ok)e=r;if(e==Error::ok)e=w;
+        if(e==Error::ok)s.done+=n;return e;
+    }
+    if(phase!=TransferPhase::Commit || s.done!=s.total)return Error::invalid;
+    // Recheck both files while keeping the lock until durable publication
+    // and (for Move) source removal. No mismatched or partial copy is published.
+    FileVersion actual{},staged{};
+    e=versionOf(*src,a,actual);if(e!=Error::ok)return e;
+    e=versionOf(*dst,temp,staged);if(e!=Error::ok)return e;
+    if(actual.size!=s.total || !sameVersion(actual,staged))return Error::conflict;
+    if(move){e=writable(*src,a);if(e!=Error::ok)return e;}
+    Entry old{};e=dst->stat(b,old);Path target=b,backup;
+    if(s.hadOld){
+        if(e!=Error::ok || old.directory || old.readOnly || old.system || old.hidden)return Error::conflict;
+        if(src==dst){bool same=false;e=src->sameFile(a,b,same);if(e!=Error::ok)return e;if(same)return Error::conflict;}
+        if(!matches(*dst,b,s.previous))return Error::conflict;
+        e=storedPath(b,old,target);if(e!=Error::ok)return e;
+    }else if(e!=Error::notFound)return e==Error::ok?Error::conflict:e;
+    e=unused(*dst,target,true,backup);if(e!=Error::ok)return e;
+    e=beginJournal(*dst,target,temp,backup,s.hadOld?&s.previous:nullptr,staged,nullptr);if(e!=Error::ok)return e;
+    e=publish(*dst,target,temp,backup,s.hadOld!=0,nullptr);if(e!=Error::ok)return e;
+    s.committed=1;s.temporary[0]=0;
+    if(move){e=src->remove(a);if(e==Error::ok)e=src->sync();}
+    return e;
 }
 }
 

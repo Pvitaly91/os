@@ -35,7 +35,7 @@ public:
         return n;
     }
     unsigned create(module::Id program,uint32_t stackBytes,bool background=false,uint32_t addressSpace=0,uint8_t privilege=0,bool windowed=false) {
-        if (module::panelProgram(program) || module::displayProgram(program) || module::wmProgram(program)) {
+        if (module::panelProgram(program) || module::displayProgram(program) || module::wmProgram(program) || module::lazyService(program)) {
             if (!background || windowed || privilege!=3) return None;
             for (const auto& r:rows) if(r.id && r.program==program) return None;
         }

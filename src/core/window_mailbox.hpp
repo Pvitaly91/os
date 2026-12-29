@@ -10,7 +10,7 @@ class Mailbox {
     user::WindowEvent close{},reset{};
     bool closing=false,resync=false;
     static bool soft(const user::WindowEvent& e){
-        return e.kind==user::WinMove || e.kind==user::WinResize || e.kind==user::WinFocus;
+        return e.kind==user::WinMove || e.kind==user::WinResize || e.kind==user::WinFocus || e.kind==user::WinDismissPopup;
     }
 public:
     uint32_t lost=0,coalesced=0;

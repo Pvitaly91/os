@@ -1,7 +1,7 @@
 ; BIOS HDD (SeaBIOS), FAT32 superfloppy, 512-byte sectors and clusters.
 ; mkimages keeps the formatter's BPB, backup VBR and both FSInfo sectors.
 ; Physical layout: scratch 6000..621f, stack below 7c00, code 7c00..85ff,
-; flat kernel 10000..27fff. DS=ES=SS=0 except while checking kernel data.
+; flat kernel 10000..47fff. DS=ES=SS=0 except while checking kernel data.
 .386p
 BOOT SEGMENT PARA PUBLIC USE16 'CODE'
 base EQU 07c00h
@@ -136,7 +136,7 @@ stage2:
     jnz bad_kernel
     cmp ecx, 1000h
     jbe bad_kernel
-    cmp ecx, 30000h
+    cmp ecx, 38000h
     ja bad_kernel
     mov dword ptr [leftbytes], ecx
     mov dword ptr [flatbytes], ecx

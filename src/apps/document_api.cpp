@@ -33,6 +33,7 @@ bool loadState() {
     session.browser.cursor=r.cursor;session.caller=Action(r.caller);
     session.mode={r.width,r.height,r.format};session.prefs={r.accent,r.pointerSpeed,r.videoMode};
     session.viewOnly=r.viewOnly==1;session.openAssociated=r.viewOnly==2;
+    session.desktop=r.desktop;
     strcopy(notice,r.notice,sizeof notice);session.notice=*notice?notice:nullptr;
     api.mouse=r.mouse!=0;
     return true;
@@ -69,9 +70,15 @@ Error stat(const Path& p,Entry& e) {
     if(rc==Ok)entry(e,f);return status(rc);
 }
 Error list(const Path& p,Visitor visit,void* context) {
-    FileInfo rows[MaxEntries];ListResult result{};uint32_t first=0;
+    // Directory pages must not consume a large part of the shared user stack.
+    // Under memory pressure fall back to a single entry without extra heap.
+    FileInfo local{};
+    struct Page {FileInfo* rows;~Page(){if(rows)user::release(rows);}} page{static_cast<FileInfo*>(user::allocate(sizeof(FileInfo)*MaxEntries))};
+    FileInfo* rows=page.rows?page.rows:&local;
+    const uint32_t capacity=page.rows?MaxEntries:1;
+    ListResult result{};uint32_t first=0;
     do {
-        auto rc=call(Call::FileList,ListRequest{address(p.text()),first,address(rows),MaxEntries,address(&result)});
+        auto rc=call(Call::FileList,ListRequest{address(p.text()),first,address(rows),capacity,address(&result)});
         if(rc!=Ok)return status(rc);
         for(unsigned i=0;i<result.count;++i){Entry e{};entry(e,rows[i]);if(!visit(context,e))return Error::ok;}
         first=result.next;
@@ -205,6 +212,7 @@ void openDocumentGui() {
 }
 
 }
+const menu::Api* contextMenuApi(){return gui.contextMenu;}
 int chooseFileDialog(GuiWindow& w,const user::FileDialogRequest& q,user::FileDialogResult& r) {
     uint32_t rc;const int normal=user::showFileDialog(q,r,&rc);
     if(normal!=FileDialogError || !dialogFallbackAllowed(rc) || !gui.fileDialog)return normal;
@@ -297,7 +305,7 @@ void runSystem(ProgramMain main,module::Id program) {
     const auto caps=invoke(Call::Capabilities);
     if(invoke(Call::Version)!=Abi || !(caps&SystemUI) || call(Call::SystemState,r)!=Ok ||
        r.count>SystemModeCount || invoke(Call::SystemState,0)!=BadAddress ||
-       invoke(Call::DocState,0)!=Denied || invoke(Call::FileRemove,0)!=Denied ||
+       invoke(Call::DocState,0)!=Denied || invoke(Call::FileRemove,0)!=(shell?BadAddress:Denied) ||
        invoke(shell?Call::ConsoleField:Call::VideoFill,0)!=Denied ||
        (!shell && invoke(Call::SystemPanel,0)!=Denied))exit(uint32_t(Action::Rejected));
     session.prefs={r.prefs.accent,r.prefs.pointerSpeed,r.prefs.videoMode,r.prefs.startupGraphics};
@@ -335,6 +343,9 @@ void runSystem(ProgramMain main,module::Id program) {
             else {surfaceRelease(SurfaceDesktop,view.token);gdi.surface(nullptr);gdi.clip({0,0,int(r.mode.width),int(r.mode.height)});}
         }
         systemDisplay.fill=gdi.draw.fill;systemDisplay.text=gdi.draw.text;api.gdi=&gdi.draw;api.panel=panel;
+        // The desktop uses the same Ring 3 widget table without a document
+        // geometry broker. Only the existing owned desktop surface is drawn.
+        if(!openGui(gdi.draw,nullptr,gui)){gui={};logText("SHELL CONTEXT MENU UNAVAILABLE\r\n");}
         logText("GDI USER READY\r\n");
     } else {
         const ConioHost host{OS_CONIO_ABI,sizeof(ConioHost),field,glyph,event};

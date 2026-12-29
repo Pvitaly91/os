@@ -72,7 +72,7 @@ void userForeground() {
     CHECK(table.wake(slot) && table.dispatch()==slot);
     finish(table,slot);
     CHECK(!table.size());
-    CHECK(user::Abi==24 && uint32_t(user::Call::StopRequested)==8 && uint32_t(user::Call::FileRead)==0x104 &&
+    CHECK(user::Abi==28 && uint32_t(user::Call::StopRequested)==8 && uint32_t(user::Call::FileRead)==0x104 &&
           uint32_t(user::Call::IpcOpen)==0x500 && uint32_t(user::Call::SharedCreate)==0x600 &&
           uint32_t(user::Call::SyncCreate)==0x700 && uint32_t(user::Call::SyncInfo)==0x706 &&
           uint32_t(user::Call::AppLaunch)==0x800 && uint32_t(user::Call::AppDetach)==0x804 &&

@@ -61,7 +61,7 @@ function Compare-SystemFile([string]$Short,[string]$Name,[int]$Attrs,[object[]]$
     if ($entry.Count -ne 1) { throw "Missing or duplicate $Name" }
     $entry=$entry[0]
     $expected=if($ServiceFixture -and [IO.Path]::GetFileName($ServiceFixture) -ceq $Name){ Get-Item -LiteralPath $ServiceFixture }else{ Get-Item -LiteralPath "$Guest\$Name" }
-    $limit=if ($Name -eq 'kernel.bin') { 0x30000 } elseif ($Name -eq 'VGA.DRV') { 0xc000 } else { 0x10000 }
+    $limit=if ($Name -eq 'kernel.bin') { 0x38000 } elseif ($Name -eq 'VGA.DRV') { 0xc000 } elseif ($Name -like '*.APP') { 0x18000 } else { 0x10000 }
     if ($entry.Attr -ne $Attrs -or !$entry.Size -or $entry.Size -gt $limit -or
         $entry.Size -ne $expected.Length) { throw "Type, flags or size: $Name" }
     $bytes=[byte[]]::new($entry.Size)
@@ -131,7 +131,7 @@ try {
         if ($configDir[0].Attr -ne 0x14 -and $configDir[0].Attr -ne 0x10) { throw 'Invalid OS\CONFIGS directory' }
         $configFiles=@(Get-ShortEntries $configDir[0].First)
         $cfg=@($configFiles | Where-Object SFN -CEQ 'SETTINGSCFG')
-        if ($cfg.Count -ne 1 -or $configFiles.Count -notin 1,7,8) { throw 'Unexpected OS\CONFIGS entries' }
+        if ($cfg.Count -ne 1 -or $configFiles.Count -notin 1,7,8,9) { throw 'Unexpected OS\CONFIGS entries' }
     } elseif (Test-Path -LiteralPath "$Guest\SETTINGS.CFG") { throw 'Missing OS\CONFIGS directory' }
     if ($cfg.Count) {
         if ($cfg[0].Attr -ne 0x20 -or $cfg[0].Size -lt 1 -or $cfg[0].Size -ge 4096) { throw 'Invalid settings entry' }
@@ -140,7 +140,7 @@ try {
         if ($cl -lt 0x0ffffff8) { throw 'Invalid settings cluster chain' }
         $cfgText=[Text.Encoding]::ASCII.GetString($cfgData,0,$cfg[0].Size)
         if($cfgText -cmatch '\AVersion=2\r?\n') {
-            if($configFiles.Count -notin 7,8){throw 'Missing independent configuration files'}
+            if($configFiles.Count -notin 7,8,9){throw 'Missing independent configuration files'}
             $values=@{}
             $rules=@{
                 DISPLAY='\AVersion=1\r?\nWidth=\d+\r?\nHeight=\d+\r?\nFormat=[0-2]\r?\n\z';
@@ -170,6 +170,16 @@ try {
                 if($assocText -cnotmatch '\AVersion=1\r?\n(?:[.A-Za-z0-9_-]+=[A-Za-z]:\\[^\r\n]+\.[Aa][Pp][Pp]\r?\n)*\z'){throw 'Invalid association config format'}
                 "ASSOCIATION CONFIG "+($assocText.Trim() -replace '\r?\n',' ')
             }
+            if(Test-Path -LiteralPath "$Guest\apps.cfg"){
+                $entry=@($configFiles|Where-Object SFN -CEQ 'APPS    CFG')
+                if($entry.Count -ne 1 -or $entry[0].Attr -ne 0x20 -or $entry[0].Size -lt 10 -or $entry[0].Size -ge 8192){throw 'Invalid application registry entry'}
+                $data=[byte[]]::new($entry[0].Size);$cl=$entry[0].First
+                for($i=0;$i -lt $data.Length;$i+=512){$block=Read-Cluster $cl;[Array]::Copy($block,0,$data,$i,[Math]::Min(512,$data.Length-$i));$cl=Get-NextCluster $cl}
+                if($cl -lt 0x0ffffff8){throw 'Invalid application registry cluster chain'}
+                $raw=[Text.Encoding]::UTF8.GetString($data)
+                if($raw -cnotmatch '\AVersion=1\n(?:[A-Za-z]:\\[^\r\n]+\.[Aa][Pp][Pp]\n)*\z'){throw 'Invalid application registry format'}
+                "APPLICATION REGISTRY "+($raw.Trim() -replace '\n',' ')
+            }
             "SETTINGS CATALOG "+($cfgText.Trim() -replace '\r?\n',' ')
             "SETTINGS CONFIG Version=1 Accent=$($values.Accent) MouseSpeed=$($values.MouseSpeed) StartGraphics=$($values.StartGraphics) Width=$($values.Width) Height=$($values.Height) Format=$($values.Format) "+(($cfgText -replace '\AVersion=2\r?\n','').Trim() -replace '\r?\n',' ')
         } else {
@@ -180,7 +190,13 @@ try {
     $kernel=if ($Missing) { 'KERNEL  OFF' } else { 'KERNEL  BIN' }
     Compare-SystemFile $kernel 'kernel.bin' 0x27 $osFiles
     Compare-SystemFile 'VERSION TXT' 'version.txt' 0x25 $osFiles
-    $modules=@(Get-ModuleSpecs | Where-Object { $_.Name -cne 'ASSOC.APP' -or (Test-Path -LiteralPath "$Guest\assoc.cfg") })
+    $preClipboard=Test-PreClipboardBuild $Guest
+    $preClipboardLib=Test-PreClipboardLibBuild $Guest
+    $preFileOps=Test-PreFileOpsBuild $Guest
+    $modules=@(Get-ModuleSpecs | Where-Object { ($_.Name -cne 'ASSOC.APP' -or (Test-Path -LiteralPath "$Guest\assoc.cfg")) -and
+        ($_.Name -cne 'CLIPBRD.APP' -or !$preClipboard) -and
+        ($_.Name -cne 'CLIPBRD.LIB' -or !$preClipboardLib) -and
+        ($_.Name -cne 'FILEOPS.APP' -or !$preFileOps) -and ($_.Name -cne 'TRANSFER.APP' -or !(Test-PreTransferBuild $Guest)) -and ($_.Name -cne 'RECYCLE.APP' -or !(Test-PreRecycleBuild $Guest)) -and ($_.Name -cne 'SEARCH.APP' -or !(Test-PreSearchBuild $Guest)) -and ($_.Name -cne 'APPMGR.APP' -or !(Test-PreAppManagerBuild $Guest)) })
     foreach ($folder in 'DRIVERS','APPS','SYSTEM','TOOLS','LIBS') {
         $entry=@($osFiles | Where-Object SFN -CEQ ($folder.PadRight(11)))
         if ($entry.Count -ne 1 -or $entry[0].Attr -ne 0x14) { throw "Invalid OS\$folder" }

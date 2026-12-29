@@ -1,6 +1,7 @@
 #include "core/user_gui.hpp"
 #include "edit_field.h"
 #include "file_dialog.hpp"
+#include "context_menu.hpp"
 #include <stddef.h>
 
 namespace {
@@ -147,16 +148,22 @@ void noCancel(){}
 unsigned count(){return broker?host.count():0;}
 void close(uint32_t){if(broker)host.close();}
 int chooseFile(const FileDialogHost* h,const FileDialogRequest* q,FileDialogResult* r){return fileDialog(h,q,r,*g);}
+void menuDraw(const os::menu::State* state){os::menu::impl::draw(state,*g);}
+const os::menu::Api menuApi{os::menu::Abi,sizeof(os::menu::Api),
+    os::menu::impl::open,menuDraw,os::menu::impl::step,os::menu::impl::dismiss};
 }
 extern "C" int gui_main(const OsGdi* graphics,const GuiClientHost* h,UserGui* out) {
-    const bool legacy=out && out->abi==1 && out->bytes==sizeof(UserGui)-sizeof(FileDialogFn);
-    if(!gdi_valid(graphics) || !out || (!legacy && (out->abi!=OS_USER_GUI_ABI || out->bytes!=sizeof(*out))) ||
-       (h && ((h->abi!=1 && h->abi!=OS_USER_GUI_ABI) || h->bytes!=sizeof(*h) || !h->geometry || !h->clip ||
+    constexpr auto v2Bytes=sizeof(UserGui)-sizeof(const os::menu::Api*);
+    const bool legacy=out && out->abi==1 && out->bytes==v2Bytes-sizeof(FileDialogFn);
+    const bool v2=out && out->abi==2 && out->bytes==v2Bytes;
+    if(!gdi_valid(graphics) || !out || (!legacy && !v2 && (out->abi!=OS_USER_GUI_ABI || out->bytes!=sizeof(*out))) ||
+       (h && ((h->abi!=1 && h->abi!=2 && h->abi!=OS_USER_GUI_ABI) || h->bytes!=sizeof(*h) || !h->geometry || !h->clip ||
               !h->event || !h->count || !h->close)))return 0;
     g=graphics;host=h?*h:GuiClientHost{};broker=h!=nullptr;modalPainted=false;
     const UserGui table{OS_USER_GUI_ABI,sizeof(*out),
         {OS_GUI_ABI,sizeof(OsGui),open,input,begin,present,button,dialog,readDialog,noHost,
-         count,noOwner,noOwner,noRoute,noPending,noReserve,noCancel,close,overlay},hit,dialogStep,chooseFile};
-    if(legacy){out->ui=table.ui;out->hit=table.hit;out->dialogStep=table.dialogStep;}else *out=table;
+         count,noOwner,noOwner,noRoute,noPending,noReserve,noCancel,close,overlay},hit,dialogStep,chooseFile,&menuApi};
+    if(legacy || v2){out->ui=table.ui;out->hit=table.hit;out->dialogStep=table.dialogStep;if(v2)out->fileDialog=table.fileDialog;}
+    else *out=table;
     return 1;
 }

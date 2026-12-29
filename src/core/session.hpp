@@ -48,6 +48,8 @@ bool resolveAssociation(const char* name,Path& target);
 uint32_t fileRevision();
 uint32_t fileChangesSince(uint32_t since,uint32_t mask);
 uint32_t saveAssociations(const user::AssociationSnapshot&);
+const user::AppRegistrySnapshot& appRegistrySnapshot();
+uint32_t saveAppRegistry(const user::AppRegistrySnapshot&);
 Error openDesktopItem(const app::Storage&,app::Session&,const Path&,bool,app::Action&);
 unsigned taskRefreshTicks();
 bool sameOpenFile(const Path&,const Path&);
@@ -55,6 +57,8 @@ Error documentVersion(const Path&,FileVersion&);
 Error documentReadVersion(const Path&,void*,size_t,size_t&,FileVersion&);
 Error documentSaveVersion(const Path&,const void*,size_t,const FileVersion*,FileVersion&,Error*);
 Error documentSameFile(const Path&,const Path&,bool&);
+Error fileTransfer(const Path&,const Path&,TransferPhase,bool,bool,TransferState&);
+Error fileMutation(const Path&,const Path*,bool,FileSize);
 int runSession(const Platform&,const DriveMount*,size_t count);
 }
 

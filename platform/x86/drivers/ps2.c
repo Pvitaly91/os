@@ -1,5 +1,6 @@
 #include "ps2_mouse.h"
 #include "ps2_queue.h"
+#include "ps2_keyboard.h"
 #include "io.h"
 
 static const OsInterrupts* interrupts;
@@ -60,11 +61,7 @@ static int initialize(void) {
 }
 
 static int read_event(Pointer* pointer,int block) {
-    static const char plain[] = "\0\0" "1234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'"
-                                "\x60\0\\zxcvbnm,./\0*\0 ";
-    static const char shifted[] = "\0\0!@#$%^&*()_+\0\0QWERTYUIOP{}\0\0ASDFGHJKL:\""
-                                  "~\0|ZXCVBNM<>?\0*\0 ";
-    static unsigned shift;
+    static Ps2Keyboard keyboard;
     for (;;) {
         if (block) interrupts->wait(ready);
         else if (!ready()) return 0;
@@ -72,7 +69,7 @@ static int read_event(Pointer* pointer,int block) {
             __asm cli
             ps2_discard(&queue);
             __asm sti
-            shift=0;
+            ps2_keyboard_reset(&keyboard);
             mouse.used=0;
             if (mouse.buttons) {
                 mouse.buttons=0;
@@ -88,42 +85,10 @@ static int read_event(Pointer* pointer,int block) {
         if (entry<0) continue;
         const uint8_t code=(uint8_t)entry;
         if (entry&Ps2Aux) {
-            if (enabled && ps2_event(&mouse,code,pointer,try_aux)) return K_POINTER;
+            if (enabled && ps2_event(&mouse,code,pointer,try_aux)) { if(pointer) pointer->buttons |= (keyboard.ctrl?PointerCtrl:0) | (keyboard.shift?PointerShift:0); return K_POINTER; }
             continue;
         }
-        if (code == 0x2a || code == 0x36) { shift |= code == 0x2a ? 1u : 2u; continue; }
-        if (code == 0xaa || code == 0xb6) { shift &= code == 0xaa ? 2u : 1u; continue; }
-        if (code & 0x80) continue;
-        switch (code) {
-        case 1: return K_ESC;
-        case 14: return K_BACK;
-        case 15: return K_TAB;
-        case 28: return K_ENTER;
-        case 0x3b: return K_F1;
-        case 0x47: return K_HOME;
-        case 0x4f: return K_END;
-        case 0x49: return K_PAGEUP;
-        case 0x51: return K_PAGEDOWN;
-        case 0x52: return K_INSERT;
-        case 0x53: return K_DELETE;
-        case 0x3c: return K_F2;
-        case 0x3d: return K_F3;
-        case 0x3e: return K_F4;
-        case 0x3f: return K_F5;
-        case 0x40: return K_F6;
-        case 0x41: return K_F7;
-        case 0x42: return K_F8;
-        case 0x43: return K_F9;
-        case 0x44: return K_F10;
-        case 0x57: return K_F11;
-        case 0x58: return K_F12;
-        case 0x48: return K_UP;
-        case 0x50: return K_DOWN;
-        case 0x4b: return K_LEFT;
-        case 0x4d: return K_RIGHT;
-        default: if (code < sizeof(plain) && plain[code])
-                     return shift ? shifted[code] : plain[code];
-        }
+        const int key=ps2_key(&keyboard,code);if(key)return key;
     }
 }
 

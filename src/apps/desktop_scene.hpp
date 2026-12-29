@@ -39,7 +39,7 @@ inline void itemLabel(const Item& a,char (&out)[32],unsigned cap){
 inline void itemLabels(const Display& d,const Layout& l,unsigned accent,const Items& list){
     for(unsigned i=0;i<pageSize(l) && list.top+i<list.count;++i){
         const auto& item=list.rows[i];Rect b=itemRect(l,i);
-        const bool focus=list.top+i==list.cursor;
+        const bool focus=list.explicitSelection?(list.selectionMask&(1u<<i))!=0:list.top+i==list.cursor;
         int y=b.y+(l.compact?30:46);
         char label[32];itemLabel(item,label,unsigned((b.w-4)/GUI_FONT_W));
         int width=0;for(const unsigned char* p=reinterpret_cast<const unsigned char*>(label);*p;++p)if((*p&0xc0)!=0x80)width+=GUI_FONT_W;

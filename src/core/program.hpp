@@ -31,6 +31,7 @@ struct Session {
     bool viewOnly; // valid only when Files hands a path to Editor via F3
     bool openAssociated; // one-shot desktop document dispatch via Files window
     bool prefsSaveFailed; // status of system settings persistence
+    user::DesktopSelection desktop; // read-only retained desktop command snapshot
 };
 struct Storage {
     uint32_t (*mountedMask)();
@@ -63,7 +64,7 @@ void gui_backend_panel(bool (*render)(Bar&));
 void gui_backend_clock(uint32_t time);
 void gui_backend_launch_notice(const char*);
 void gui_backend_desktop(void (*paint)(),bool fresh);
-void gui_backend_desktop_launch(void (*launch)(int,const Pointer*,bool));
+void gui_backend_desktop_launch(bool (*launch)(int,const Pointer*,bool));
 void gui_backend_desktop_update(void (*paint)(),GdiRect oldItem,GdiRect newItem);
 void gui_backend_refresh(uint32_t except=0);
 void gui_backend_file_changed();
@@ -112,6 +113,13 @@ inline bool acceptsText(const Services* api) {
 inline Action returnFromApp(const Session& session) {
     return session.caller==Action::Settings ? Action::Settings : session.caller==Action::Shell ? Action::Shell :
            session.caller==Action::Home ? Action::Home : Action::Files;
+}
+// Reserved short-name per-volume recycle store; no FAT long-name alias.
+inline bool recyclePath(const Path& path) {
+    if(!path.drive() || path.root())return false;
+    const char* s=path.text()+3;const char* r="RECYCLE";
+    while(*r){char c=*s++;if(c>='a'&&c<='z')c-=32;if(c!=*r++)return false;}
+    return !*s || *s=='\\';
 }
 inline bool systemPath(const Path& path) {
     const auto s=path.text();

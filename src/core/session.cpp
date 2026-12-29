@@ -1,6 +1,10 @@
 #include "core/session.hpp"
 #include "core/program.hpp"
 #include "apps/desktop.hpp"
+#ifdef OS_KERNEL_GUI
+#include "core/drag_drop.hpp"
+#include "physical.hpp"
+#endif
 #include "apps/taskbar_style.hpp"
 #include "core/api_error.hpp"
 #include "apps/desktop_scene.hpp"
@@ -11,6 +15,8 @@
 #include "core/provider_config.hpp"
 #include "core/associations.hpp"
 #include "core/file_changes.hpp"
+#include "core/file_search.hpp"
+#include "core/app_registry.hpp"
 
 namespace {
 using namespace os;
@@ -29,6 +35,7 @@ unsigned buttons;
 bool native,displayAttempted,wmAttempted;
 desktop::Items* desktopItems;
 DoubleClick desktopClicks;
+bool desktopFocused,desktopAll;unsigned desktopAnchor;uint32_t desktopRevision;
 bool desktopDirty;
 bool associationIconsDirty;
 FileChanges changes{};
@@ -58,7 +65,7 @@ Error desktopChanged(const Path& path,Error rc) {
     return rc;
 }
 Error fileChanged(const Path& path,Error rc){
-    if(rc==Error::ok){
+    if(rc==Error::ok || rc==Error::io || rc==Error::recovery){
         changes.publish(path.drive());
         if(current && current->mode.width)gui_backend_file_changed();
     }
@@ -145,10 +152,13 @@ bool renderManagedPanel(Bar& bar) {
     return services && services->panel && services->panel(services,bar)==-1;
 }
 void closeGraphics(bool releasePanel=true) {
+#ifdef OS_KERNEL_GUI
+    drag::clear();
+#endif
     gui_backend_panel(nullptr);
     gui_backend_desktop(nullptr,false);
     gui_backend_desktop_launch(nullptr);
-    desktopClicks.reset();desktopDirty=false;associationIconsDirty=false;
+    desktopClicks.reset();desktopFocused=desktopAll=false;desktopDirty=false;associationIconsDirty=false;
     if(releasePanel) {
         gui_backend_window_manager(nullptr);
         if(wmAttempted && machine->tasks && machine->tasks->stopWm)machine->tasks->stopWm();
@@ -193,8 +203,8 @@ void pointerPosition(Pointer& p) {
     current->pointerX=clamp(current->pointerX+p.dx*int(current->prefs.pointerSpeed),int(current->mode.width));
     current->pointerY=clamp(current->pointerY+p.dy*int(current->prefs.pointerSpeed),int(current->mode.height));
     p.x=current->pointerX; p.y=current->pointerY;
-    p.pressed=p.buttons&~buttons;
-    buttons=p.buttons;
+    p.pressed=(p.buttons&PointerButtons)&~buttons;
+    buttons=p.buttons&PointerButtons;
     p.column=p.row=-1;
 }
 int nextEvent(Pointer* pointer) {
@@ -221,8 +231,16 @@ int nextEvent(Pointer* pointer) {
         Pointer p{};
         int k=readInput(&p);
         if(k==K_WINDOW_REFRESH)return k;
+#ifdef OS_KERNEL_GUI
+        if(k!=K_POINTER && drag::input(k,p,managed)<0)continue;
+#endif
         if (k==K_POINTER) {
             pointerPosition(p);
+#ifdef OS_KERNEL_GUI
+            const int dragEvent=drag::input(k,p,managed);
+            if(dragEvent<0)continue;
+            if(dragEvent==K_DROP){if(pointer)*pointer=p;return K_DROP;}
+#endif
             if (!managed && foreground!=Action::Shell && !native) {
                 if (p.pressed&1) {
                     Bar bar{current->mode,0,current->prefs.accent,p.x,p.y,foreground};
@@ -294,43 +312,119 @@ void paintDesktopFallback() {
 void paintDesktopLabels() {
     desktop::itemLabels(devices.display,desktop::Layout(current->mode),current->prefs.accent,*desktopItems);
 }
-void launchDesktopItem(int key,const Pointer* pointer,bool background) {
-    if(key!=K_POINTER || !pointer){desktopClicks.reset();return;}
+bool launchDesktopItem(int key,const Pointer* pointer,bool background) {
+    if(!machine->tasks || !machine->tasks->launchDesktop || !desktopItems || desktopItems->error!=Error::ok)return false;
+    desktop::Layout l(current->mode);auto& items=*desktopItems;
+    const unsigned page=desktop::pageSize(l),visible=items.count-items.top<page?items.count-items.top:page;
+    const unsigned full=(1u<<visible)-1;
+    auto paint=[&](){gui_backend_desktop_update(paintDesktopLabels,{},{});};
+    auto reset=[&](){items.explicitSelection=true;items.selectionMask=0;desktopAll=false;desktopAnchor=~0u;desktopRevision=changes.revision;};
+    auto valid=[&](){return !changes.changed(desktopRevision,1u<<2);};
+    auto launchMenu=[&](uint32_t command,int x,int y){
+        Session s{};s.mode=current->mode;s.prefs=current->prefs;s.caller=Action::Shell;
+        Path::parse(desktop::Folder,s.browser.directory);
+        s.desktop={desktopRevision,items.top,items.selectionMask,desktopAll?1u:0u,command};
+        if(!desktopAll && items.selectionMask && !(items.selectionMask&(items.selectionMask-1))){
+            for(unsigned i=0;i<visible;++i)if(items.selectionMask&(1u<<i)){desktop::itemPath(items.rows[i].name,s.browser.selected);break;}
+        }
+        if(command==K_DROP){
+            for(unsigned i=0;i<visible;++i)if(items.rows[i].directory && desktop::itemRect(l,i).contains(x,y)){
+                desktop::itemPath(items.rows[i].name,s.browser.directory);break;
+            }
+        }
+        s.notice=desktop::ContextNotice;s.filesWindow.normal={x,y,280,210};
+        const auto rc=machine->tasks->launchDesktop(Id::Manager,s);
+        if(rc!=user::Ok)gui_backend_launch_notice(user::apiError(rc));
+        // The transient client owns its command, but desktop focus survives it.
+    };
+    if(key==K_START && pointer && background){launchMenu(K_START,0,l.barY-210);return true;}
+    if(key==K_DROP && pointer && background){launchMenu(K_DROP,pointer->x,pointer->y);return true;}
+    if(key!=K_POINTER || !pointer){
+        desktopClicks.reset();
+        if(key==K_F12){desktopFocused=false;return false;}
+        if(!desktopFocused)return false;
+        if(key==K_SELECT_ALL){reset();desktopAll=true;items.selectionMask=full;paint();return true;}
+        if(key==K_COPY || key==K_CUT || key==K_PASTE || key==K_DELETE || key==K_DELETE_PERMANENT || key==K_F2 || key==K_UNDO || key==K_REDO || key=='b' || key=='B'){
+            if(key!=K_PASTE && key!=K_UNDO && key!=K_REDO && key!='b' && key!='B' && (!valid() || (!desktopAll && !items.selectionMask))){
+                reset();paint();gui_backend_launch_notice("Select desktop items again");return true;
+            }
+            launchMenu(unsigned(key),current->pointerX,current->pointerY);return true;
+        }
+        return false;
+    }
     const auto& click=*pointer;
     desktopClicks.observe(click);
-    if(!(click.pressed&1))return;
-    if(!background){desktopClicks.reset();return;}
-    if(!machine->tasks || !machine->tasks->launchDesktop || desktopItems->error!=Error::ok)return;
-    desktop::Layout l(current->mode);
-    auto& items=*desktopItems;
-    for(unsigned i=0;i<desktop::pageSize(l) && items.top+i<items.count;++i){
-        auto box=desktop::itemRect(l,i);
-        if(!box.contains(click.x,click.y))continue;
-        InterruptStats stats{};
-        if(services->interruptStats)services->interruptStats(&stats);
-        const bool open=desktopClicks.press(items.top+i,click,stats.ticks);
-        if(items.cursor!=items.top+i){
-            auto old=desktop::itemRect(l,items.cursor-items.top);
-            items.cursor=items.top+i;
-            gui_backend_desktop_update(paintDesktopLabels,{old.x,old.y,old.w,old.h},{box.x,box.y,box.w,box.h});
+    if(!(click.pressed&3))return false;
+    if(!background){desktopClicks.reset();desktopFocused=false;return false;}
+    desktopFocused=true;
+    if(!items.explicitSelection || !valid()){
+        reset();if(items.count && items.cursor>=items.top && items.cursor-items.top<visible){
+            desktopAnchor=items.cursor-items.top;items.selectionMask=1u<<desktopAnchor;
         }
-        if(!open)return;
-        machine->log("DESKTOP DOUBLE CLICK\r\n");
-        Session s{};s.mode=current->mode;s.prefs=current->prefs;s.caller=Action::Shell;
-        Path p;Action action{};
-        if(desktop::itemPath(items.rows[i].name,p)!=Error::ok ||
-           openDesktopItem(services->fs,s,p,false,action)!=Error::ok)return;
-        Id id=action==Action::Files?Id::Manager:action==Action::Edit?Id::Editor:Id::Settings;
-        // The application manager already reports WINDOW TASK / TASK START.
-        const auto rc=machine->tasks->launchDesktop(id,s);
-        if(rc!=user::Ok){
-            line("APP LAUNCH FAILED ",user::apiError(rc));
-            gui_backend_launch_notice(user::apiError(rc));
-            devices.display.present();
-        }
-        return;
     }
-    desktopClicks.reset();
+    unsigned hit=visible;
+    for(unsigned i=0;i<visible;++i)if(desktop::itemRect(l,i).contains(click.x,click.y)){hit=i;break;}
+    if(click.pressed&2){
+        desktopClicks.reset();
+        if(hit==visible)reset();
+        else if(!(items.selectionMask&(1u<<hit))){reset();items.selectionMask=1u<<hit;desktopAnchor=hit;items.cursor=items.top+hit;}
+        paint();launchMenu(0,click.x,click.y);return true;
+    }
+    if(hit==visible){reset();desktopClicks.reset();paint();return true;}
+    items.cursor=items.top+hit;
+#ifdef OS_KERNEL_GUI
+    const bool group=(items.selectionMask&(1u<<hit)) && (desktopAll || (items.selectionMask&(items.selectionMask-1)));
+    if(click.pressed&1){
+        // Snapshot selected paths; never substitute only the visible subset of Select All.
+        const unsigned limit=group&&desktopAll?items.count:visible;
+        const uint32_t capacity=limit>clipboard::MaxBytes/PathCapacity?clipboard::MaxBytes:limit*PathCapacity;
+        auto* packed=capacity?static_cast<char*>(x86::allocate(capacity,memory::Owner::Kernel)):nullptr;
+        if(packed){
+            struct Pack {char* data;uint32_t cap,bytes,items;bool ok;} pack{packed,capacity,0,0,true};
+            auto add=[](Pack& a,const char* name){
+                Path p;if(desktop::itemPath(name,p)!=Error::ok){a.ok=false;return false;}
+                const auto n=uint32_t(strlen(p.text())+1);
+                if(n>a.cap-a.bytes || a.items==clipboard::MaxItems){a.ok=false;return false;}
+                memcpy(a.data+a.bytes,p.text(),n);a.bytes+=n;++a.items;return true;
+            };
+            if(group && desktopAll){
+                if(machine->tasks->storageBusy && machine->tasks->storageBusy())pack.ok=false;
+                else {
+                    Path folder;Path::parse(desktop::Folder,folder);
+                    struct Scan{Pack* pack;decltype(add)* append;} scan{&pack,&add};
+                    if(services->fs.list(folder,[](void* v,const Entry& entry){auto& s=*static_cast<Scan*>(v);return (*s.append)(*s.pack,entry.name);},&scan)!=Error::ok)pack.ok=false;
+                }
+            }else for(unsigned i=0;i<visible;++i)if(group?(items.selectionMask&(1u<<i)):i==hit)if(!add(pack,items.rows[i].name))break;
+            if(pack.ok)drag::begin(drag::Desktop,pack.data,pack.bytes,pack.items,click.x,click.y);
+            x86::release(packed,memory::Owner::Kernel);
+        }
+    }
+#endif
+    if(click.buttons&PointerShift){
+        desktopClicks.reset();const auto anchor=desktopAnchor<visible?desktopAnchor:hit;reset();desktopAnchor=anchor;
+        const auto first=anchor<hit?anchor:hit,last=anchor>hit?anchor:hit;
+        for(unsigned i=first;i<=last;++i)items.selectionMask|=1u<<i;
+        paint();return true;
+    }
+    if(click.buttons&PointerCtrl){
+        desktopClicks.reset();items.selectionMask^=1u<<hit;desktopAnchor=hit;paint();return true;
+    }
+    InterruptStats stats{};if(services->interruptStats)services->interruptStats(&stats);
+    const bool open=desktopClicks.press(items.top+hit,click,stats.ticks);
+    #ifdef OS_KERNEL_GUI
+    if(!group || open)
+#endif
+    {reset();desktopAnchor=hit;items.selectionMask=1u<<hit;}
+    paint();
+    if(!open)return true;
+    desktopFocused=false;machine->log("DESKTOP DOUBLE CLICK\r\n");
+    Session s{};s.mode=current->mode;s.prefs=current->prefs;s.caller=Action::Shell;
+    Path p;Action action{};
+    if(desktop::itemPath(items.rows[hit].name,p)!=Error::ok || openDesktopItem(services->fs,s,p,false,action)!=Error::ok)return true;
+    Id id=action==Action::Files?Id::Manager:action==Action::Edit?Id::Editor:Id::Settings;
+    const auto rc=machine->tasks->launchDesktop(id,s);
+    if(rc!=user::Ok){line("APP LAUNCH FAILED ",user::apiError(rc));gui_backend_launch_notice(user::apiError(rc));devices.display.present();}
+    return true;
 }
 bool syncDisks() {
     bool clean=true;
@@ -368,7 +462,7 @@ void os::desktopSelection(unsigned cursor) {
     if(machine->tasks && machine->tasks->critical)machine->tasks->critical(true);
     desktopClicks.reset();desktopDirty=false;
     const unsigned page=desktop::pageSize(desktop::Layout(current->mode));
-    desktopItems->cursor=cursor;desktopItems->top=(cursor/page)*page;
+    desktopItems->cursor=cursor;desktopItems->top=(cursor/page)*page;desktopItems->explicitSelection=false;desktopItems->selectionMask=0;desktopAll=false;desktopAnchor=~0u;desktopRevision=changes.revision;
     icons::scanGraphic(services->fs,*desktopItems,page,os::resolveAssociation);
     if(machine->tasks && machine->tasks->critical)machine->tasks->critical(false);
 }
@@ -384,6 +478,9 @@ int os::pollWindowInput(uint32_t pid,Pointer& p) {
     int k=devices.input.poll?devices.input.poll(&p):0;
     if (!k) return 0;
     if (k==K_POINTER) pointerPosition(p);
+#ifdef OS_KERNEL_GUI
+    if(drag::input(k,p,true)<0)return -1;
+#endif
     if (k==K_F9 || (k==K_F10 && gui->count()>1)) k=K_ESC;
     return gui->route(pid,k,&p)?k:-1;
 }
@@ -393,6 +490,19 @@ unsigned os::taskRefreshTicks(){return refreshMs/10;}
 static char loadedCatalog[os::app::config::CatalogCapacity];
 const char* os::settingsCatalog(){return loadedCatalog;}
 static user::AssociationSnapshot associationState{};
+static user::AppRegistrySnapshot appRegistryState{};
+const user::AppRegistrySnapshot& os::appRegistrySnapshot(){return appRegistryState;}
+uint32_t os::saveAppRegistry(const user::AppRegistrySnapshot& next){
+    if(next.revision!=appRegistryState.revision)return user::Busy;
+    if(next.text[user::AppRegistryCapacity-1]||!app::registry::valid(next.text))return user::BadArgument;
+    Path p;Path::parse(app::registry::ConfigPath,p);
+    auto rc=files->save(p,next.text,strlen(next.text));
+    if(rc==Error::notFound)rc=files->create(p,next.text,strlen(next.text));
+    if(rc==Error::ok)rc=files->sync('C');
+    if(rc!=Error::ok)return user::Unavailable;
+    changes.publish(p.drive());appRegistryState=next;++appRegistryState.revision;
+    machine->log("APP REGISTRY SAVE OK\r\n");return user::Ok;
+}
 static app::associations::Catalog associationIndex{};
 const user::AssociationSnapshot& os::associationSnapshot(){return associationState;}
 bool os::resolveAssociation(const char* name,Path& target){return associationIndex.lookup(associationState.text,name,target);}
@@ -423,7 +533,7 @@ Error os::openDesktopItem(const app::Storage& fs,app::Session& s,const Path& p,b
     if(action!=app::Action::Edit || !s.browser.selected.drive())return rc;
     Path target;
     const Path selected=s.browser.selected;
-    if(app::file_open::portable(selected))target=selected;
+    if(app::file_open::portable(selected)||app::file_open::installed(selected)==Id::Search)target=selected;
     else if(!resolveAssociation(selected.name(),target)){
         if(text || !s.mode.width || app::file_open::extension(selected.name(),".LIB") || app::file_open::extension(selected.name(),".DRV"))return Error::invalid;
     }
@@ -439,6 +549,19 @@ Error os::documentSaveVersion(const Path& p,const void* b,size_t n,const FileVer
     return app::systemPath(p)?Error::denied:fileChanged(p,files->saveVersion(p,b,n,expected,v,primary));
 }
 Error os::documentSameFile(const Path& a,const Path& b,bool& same){return files->sameFile(a,b,same);}
+Error os::fileMutation(const Path& a,const Path* b,bool directory,FileSize size){
+    if(app::systemPath(a) || app::desktop::same(a.text(),app::desktop::Folder) || (b && app::systemPath(*b)))return Error::denied;
+    const auto rc=files->mutate(a,b,directory,size);
+    if(rc==Error::ok || rc==Error::io || rc==Error::recovery){fileChanged(a,rc);if(b)fileChanged(*b,rc);}
+    return rc;
+}
+Error os::fileTransfer(const Path& a,const Path& b,TransferPhase phase,bool move,bool replace,TransferState& state){
+    if(app::systemPath(b) || (move && app::systemPath(a)))return Error::denied;
+    const auto e=files->fileTransfer(a,b,phase,move,replace,state);
+    if(phase==TransferPhase::Commit && state.committed){fileChanged(b,Error::ok);if(move)fileChanged(a,Error::ok);}
+    if(phase==TransferPhase::RemoveEmptyDir && e==Error::ok)fileChanged(a,e);
+    return e;
+}
 
 bool os::persistPreferences(const app::Preferences& p,bool retry) {
     if(splitConfiguration){
@@ -549,6 +672,14 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
             associationIndex.parse(associationState.text);machine->log("ASSOCIATION LOAD DEFAULTS\r\n");
         }else machine->log("ASSOCIATION LOAD OK\r\n");
     }
+    {
+        Path p;Path::parse(app::registry::ConfigPath,p);appRegistryState={};appRegistryState.revision=1;
+        size_t n=0;auto rc=fs.read(p,appRegistryState.text,sizeof appRegistryState.text,n);
+        if(rc!=Error::ok||n>=sizeof appRegistryState.text||strlen(appRegistryState.text)!=n||!app::registry::valid(appRegistryState.text)){
+            memset(appRegistryState.text,0,sizeof appRegistryState.text);memcpy(appRegistryState.text,app::registry::Defaults,sizeof app::registry::Defaults);
+            machine->log("APP REGISTRY LOAD DEFAULTS\r\n");
+        }else machine->log("APP REGISTRY LOAD OK\r\n");
+    }
     current=&session;
     services=&api;
     buttons=0;clockValue=clockDeadline=0;gui_backend_clock(0);
@@ -604,6 +735,12 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
             }
             request=session.mode.width ? Action::Shell : Action::Home;
         }
+        if(request==Action::Files && (session.launchModule==Id::TransferManager || session.launchModule==Id::RecycleBin)){
+            session.notice=session.launchModule==Id::RecycleBin?"Open recycle bin":"Open file transfer manager";session.launchModule=Id::Syscall;
+        }
+        if(request==Action::Files && session.launchModule==Id::Dialog){session.notice=desktop::PropertiesNotice;session.launchModule=Id::Syscall;}
+        if(request==Action::Files && session.launchModule==Id::Search){session.notice=search::Notice;session.launchModule=Id::Syscall;}
+        if(request==Action::Files && session.launchModule==Id::AppManager){session.notice=app::registry::StartNotice;session.launchModule=Id::Syscall;}
         Id id=Id::Manager;
         if (request==Action::Home) id=Id::Home;
         if (request==Action::Launch) {

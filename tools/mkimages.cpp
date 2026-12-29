@@ -59,7 +59,7 @@ static std::string installedPath(const os::module::Spec& spec) {
 struct SystemFiles {
     Bytes boot, kernel, version;
     std::vector<Bytes> modules;
-    Bytes settings,assoc;
+    Bytes settings,assoc,apps;
     Bytes providerConfigs[os::app::config::PartCount];
     Bytes photo, demo[3];
     bool populateDemo() const {
@@ -113,7 +113,7 @@ struct SystemFiles {
             const auto path=std::string("0:/OS/Configs/")+os::app::config::names[i];const auto& data=providerConfigs[i];
             if(!storeFile(path.c_str(),data.data(),(UINT)data.size()))return false;
         }
-        return storeFile("0:/OS/Configs/assoc.cfg",assoc.data(),(UINT)assoc.size()) && storeFile("0:/OS/Configs/settings.cfg",settings.data(),(UINT)settings.size()) &&
+        return (apps.empty()||storeFile("0:/OS/Configs/apps.cfg",apps.data(),(UINT)apps.size())) && storeFile("0:/OS/Configs/assoc.cfg",assoc.data(),(UINT)assoc.size()) && storeFile("0:/OS/Configs/settings.cfg",settings.data(),(UINT)settings.size()) &&
             f_mkdir("0:/Desktop")==FR_OK &&
             seed("0:/Desktop/Files.lnk","OSLINK1\nC:\\OS\\Apps\\files.app\n") &&
             seed("0:/Desktop/Editor.lnk","OSLINK1\nC:\\OS\\Apps\\editor.app\n") &&
@@ -265,6 +265,7 @@ int main(int argc, char** argv) try {
         os.demo[2]=input(folder/"Wildflowers.jpg",16*1024*1024);
         using namespace os::app::config;
         os.settings=input(folder/"SETTINGS.CFG");os.assoc=input(folder/"assoc.cfg");
+        if(std::filesystem::exists(folder/"apps.cfg"))os.apps=input(folder/"apps.cfg",os::user::AppRegistryCapacity-1);
         for(unsigned i=0;i<PartCount;++i)os.providerConfigs[i]=input(folder/names[i]);
         if(testSettings) {
             // Stable isolated regression fixture, independent of release defaults.

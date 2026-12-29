@@ -2,9 +2,12 @@
 #include "text.hpp"
 #include "apps/file_open.hpp"
 #include "apps/association_api.hpp"
+#include "core/api_error.hpp"
 #include <string.h>
 #ifdef OS_USER_DOCUMENT
 #include "document_api.hpp"
+#include "apps/context_menu_api.hpp"
+#include "apps/drag_drop_api.hpp"
 #else
 #include "core/session.hpp"
 #endif
@@ -36,11 +39,13 @@ struct Editor {
         api.log(action); api.log(detail); api.log("\r\n");
     }
     // Both launch paths use the same document and editing commands.
-    int input(Pointer& p) {
+    int input(Pointer& p,bool dragging=false,bool popup=false) {
         if (!graphical()) return api.conio->event(nullptr);
         for (;;) {
             int key=api.event(&p);
+            if(popup || key==K_DROP)return key;
             int op=api.gui->input(&window,key,&p);
+            if(key==K_POINTER && !window.capture && (dragging || (p.pressed&2)))return key;
             if (op==GUI_HANDLED || (op==GUI_MOVED && window.cached)) continue;
             if (op==GUI_CLOSE) return K_ESC;
             if (op==GUI_PASS) return key;
@@ -161,16 +166,17 @@ void beginPage(Editor& ed,const Layout& l,const char* name,const char* status,bo
                " F2 Save  F3 Open  F4 Save as  Arrows Move  Esc Close");
     }
 }
-void character(const Editor& ed,const Layout& l,int x,int y,const char* s,size_t remaining,bool cursor) {
+void character(const Editor& ed,const Layout& l,int x,int y,const char* s,size_t remaining,bool cursor,bool selected=false) {
     unsigned char c=remaining?(unsigned char)*s:' ';
     const auto encode=ed.graphical()?ed.api.gdi->glyph:ed.api.conio->glyph;
     uint8_t g=remaining>=2?encode(c,(uint8_t)s[1]):0;
     char glyph[]={g ? char(g) : c>=127 ? '.' : c<32 ? ' ' : char(c),0};
     if (ed.graphical()) {
         int px=l.page.x+8+x*GUI_FONT_W,py=l.page.y+6+y*18;
+        if(selected){int cells=c==9?4-x%4:1;if(cells>l.columns-x)cells=l.columns-x;ed.api.gdi->fill(px,py-1,cells*GUI_FONT_W,18,0xb8dcea);}
         if (cursor) ed.api.gdi->fill(px-1,py-2,1,GUI_FONT_H+2,0x087ca3);
         if (*glyph!=' ') ed.api.gdi->text(px,py,0x253b50,glyph);
-    } else ed.api.conio->field(1+x,1+y,1,cursor?0x70:0x1f,glyph);
+    } else ed.api.conio->field(1+x,1+y,1,cursor?0x70:selected?0x3f:0x1f,glyph);
 }
 // F3, protected documents and files beyond the edit limit use the editor's
 // bounded, read-only stream. Never hand a partial document to save().
@@ -256,6 +262,7 @@ const os::app::Services* api,os::app::Session& session) {
         if (!api->gui->open(&ed.window,&session.editorWindow,session.mode,session.prefs.accent,title,400,240))
             return Action::Rejected;
         api->log("EDITOR GUI READY\r\n");
+
     } else {
         if (!acceptsText(api)) return Action::Rejected;
         api->log("EDITOR TEXT READY\r\n");
@@ -305,8 +312,52 @@ const os::app::Services* api,os::app::Session& session) {
         text.cursor=text.length;
         ed.bind(file);
     } else api->log("EDITOR NEW\r\n");
+#ifdef OS_USER_DOCUMENT
+    if(ed.graphical() && ed.window.managed)drag::acceptFiles();
+#endif
     const char* status="UTF-8   US keyboard";
-    bool first=true,uncertain=false;
+    bool first=true,uncertain=false,dragging=false;
+#ifdef OS_USER_DOCUMENT
+    clipboard::Api clip{};
+    menu::State popup{};
+    menu::ClipboardCommands commands{};
+    menu::ClipboardHistoryMenu history{};
+    const auto* widgets=contextMenuApi();
+    auto ensureClipboard=[&](){return clipboard::validApi(clip)?user::Ok:user::openClipboard(clip);};
+    auto showClipboardError=[&](uint32_t rc){
+        status=rc==clipboard::Stale?"Clipboard changed; retry":rc==clipboard::BufferTooSmall?"Clipboard data too large":user::apiError(rc);
+        ed.report("EDITOR CLIPBOARD ERROR ",status);
+    };
+    auto transfer=[&](int key,const clipboard::Snapshot* expected=nullptr){
+        if(key==K_COPY || key==K_CUT){
+            const auto n=text.selectionBytes();
+            if(!n){status="Select text first";return;}
+            if(n>clipboard::MaxBytes){status="Selection exceeds clipboard capacity (1 MiB)";return;}
+            auto rc=ensureClipboard();
+            if(rc==user::Ok)rc=menu::copyText(clip,text.data+text.start(),uint32_t(n));
+            if(rc!=user::Ok){showClipboardError(rc);return;}
+            // Only a successful clipboard publication may remove document bytes.
+            if(key==K_CUT){text.replace(nullptr,0);status="Cut to clipboard - unsaved";api->log("EDITOR CUT\r\n");}
+            else {status="Copied to clipboard";api->log("EDITOR COPY\r\n");}
+            return;
+        }
+        auto rc=ensureClipboard();clipboard::Snapshot snap{};
+        if(rc==user::Ok){if(expected)snap=*expected;else rc=clip.query(&snap);}
+        if(rc!=user::Ok){showClipboardError(rc);return;}
+        if(!clipboard::validInfo(snap.info) || snap.info.format!=clipboard::Utf8){status="Clipboard does not contain text";api->log("EDITOR PASTE BLOCKED\r\n");return;}
+        EditStorage incoming{mem};const size_t n=snap.info.bytes;
+        if(!incoming.reserve(n+1)){status="Not enough memory; edits kept";return;}
+        rc=menu::pasteText(clip,snap,incoming.data,uint32_t(incoming.capacity));
+        if(rc!=user::Ok){showClipboardError(rc);return;}
+        const TextBuffer sample{incoming.data,n,0,false,incoming.capacity};
+        if(!sample.valid()){status="Clipboard text contains unsupported characters";return;}
+        const size_t kept=text.length-text.selectionBytes();
+        if(n>SIZE_MAX-kept || !storage.reserve(kept+n,text.length)){status="Not enough memory; edits kept";return;}
+        text.data=storage.data;text.capacity=storage.capacity;
+        if(!text.replace(incoming.data,n)){status="Cannot insert clipboard text; edits kept";return;}
+        status="Pasted from clipboard - unsaved";api->log("EDITOR PASTE\r\n");
+    };
+#endif
     for (;;) {
         Layout l(ed);
         const Position cursor=cursorPos(text,l.columns);
@@ -315,20 +366,64 @@ const os::app::Services* api,os::app::Session& session) {
         beginPage(ed,l,name,status,false,text.dirty);
         Position pos{};
         for (size_t i=0;pos.y<top+l.rows;i=text.next(i)) {
-            if (pos.y>=top) character(ed,l,pos.x,pos.y-top,text.data+i,text.length-i,i==text.cursor);
+            if (pos.y>=top) character(ed,l,pos.x,pos.y-top,text.data+i,text.length-i,i==text.cursor,text.selected() && i>=text.start() && i<text.end());
             if (i==text.length) break;
             pos.advance(text.data[i],l.columns);
         }
+#ifdef OS_USER_DOCUMENT
+        if(ed.graphical() && menu::valid(widgets) && popup.depth)widgets->draw(&popup);
+#endif
         if (ed.graphical()) api->gui->present(&ed.window);
         if (first) { ed.report("EDIT ",name); first=false; }
         Pointer p{};
-        int key=ed.input(p);
+#ifdef OS_USER_DOCUMENT
+        int key=ed.input(p,dragging,popup.depth!=0);
+        if(key==K_DROP){popup={};dragging=false;}
+        if(key!=K_DROP && menu::valid(widgets)){
+            const auto event=menu::documentEvent(key,&p);
+            const auto result=widgets->step(&popup,&event);
+            if(result.flags&menu::Chosen){
+                dragging=false;
+                if(result.command==menu::SelectAll){text.selectAll();status="All text selected";api->log("EDITOR SELECT ALL\r\n");}
+                else if(result.command==menu::Copy)transfer(K_COPY);
+                else if(result.command==menu::Cut)transfer(K_CUT);
+                else if(result.command==menu::Paste)transfer(K_PASTE,&commands.snapshot);
+                else if(history.handles(result.command)){const auto rc=history.execute(clip,result.command);if(rc!=user::Ok)showClipboardError(rc);else {status=result.command==menu::ClipboardHistoryMenu::ClearCommand?"Clipboard history cleared":"Clipboard restored - use Ctrl+V";api->log(result.command==menu::ClipboardHistoryMenu::ClearCommand?"CLIP HISTORY CLEAR\r\n":"CLIP HISTORY RESTORE\r\n");}}
+                continue;
+            }
+            if(result.flags&menu::Consumed)continue;
+            if(ed.graphical() && key==K_POINTER && (p.pressed&2) && l.page.contains(p.x,p.y)){
+                dragging=false;
+                if(!text.selected())text.move(locate(text,l.columns,(p.x-l.page.x-5)/GUI_FONT_W,top+(p.y-l.page.y-6)/18));
+                const auto rc=ensureClipboard();
+                if(rc==user::Ok)commands.refresh(clip,clipboard::Utf8,text.selected(),text.selected(),true);
+                else {commands={};commands.copy=menu::standard(menu::Copy,false);commands.cut=menu::standard(menu::Cut,false);commands.paste=menu::standard(menu::Paste,false);}
+                menu::Item items[menu::MaxItems]={commands.copy,commands.cut,commands.paste};unsigned count=3;
+                history.append(clip,items,menu::MaxItems,count,clipboard::Utf8,2);items[count++]=menu::separator();items[count++]=menu::standard(menu::SelectAll,text.length!=0);
+                const auto f=ed.window.frame;
+                if(widgets->open(&popup,{f.x+1,f.y+28,f.w-2,f.h-29},p.x,p.y,items,count))api->log("EDITOR CONTEXT MENU OPEN\r\n");
+                continue;
+            }
+        }
+        if(key==K_COPY || key==K_CUT || key==K_PASTE){dragging=false;transfer(key);continue;}
+#else
+        int key=ed.input(p,dragging);
+#endif
+        if(key!=K_POINTER)dragging=false;
+        if(key==K_SELECT_ALL){text.selectAll();status="All text selected";api->log("EDITOR SELECT ALL\r\n");continue;}
+        if(key==K_POINTER && dragging){
+            if(!(p.buttons&1)){dragging=false;continue;}
+            int x=(p.x-l.page.x-5)/GUI_FONT_W,y=(p.y-l.page.y-6)/18+top;
+            if(x<0)x=0;if(x>l.columns)x=l.columns;if(y<0)y=0;
+            text.move(locate(text,l.columns,x,y),true);continue;
+        }
         if (key==K_POINTER && (p.pressed&1)) {
             if (l.first.contains(p.x,p.y)) key=K_F2;
             else if (l.second.contains(p.x,p.y)) key=K_F3;
             else if (l.third.contains(p.x,p.y)) key=K_F4;
             else if (l.page.contains(p.x,p.y)) {
-                text.cursor=locate(text,l.columns,(p.x-l.page.x-5)/GUI_FONT_W,top+(p.y-l.page.y-6)/18);
+                text.move(locate(text,l.columns,(p.x-l.page.x-5)/GUI_FONT_W,top+(p.y-l.page.y-6)/18));
+                text.anchor=text.cursor;dragging=true;
                 continue;
             }
         }
@@ -342,23 +437,35 @@ const os::app::Services* api,os::app::Session& session) {
             }
             return key==K_F10 ? Action::Shutdown : back;
         }
+        const bool extend=key>=K_SELECT_LEFT && key<=K_SELECT_END;
+        if(extend){const int ordinary[]={K_LEFT,K_RIGHT,K_UP,K_DOWN,K_HOME,K_END};key=ordinary[key-K_SELECT_LEFT];}
         if (key==K_UP || key==K_DOWN || key==K_HOME || key==K_END) {
             int x=key==K_HOME?0:key==K_END?l.columns:cursor.x;
             int y=cursor.y+(key==K_DOWN?1:key==K_UP?-1:0);
-            if (y>=0) text.cursor=locate(text,l.columns,x,y);
+            if (y>=0) text.move(locate(text,l.columns,x,y),extend);
         }
-        else if (key==K_LEFT) text.cursor=text.previous();
-        else if (key==K_RIGHT) text.cursor=text.next(text.cursor);
-        else if (key==K_BACK) text.erase();
-        else if (key==K_F3) {
+        else if (key==K_LEFT) text.move(!extend && text.selected()?text.start():text.previous(),extend);
+        else if (key==K_RIGHT) text.move(!extend && text.selected()?text.end():text.next(text.cursor),extend);
+        else if (key==K_BACK) {text.erase();if(text.dirty)status="Unsaved changes";}
+        else if (key==K_DELETE) {text.eraseForward();if(text.dirty)status="Unsaved changes";}
+        else if (key==K_F3 || key==K_DROP) {
+            Path next;
+#ifdef OS_USER_DOCUMENT
+            if(key==K_DROP){
+                drag::Drop d;auto r=d.receive();
+                if(r!=user::Ok || d.info.items!=1 || Path::parse(d.paths(),next)!=Error::ok){status="Drop one UTF-8 text file";continue;}
+                api->log("EDITOR DROP RECEIVED\r\n");
+            }
+#endif
             if(text.dirty) {
                 TuiDialog prompt{"Text editor","Discard unsaved changes?",name,"Discard",nullptr,0,0};
                 if(ed.dialog(prompt,"EDIT DISCARD?\r\n")!=TUI_ACCEPT)continue;
             }
-            Path next;
-            int k=ed.choosePath(next,file);
-            if(k==K_F10)return Action::Shutdown;
-            if(k!=K_ENTER)continue;
+            if(key!=K_DROP){
+                int k=ed.choosePath(next,file);
+                if(k==K_F10)return Action::Shutdown;
+                if(k!=K_ENTER)continue;
+            }
             Entry entry{};
             rc=api->fs.stat(next,entry);
             if(rc!=Error::ok || entry.directory){status=rc!=Error::ok?api->fs.describe(rc):"Select a file";continue;}
@@ -428,10 +535,10 @@ const os::app::Services* api,os::app::Session& session) {
             }
         } else if (key==K_ENTER || key==K_TAB || (key>=32 && key<127)) {
             const size_t n=key==K_ENTER?2:1;
-            if(n>SIZE_MAX-text.length || !storage.reserve(text.length+n,text.length))status="Not enough memory; edits kept";
-            else {text.data=storage.data;text.capacity=storage.capacity;text.insert(key==K_ENTER?'\n':key==K_TAB?'\t':char(key));}
+            const size_t kept=text.length-text.selectionBytes();
+            if(n>SIZE_MAX-kept || !storage.reserve(kept+n,text.length))status="Not enough memory; edits kept";
+            else {text.data=storage.data;text.capacity=storage.capacity;text.insert(key==K_ENTER?'\n':key==K_TAB?'\t':char(key));status="Unsaved changes";}
         }
-        if (text.dirty && !strcmp(status,"Saved")) status="Unsaved changes";
     }
 }
 #ifdef OS_USER_DOCUMENT

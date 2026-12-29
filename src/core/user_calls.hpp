@@ -10,7 +10,7 @@ enum class Call : uint32_t {
 #include "core/syscalls.def"
 #undef OS_SYSCALL
 };
-constexpr uint32_t Abi=24, Invalid=0xffffffffu, BadAddress=0xfffffffeu,
+constexpr uint32_t Abi=28, Invalid=0xffffffffu, BadAddress=0xfffffffeu,
                    Denied=0xfffffffdu, Unavailable=0xfffffffcu, BadArgument=0xfffffffbu,
                    Busy=0xfffffffau, NoPeer=0xfffffff9u, QueueFull=0xfffffff8u,
                    Empty=0xfffffff7u, Timeout=0xfffffff6u, Interrupted=0xfffffff5u,
@@ -41,6 +41,8 @@ struct SpaceRequest { uint32_t drive,out; };
 struct DiskInfo { uint64_t capacity,free; char type[16]; };
 struct StatRequest { uint32_t path,out; };
 struct FileInfo { uint64_t size; uint32_t flags; char name[MaxName]; uint16_t reserved; };
+struct FileDetails { FileInfo info; uint32_t created,modified,accessed,accessTime; };
+static_assert(sizeof(FileDetails)==800,"file details wire layout");
 struct ListRequest { uint32_t path,first,entries,capacity,result; };
 struct ListResult { uint32_t count,next; }; // next=Invalid at EOF
 struct ReadRequest { uint32_t path,buffer,bytes,count,offsetLow,offsetHigh; };
@@ -55,9 +57,21 @@ struct FileWatchResult { uint32_t revision,changed; };
 struct FileWatchRequest { uint32_t since,mask,timeout,out; };
 struct ApplicationMetadataResult { char name[112];int32_t art; };
 struct ApplicationMetadataRequest { uint32_t path,out; };
+constexpr unsigned AppRegistryCapacity=8192;
+struct AppRegistrySnapshot {uint32_t revision;char text[AppRegistryCapacity];};
+struct AppDetails {char name[112];int32_t art;char version[24],author[40],extensions[96];uint32_t available;};
+enum AppRegistryOperation:uint32_t {AppRegister=1,AppUnregister,AppCreateShortcut,AppSetDefaults,AppLaunchRegistered};
+struct AppRegistryRequest {uint32_t operation,path,revision;};
 struct TaskMetadataRequest { uint32_t pid,out; };
 struct BindDocumentRequest { uint32_t path,readOnly; };
 struct CopyRequest { uint32_t source,destination,replace,primary; };
+// Service-only checked, same-volume no-overwrite rename or one-entry erase.
+struct FileMutationRequest {uint32_t source,destination,flags,sizeLow,sizeHigh;};
+// FILEOPS only: compare global filesystem revision and perform one write
+// under the outer storage lock. The returned revision includes this write.
+struct GuardedFileRequest {uint32_t operation,argument,expected,before,actual;};
+struct FileTransferRequest {uint32_t source,destination,phase,move,replace,state;};
+static_assert(sizeof(FileTransferRequest)==24,"file transfer wire layout");
 struct FieldRequest { int32_t x,y,width; uint32_t attr,text; };
 struct FillRequest { int32_t x,y,w,h; uint32_t rgb; };
 struct TextRequest { int32_t x,y; uint32_t rgb,text; };
@@ -149,6 +163,7 @@ constexpr unsigned IpcNameBytes=32, IpcPayload=96, IpcDepth=4;
 constexpr uint32_t IpcForever=0xffffffffu;
 struct IpcSendRequest { uint32_t destination,type,token,bytes,buffer; };
 struct IpcReceiveRequest { uint32_t out,timeout; };
+struct IpcCallRequest { uint32_t destination,type,token,bytes,buffer,replyType,out,timeout; };
 struct IpcMessage { uint32_t sender,type,token,bytes; uint8_t data[IpcPayload]; };
 // One guarded virtual slot per object, only mapped into permitted tasks.
 constexpr uint32_t SharedSlots=40, SharedStride=8*1024*1024, SharedMaxBytes=SharedStride-4096;
@@ -171,7 +186,7 @@ struct SyncInfoRequest { uint32_t handle,out; };
 struct SyncRecord { uint32_t kind,creator,value,maximum,holder,waiters,rights,abandoned; };
 // One client surface per window. Coordinates are relative to the client area.
 constexpr uint32_t WindowTitleBytes=128, WindowForever=0xffffffffu;
-enum WindowKind : uint32_t { WinKey=1, WinPointer, WinResize, WinClose, WinFocus, WinMove, WinInputReset };
+enum WindowKind : uint32_t { WinKey=1, WinPointer, WinResize, WinClose, WinFocus, WinMove, WinInputReset, WinDismissPopup, WinDrop };
 struct WindowInfo { uint32_t handle,width,height,focused; };
 struct WindowCreateRequest { uint32_t title,width,height,out; };
 struct WindowPresentRequest { uint32_t handle,shared,width,height; };
@@ -196,9 +211,13 @@ struct SurfaceSubmitRequest { uint32_t window,token,width,height,x,y,w,h; };
 struct SurfaceReleaseRequest { uint32_t window,token; };
 static_assert(sizeof(SurfaceAcquireRequest)==8 && sizeof(SurfaceView)==24 && sizeof(SurfaceSubmitRequest)==32 && sizeof(SurfaceReleaseRequest)==8,"surface ABI");
 // Pointer-free snapshot; user cannot modify preferences, display mode or caller.
+struct DesktopSelection {
+    uint32_t revision,top,mask,all,command;
+};
 struct DocumentState {
     char directory[MaxPath],selected[MaxPath],clipboard[MaxPath],notice[128];
     uint32_t cursor,caller,width,height,format,accent,pointerSpeed,videoMode,viewOnly,graphics,mouse;
+    DesktopSelection desktop;
 };
 struct DocumentGeometry {
     int32_t x,y,w,h,sourceX,sourceY,sourceW,sourceH;
@@ -229,11 +248,11 @@ static_assert(sizeof(SharedGrantRequest)==12 && sizeof(SharedMapRequest)==12 &&
               sizeof(SharedInfoRequest)==8 && sizeof(SharedView)==16 &&
               sizeof(SharedRecord)==24,"fixed shared-memory wire layout");
 static_assert(sizeof(IpcSendRequest)==20 && sizeof(IpcReceiveRequest)==8 &&
-              sizeof(IpcMessage)==112,"fixed IPC wire layout");
+              sizeof(IpcCallRequest)==32 && sizeof(IpcMessage)==112,"fixed IPC wire layout");
 static_assert(sizeof(StatRequest)==8 && sizeof(SpaceRequest)==8 && sizeof(ListResult)==8 &&
     sizeof(WriteRequest)==16 && sizeof(CopyRequest)==16 && sizeof(FieldRequest)==20 &&
     sizeof(FillRequest)==20 && sizeof(TextRequest)==16 && sizeof(TaskListRequest)==16 && sizeof(TaskSummary)==16 &&
-    sizeof(DocumentState)==4780 && sizeof(DocumentGeometry)==48 && sizeof(DocumentDraw)==28,
+    sizeof(DocumentState)==4800 && sizeof(DocumentGeometry)==48 && sizeof(DocumentDraw)==28,
     "fixed remaining syscall records");
 static_assert(sizeof(DiskInfo)==32 && sizeof(FileInfo)==784 && sizeof(ListRequest)==20 &&
               sizeof(ReadRequest)==24 && sizeof(TaskRecord)==52,"fixed syscall wire layout");

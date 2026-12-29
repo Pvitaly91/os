@@ -55,9 +55,10 @@ inline unsigned cursorFor(unsigned op){
 }
 inline void place(const WmRequest& q,WmResponse& r){
     auto& s=r.state;auto& n=s.normal;int w=int(q.width),h=int(q.barY);
-    if(!n.w || !n.h){n.w=lo(w-20,w>=900?760:680);n.h=lo(h-20,q.height>=700?520:460);n.x=(w-n.w)/2;n.y=(h-n.h)/2;}
+    const bool automatic=!n.w || !n.h;
+    if(automatic){n.w=lo(w-20,w>=900?760:680);n.h=lo(h-20,q.height>=700?520:460);n.x=(w-n.w)/2;n.y=(h-n.h)/2;}
     n.w=clamp(n.w,int(q.minW),w);n.h=clamp(n.h,int(q.minH),h);n.x=clamp(n.x,0,w-n.w);n.y=clamp(n.y,0,h-n.h);
-    if(q.count && !s.maximized){n.w=clamp(w>=1280 && q.height>=720?680:w-140,int(q.minW),w);n.h=clamp(w>=1280 && q.height>=720?460:h-110,int(q.minH),h);n.x=clamp(90+int(q.count)*22,0,w-n.w);n.y=clamp(64+int(q.count)*18,0,h-n.h);}
+    if(automatic && q.count && !s.maximized){n.w=clamp(w>=1280 && q.height>=720?680:w-140,int(q.minW),w);n.h=clamp(w>=1280 && q.height>=720?460:h-110,int(q.minH),h);n.x=clamp(90+int(q.count)*22,0,w-n.w);n.y=clamp(64+int(q.count)*18,0,h-n.h);}
     s.frame=s.maximized?full(q):n;
 }
 inline void route(const WmRequest& q,WmResponse& r){
@@ -70,7 +71,7 @@ inline void route(const WmRequest& q,WmResponse& r){
             else for(unsigned n=0;n<WmSlots;++n)if(row(q,n)&&contains(taskButton(q,n),q.x,q.y)){r.activate=n;break;}}
         return;
     }
-    if(q.pressed&1){unsigned hit=WmNone;for(unsigned n=q.count;n;--n){const auto& b=q.rows[n-1];if(!(b.flags&WmMinimized) && contains(b.frame,q.x,q.y)){hit=b.slot;break;}}
+    if(q.pressed&3){unsigned hit=WmNone;for(unsigned n=q.count;n;--n){const auto& b=q.rows[n-1];if(!(b.flags&WmMinimized) && contains(b.frame,q.x,q.y)){hit=b.slot;break;}}
         if(hit==WmNone)return;if(hit!=q.slot){r.activate=hit;r.forward=1;return;}}
     r.deliver=!minimized;
 }
@@ -115,10 +116,10 @@ inline bool valid(const WmRequest& q,const WmResponse& r){
         if((r.minimize&~live) || (r.activate!=WmNone && !row(q,r.activate)) || r.op || r.cursor ||
            (r.deliver && (r.minimize || r.activate!=WmNone || r.forward)) || (r.minimize && r.activate!=WmNone))return false;
         const auto& a=*row(q,q.slot);
-        if(r.forward){if(q.key!=K_POINTER || !(q.pressed&1) || q.y>=int(q.barY) || r.activate==WmNone || r.activate==q.slot)return false;
+        if(r.forward){if(q.key!=K_POINTER || !(q.pressed&3) || q.y>=int(q.barY) || r.activate==WmNone || r.activate==q.slot)return false;
             const auto& b=*row(q,r.activate);if(b.flags&WmMinimized || !contains(b.frame,q.x,q.y))return false;}
         if(r.minimize && (q.key!=K_POINTER || !(q.pressed&1) || !contains(desktopButton(q),q.x,q.y)))return false;
-        if(r.activate!=WmNone && (a.flags&WmCaptured || (q.key!=K_F12 && (q.key!=K_POINTER || !(q.pressed&1)))))return false;
+        if(r.activate!=WmNone && (a.flags&WmCaptured || (q.key!=K_F12 && (q.key!=K_POINTER || (!(q.pressed&1) && !r.forward)))))return false;
         return true;
     }
     if(r.deliver || r.forward || r.activate!=WmNone || !stateOK(q,r.state))return false;

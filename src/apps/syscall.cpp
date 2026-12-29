@@ -1,4 +1,9 @@
 #include "apps/user_api.hpp"
+#include "apps/clipboard_demo.hpp"
+#include "apps/clipboard_library_demo.hpp"
+#include "apps/fileops_demo.hpp"
+#include "apps/recycle_demo.hpp"
+#include "apps/history_demo.hpp"
 #include "apps/ipc_demo.hpp"
 #include "apps/shared_demo.hpp"
 #include "apps/sync_demo.hpp"
@@ -563,6 +568,9 @@ bool draw(const ::VideoMode& mode,const char* status) {
         label(140,"S: synchronization test  W: blocked server (F10 shutdown)");
         label(160,"A: application launch test  O: launch and exit"); label(180,"L: user library test");
         label(200,"M: memory fragmentation test (8 MiB VM)");
+        label(220,"C: clipboard write and exit  V: verify and clear clipboard");
+        label(240,"B: Clipboard.lib API and change notifications");
+        label(260,"J: FileOps jobs  K: detach  N: resume  R: recursive");
     } else {
         if (call(Call::ConsoleField,FieldRequest{-1,0,1,0x17,address("x")})!=BadArgument) return false;
         for (int y=0;y<25;++y) field(y,"");
@@ -573,6 +581,9 @@ bool draw(const ::VideoMode& mode,const char* status) {
         field(11,"S: synchronization test  W: blocked server (F10 shutdown)");
         field(12,"A: application launch test  O: launch and exit"); field(13,"L: user library test");
         field(14,"M: memory fragmentation test (8 MiB VM)");
+        field(15,"C: clipboard write and exit  V: verify and clear clipboard");
+        field(16,"B: Clipboard.lib API and change notifications");
+        field(17,"J: FileOps jobs  K: detach  N: resume  R: recursive");
     }
     return invoke(Call::Present)==Ok;
 }
@@ -613,6 +624,40 @@ extern "C" void app_main(unsigned) {
             }
             log(blocked?"IPC WAITING SERVER PASS\r\n":"IPC WAITING SERVER ERROR\r\n");
             draw(mode,blocked?"IPC service started; waiting for messages.":"Cannot start IPC service.");
+        } else if(key=='k' || key=='K'){
+            if(os::fileops_demo::detach()){log("FILEOPS DETACHED QUEUED\r\n");os::user::exit();}
+            log("FILEOPS DETACH ERROR\r\n");draw(mode,"FileOps detach failed.");
+        } else if(key=='n' || key=='N'){
+            const bool ok=os::fileops_demo::recover();log(ok?"FILEOPS DETACHED PASS\r\n":"FILEOPS DETACHED ERROR\r\n");
+            draw(mode,ok?"Detached file job verified.":"Detached file job failed.");
+        } else if(key=='g' || key=='G'){
+            const bool ok=os::recycle_demo::run();log(ok?"RECYCLE FIXTURE PASS\r\n":"RECYCLE FIXTURE ERROR\r\n");draw(mode,ok?"Recycle checks passed.":"Recycle checks failed.");
+        } else if(key=='h' || key=='H'){
+            const bool ok=os::history_demo::run();log(ok?"HISTORY FIXTURE PASS\r\n":"HISTORY FIXTURE ERROR\r\n");draw(mode,ok?"Undo/Redo checks passed.":"Undo/Redo checks failed.");
+        } else if(key=='y' || key=='Y'){
+            const bool ok=os::fileops_demo::transferUiPrepare();log(ok?"TRANSFER FIXTURE PASS\r\n":"TRANSFER FIXTURE ERROR\r\n");draw(mode,ok?"Transfer UI fixture ready.":"Transfer UI fixture failed.");
+        } else if(key=='z' || key=='Z'){
+            const bool ok=os::fileops_demo::transferUiVerify();log(ok?"TRANSFER VERIFY PASS\r\n":"TRANSFER VERIFY ERROR\r\n");draw(mode,ok?"Transfer UI results verified.":"Transfer UI verification failed.");
+        } else if(key=='r' || key=='R'){
+            const bool ok=os::fileops_demo::recursive();
+            log(ok?"FILEOPS RECURSIVE PASS\r\n":"FILEOPS RECURSIVE ERROR\r\n");
+            draw(mode,ok?"Recursive file operations passed.":"Recursive file operations failed.");
+        } else if(key=='j' || key=='J'){
+            const bool ok=os::fileops_demo::run();
+            log(ok?"FILEOPS CHECK PASS\r\n":"FILEOPS CHECK ERROR\r\n");
+            draw(mode,ok?"File Operations Manager passed.":"File Operations Manager failed.");
+        } else if(key=='b' || key=='B'){
+            const bool ok=os::clipboard_library_demo::run(waitingIpc);
+            log(ok?"CLIP LIB CHECK PASS\r\n":"CLIP LIB CHECK ERROR\r\n");
+            draw(mode,ok?"Clipboard.lib API and notifications passed.":"Clipboard.lib test failed.");
+        } else if(key=='c' || key=='C'){
+            if(os::clipboard_demo::writer()){log("CLIP WRITER PASS\r\n");os::user::exit();}
+            log("CLIP WRITER ERROR\r\n");
+            draw(mode,"Clipboard write failed.");
+        } else if(key=='v' || key=='V'){
+            const bool ok=os::clipboard_demo::reader();
+            log(ok?"CLIP READER PASS\r\n":"CLIP READER ERROR\r\n");
+            draw(mode,ok?"Clipboard snapshot, cut metadata and clear passed.":"Clipboard test failed.");
         } else if(key=='m' || key=='M'){
             const bool ok=memoryChecks();
             log(ok?"MEM PRESSURE PASS\r\n":"MEM PRESSURE ERROR\r\n");

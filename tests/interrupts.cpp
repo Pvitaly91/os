@@ -1,5 +1,6 @@
 #include "x86/pic.hpp"
 #include "x86/ps2_queue.h"
+#include "x86/ps2_keyboard.h"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -78,6 +79,20 @@ void routes() {
     expect({0xa1ff,0x21ff});
 }
 
+void keyboard() {
+    Ps2Keyboard k{};
+    CHECK(ps2_key(&k,0x2e)=='c' && !ps2_key(&k,0x1d));
+    CHECK(ps2_key(&k,0x2e)==K_COPY && ps2_key(&k,0x2d)==K_CUT && ps2_key(&k,0x2f)==K_PASTE && ps2_key(&k,0x1e)==K_SELECT_ALL);
+    CHECK(!ps2_key(&k,0x30)); // Ctrl+B is not a printable B.
+    CHECK(!ps2_key(&k,0xe0) && !ps2_key(&k,0x1d) && !ps2_key(&k,0x9d));
+    CHECK(ps2_key(&k,0x2e)==K_COPY); // right Ctrl remains held
+    CHECK(!ps2_key(&k,0xe0) && !ps2_key(&k,0x9d) && ps2_key(&k,0x2e)=='c');
+    CHECK(!ps2_key(&k,0x2a) && ps2_key(&k,0x2e)=='C');
+    CHECK(!ps2_key(&k,0xe0) && ps2_key(&k,0x4b)==K_SELECT_LEFT);
+    CHECK(!ps2_key(&k,0xe0) && !ps2_key(&k,0xaa) && ps2_key(&k,0x4d)==K_SELECT_RIGHT);
+    CHECK(!ps2_key(&k,0xaa) && ps2_key(&k,0x4b)==K_LEFT);
+    CHECK(!ps2_key(&k,0x1d));ps2_keyboard_reset(&k);CHECK(ps2_key(&k,0x2e)=='c');
+}
 void stream() {
     Ps2Queue q{};
     q.read=q.write=UINT32_MAX-1;
@@ -105,5 +120,6 @@ void stream() {
 int main() {
     routes();
     stream();
+    keyboard();
     std::puts("PASS PIC remap, mask, cascade, spurious, EOI, timer and PS/2 stream");
 }

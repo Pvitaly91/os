@@ -1,4 +1,5 @@
 #include "application_runtime.hpp"
+#include "apps/desktop_items.hpp"
 #include "core/applications.hpp"
 #include "core/tasks.hpp"
 #include "task_runtime.hpp"
@@ -33,8 +34,8 @@ Code loadImage(Files& fs,Id id,uint32_t* pid,uint32_t& status,app::Session* wind
     if (!spec) { status=BadArgument; return nullptr; }
     const bool program=spec->role==module::Role::Program;
     // GDI.LIB and GUI.LIB have no supervisor entry: only LibraryOpen may map it.
-    if(id==Id::Gdi || id==Id::Gui) {status=Denied;return nullptr;}
-    if (windowSession ? ((!module::documentProgram(id) && !module::settingsClient(id) && id!=Id::Syscall) || !pid) : module::independentProgram(id)!=bool(pid)) { status=Denied; return nullptr; }
+    if(id==Id::Gdi || id==Id::Gui || id==Id::ClipboardLib) {status=Denied;return nullptr;}
+    if (windowSession ? ((!module::documentProgram(id) && !module::settingsClient(id) && id!=Id::Syscall) || !pid) : (module::independentProgram(id) || module::lazyService(id))!=bool(pid)) { status=Denied; return nullptr; }
     if (program && !pid) if (Code resumed=resumeEntry(id)) { status=Ok; return resumed; }
     if (spec->role==module::Role::Library && spec->base+spec->capacity()>biosLimit)
         return failure(*spec,"Insufficient conventional memory",Unavailable,status);
@@ -111,7 +112,10 @@ uint32_t launchWindow(const app::Session& session,Id id) {
     if(!taskSlotAvailable())return TaskLimit;
     auto* copy=static_cast<app::Session*>(allocate(sizeof(app::Session),Owner::Kernel));
     if(!copy)return OutOfMemory;
-    new (copy) app::Session(session); copy->notice=nullptr; copy->editorWindow={};copy->filesWindow={};
+    new (copy) app::Session(session);
+    // Only the kernel-owned retained desktop popup may carry a launch hint.
+    const bool popup=id==Id::Manager && session.notice==app::desktop::ContextNotice;
+    copy->notice=popup?app::desktop::ContextNotice:nullptr;copy->editorWindow={};if(!popup)copy->filesWindow={};
     uint32_t pid=0,status=Unavailable;
     if(!loadImage(*mountedFiles,id,&pid,status,copy)){release(copy,Owner::Kernel);return status;}
     logNumber("WINDOW TASK pid=",pid); logNumber(" launcher=",currentTask()); serial("\r\n");
@@ -162,6 +166,10 @@ uint32_t launchApplication(Id id,uint32_t flags,const void* arguments,uint32_t b
 uint32_t launchDialogProgram() {
     uint32_t pid=0,rc=Unavailable;
     return mountedFiles && loadImage(*mountedFiles,Id::Dialog,&pid,rc)?pid:rc;
+}
+uint32_t launchSystemService(module::Id id) {
+    uint32_t pid=0,rc=Unavailable;
+    return module::lazyService(id) && mountedFiles && loadImage(*mountedFiles,id,&pid,rc)?pid:rc;
 }
 uint32_t launchExternal(const Path& program,const Path& document) {
     if(!program.drive() || program.root() || app::systemPath(program))return Denied;

@@ -2,11 +2,11 @@
 
 Ядро стартує із системного FAT32, монтує диски, завантажує драйвери й запускає окремий текстовий робочий стіл у режимі VGA 80×25. Графічна оболонка відкривається за F9. [Структура модулів, інтерфейси та перенесення на ARM](docs/modules.md).
 
-> Системні модулі використовують ABI v33. Текстові API — CONIO 1.0 і TUI 1.0. Графічні API — User GDI 3.0 / User GUI 1.0 / backends GDI 2.0 та GUI 2.0. Для переходу з попередньої версії потрібна одна повна збірка. Готові пари попередніх версій залишаються у своїх каталогах.
+> Системні модулі використовують ABI v34. Текстові API — CONIO 1.0 і TUI 1.0. Графічні API — User GDI 3.0 / User GUI 3.0 / backends GDI 2.0 та GUI 2.0. Для переходу з попередньої версії потрібна одна повна збірка. Готові пари попередніх версій залишаються у своїх каталогах.
 
 [Менеджер фізичної пам’яті](docs/memory.md) отримує карту RAM від BIOS і виділяє блоки по 4 КіБ. **F8** у Files відкриває Settings зі статистикою RAM. Кожен запуск програми отримує окремий стек.
 
-[Virtual Memory Manager](docs/virtual-memory.md) вмикає сторінкову пам’ять IA-32, окремий CR3 кожної задачі, захищені від запису області коду та невідображені guard-сторінки. [User Mode](docs/user-mode.md) (Ring 3) працює для всіх модулів із роллю Program, включно з DESKTOP.APP, SHELL.APP, SETTINGS.APP та TASKBAR.APP. [System Call Manager](docs/syscalls.md) (syscall ABI 23) надає перевірені виклики для пам’яті, файлів, введення, графіки, пристроїв і задач. Драйвери залишаються в Ring 0.
+[Virtual Memory Manager](docs/virtual-memory.md) вмикає сторінкову пам’ять IA-32, окремий CR3 кожної задачі, захищені від запису області коду та невідображені guard-сторінки. [User Mode](docs/user-mode.md) (Ring 3) працює для всіх модулів із роллю Program, включно з DESKTOP.APP, SHELL.APP, SETTINGS.APP та TASKBAR.APP. [System Call Manager](docs/syscalls.md) (syscall ABI 27) надає перевірені виклики для пам’яті, файлів, введення, графіки, пристроїв і задач. Драйвери залишаються в Ring 0.
 
 [Диспетчер задач](docs/task-manager.md) доступний у Settings через **F1** або **Tasks**. Він показує CPU і RAM процесів та системи, має фільтри Applications/System/All, вибір процесу, підтвердження завершення та автоматичне оновлення. Worker, CPU і Probe залишаються в C:\OS\Tools (F4 у текстовому Desktop). [Планувальник Round Robin](docs/tasks.md) використовує IRQ0 PIT для витіснення програм за квантом у два такти (близько 20 мс).
 
@@ -185,4 +185,32 @@ VGA 80×25 має гліфи ASCII та кирилиці, зокрема укр�
 
 [Оновлення шрифту, іконок та багатовіконності (ABI 20)](docs/ui-capacity.md)
 
-[Persistent Settings](docs/settings-persistence.md) - automatic configuration in C:\OS\CONFIGS, release defaults from configs/SETTINGS.CFG (1600x900x32 graphical startup), text/graphical startup and MiB memory presentation (syscall ABI 23).
+[Persistent Settings](docs/settings-persistence.md) - automatic configuration in C:\OS\CONFIGS, release defaults from configs/SETTINGS.CFG (1600x900x32 graphical startup), text/graphical startup and MiB memory presentation (syscall ABI 27).
+
+[Clipboard Manager](docs/clipboard-manager.md) - on-demand Ring 3 clipboard service, UTF-8 text and file-path snapshots, IPC/Shared Memory transport (syscall ABI 25).
+
+[Clipboard.lib](docs/clipboard-library.md) - reusable Ring 3 Clipboard API, shared text/file-list snapshots, change notifications and isolated IPC replies (syscall ABI 26).
+
+[Clipboard history, formats and final integration](docs/clipboard-final.md) - Clipboard ABI 2, bounded history, typed data, composable menu extensions and regression results.
+
+[File Operations Manager](docs/file-operations.md) - on-demand Ring 3 copy/move job service, bounded transfers, progress, pause/cancel, conflict handling and clipboard integration (syscall ABI 27).
+
+[Context Menu API](docs/context-menu.md) - reusable Ring 3 popup menus, command IDs, keyboard/mouse routing and Clipboard/FileOps adapters (User GUI ABI 3).
+
+[File selection and Clipboard integration](docs/file-selection.md) - multiple file and folder selection in Files and Desktop, Ctrl/Shift selection, group Clipboard/FileOps commands, retained desktop focus (module ABI 35, syscall ABI 28).
+
+[Recursive File Operations](docs/recursive-file-operations.md) - memory-bounded dynamic job queue, asynchronous directory planning, byte totals, safe recursive Copy/Move and explicit Keep both.
+
+[File Transfer Manager](docs/file-transfer-manager.md) - independent Ring 3 queue UI, interactive conflicts, transfer speeds and ETA, pause/resume/cancel and next-quantum prioritization.
+
+[Delete / Rename / Recycle Bin Manager](docs/recycle-bin-manager.md) - graphical mutation commands, persistent per-volume recycle store, safe restore and queued recursive deletion.
+
+[Undo / Redo Manager](docs/undo-redo-manager.md) - shared Ring 3 filesystem history, conflict-guarded asynchronous replay, Files/Desktop shortcuts and Transfer History view.
+
+[Drag & Drop API](docs/drag-drop-api.md) - shared window routing and isolated file snapshots, multi-file copy/move/link operations with FILEOPS history and native drop targets.
+
+[File Properties API](docs/file-properties-api.md) - shared modal file/folder/shortcut/module metadata, asynchronous folder scan, version-guarded shortcut target editing.
+
+[File Search API](docs/file-search-api.md) - cancellable incremental Ring 3 search, Search.app and standard file dialog integration without persistent indexing.
+
+[Application Management API](docs/application-registry.md) - persistent portable application registry, metadata, Start launcher, shortcuts and default file associations.

@@ -9,6 +9,8 @@
 
 namespace os::app::desktop {
 inline constexpr char Folder[]="C:\\Desktop";
+inline constexpr char ContextNotice[]="Desktop context menu";
+inline constexpr char PropertiesNotice[]="Desktop file properties";
 inline constexpr char LinkHeader[]="OSLINK1\n";
 using file_open::upper;using file_open::same;
 inline bool shortcut(const char* name){const auto n=strlen(name);return n>4 && same(name+n-4,".LNK");}
@@ -16,7 +18,7 @@ inline module::Id program(const Path& p){
     const auto id=file_open::installed(p);
     return module::location(id)==module::Folder::APPS?id:module::Id{};
 }
-inline Action action(module::Id id){return id==module::Id::Manager?Action::Files:id==module::Id::Editor?Action::Edit:id==module::Id::Settings?Action::Settings:Action::Rejected;}
+inline Action action(module::Id id){return id==module::Id::Manager?Action::Files:(id==module::Id::Editor||id==module::Id::Search)?Action::Edit:id==module::Id::Settings?Action::Settings:Action::Rejected;}
 // Read-only target metadata, independent of authorization to launch it.
 // Require one canonical absolute path and no appended records.
 template<size_t Capacity=PathCapacity+sizeof(LinkHeader)> inline Error readTarget(const Storage& fs,const Path& file,Path& target){
@@ -70,8 +72,16 @@ inline Error openItem(const Storage& fs,Session& s,const Path& path,bool text,Ac
     if(e.directory){s.browser.directory=path;s.browser.cursor=0;s.browser.selected={};result=Action::Files;}
     else if(root)return Error::invalid;
     else if(shortcut(path.name())){
-        module::Id id{};Path target;rc=resolveApplication(fs,path,target,id);if(rc!=Error::ok)return rc;
-        if(id==module::Id::External){
+        module::Id id{};Path target;rc=readTarget(fs,path,target);if(rc!=Error::ok)return rc;
+        Entry entry{};rc=fs.stat(target,entry);if(rc!=Error::ok)return rc;
+        if(entry.directory){s.browser.directory=target;s.browser.cursor=0;s.browser.selected={};result=Action::Files;s.viewOnly=false;return Error::ok;}
+        if(shortcut(target.name()))return Error::denied;
+        if(!launchable(target)){
+            if(file_open::executable(target.name()))return Error::denied;
+            s.browser.selected=target;result=Action::Edit;s.viewOnly=false;return Error::ok;
+        }
+        rc=resolveApplication(fs,path,target,id);if(rc!=Error::ok)return rc;
+        if(id==module::Id::External||id==module::Id::Search){
             if(text || !s.mode.width)return Error::denied;
             s.browser.selected=target;result=Action::Edit;
         }else {result=action(id);if(result==Action::Edit)s.browser.selected={};}
@@ -82,7 +92,7 @@ inline Error openItem(const Storage& fs,Session& s,const Path& path,bool text,Ac
 }
 struct Item {char name[NameCapacity];module::Id id;bool directory,link;icons::FileIcon icon;};
 // One bounded page. Do not invoke filesystem operations in a list visitor.
-struct Items : TuiList {Item rows[16];Error error;};
+struct Items : TuiList {Item rows[16];Error error;unsigned selectionMask{};bool explicitSelection{};};
 inline void scan(const Storage& fs,Items& c,unsigned page){
     c.count=0;Path folder;Path::parse(Folder,folder);
     struct Context {Items* c;unsigned page;} ctx{&c,page};

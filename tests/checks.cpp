@@ -1,4 +1,5 @@
 #include "core/file_changes.hpp"
+#include "core/file_properties.hpp"
 #include "fs/fat.hpp"
 #include "x86/modules.hpp"
 #include "host/image.hpp"
@@ -21,6 +22,7 @@ void moduleTests();
 void conioTest();
 void tuiTest();
 void displayTests();
+void contextMenuTests();
 void graphicsTest();
 void browserTest();
 void desktopTest();
@@ -271,10 +273,14 @@ static void casingTest(bool write) {
         OK(f.stat(lookup,info));CHECK(!strcmp(info.name,"mixed.txt"));
         OK(f.stat(unicodeLookup,info));CHECK(!strcmp(info.name,u8"\u041f\u0440\u0438\u0432\u0456\u0442 File.txt"));
         OK(f.stat(shortFile,info));CHECK(!strcmp(info.name,"lower.bin"));
+        CHECK((info.created>>16)!=0 && (info.modified>>16)!=0);
+        CHECK(info.accessTime==(drive=='D'));
+        char dateText[32];properties::date(info.created,true,dateText);CHECK(strcmp(dateText,"Not recorded"));
         verify(f,lookup,"copy");verify(f,unicodeLookup,"utf8");verify(f,shortFile,"copy");
         std::vector<Entry> items;OK(f.list(make("CASEFOLDER"),collect,&items));CHECK(items.size()==(drive=='C'?4u:3u));
         bool names[3]{};
         for(auto& item:items) {
+            CHECK((item.created>>16)!=0 && (item.modified>>16)!=0);
             if(!strcmp(item.name,"mixed.txt"))names[0]=true;
             if(!strcmp(item.name,u8"\u041f\u0440\u0438\u0432\u0456\u0442 File.txt"))names[1]=true;
             if(!strcmp(item.name,"lower.bin"))names[2]=true;
@@ -651,7 +657,92 @@ static void largeEditorTest(bool write){
     else {bytes+="x";verify(pair.files,file,bytes);}
     pair.close();
 }
+static void fileOperationsTest(bool write){
+    Pair pair;pair.open(false,false);auto& f=pair.files;
+    std::string bytes(3*size_t(TransferQuantum)+37,'\0');
+    for(size_t i=0;i<bytes.size();++i)bytes[i]=char(i*37u+(i>>8));
+    const auto a=path("C:/ops-source.bin"),b=path("D:/ops-copy.bin"),c=path("C:/ops-move.bin"),d=path("D:/ops-moved.bin");
+    if(write){
+        OK(f.create(a,bytes.data(),bytes.size()));OK(f.create(c,bytes.data(),bytes.size()));
+        TransferState x{},y{};
+        OK(f.fileTransfer(a,b,TransferPhase::Begin,false,false,x));
+        OK(f.fileTransfer(c,d,TransferPhase::Begin,true,false,y));
+        CHECK(strcmp(x.temporary,y.temporary) && x.total==bytes.size() && !x.done);
+        absent(f,b);absent(f,d);
+        OK(f.fileTransfer(a,b,TransferPhase::Step,false,false,x));
+        OK(f.fileTransfer(c,d,TransferPhase::Step,true,false,y));
+        CHECK(x.done==TransferQuantum && y.done==TransferQuantum);
+        const auto temp=path(std::string("D:/")+y.temporary);
+        EXPECT(f.remove(temp),Error::denied);EXPECT(f.save(temp,"bad",3),Error::denied);
+        OK(f.fileTransfer(c,d,TransferPhase::Abort,true,false,y));absent(f,temp);absent(f,d);verify(f,c,bytes);
+        while(x.done<x.total)OK(f.fileTransfer(a,b,TransferPhase::Step,false,false,x));
+        OK(f.fileTransfer(a,b,TransferPhase::Commit,false,false,x));CHECK(x.committed);verify(f,a,bytes);verify(f,b,bytes);
+        y={};OK(f.fileTransfer(c,d,TransferPhase::Begin,true,false,y));
+        while(y.done<y.total)OK(f.fileTransfer(c,d,TransferPhase::Step,true,false,y));
+        OK(f.fileTransfer(c,d,TransferPhase::Commit,true,false,y));CHECK(y.committed);absent(f,c);verify(f,d,bytes);
+        x={};EXPECT(f.fileTransfer(a,b,TransferPhase::Begin,false,false,x),Error::exists);
+        OK(f.save(b,"third party",11));EXPECT(f.fileTransfer(a,b,TransferPhase::Begin,false,true,x),Error::conflict);verify(f,b,"third party");
+        x={};
+        EXPECT(f.fileTransfer(a,a,TransferPhase::Begin,true,true,x),Error::invalid);
+        OK(f.fileTransfer(a,b,TransferPhase::Begin,false,true,x));
+        while(x.done<x.total)OK(f.fileTransfer(a,b,TransferPhase::Step,false,true,x));
+        OK(f.save(b,"newer",5));EXPECT(f.fileTransfer(a,b,TransferPhase::Commit,false,true,x),Error::conflict);
+        OK(f.fileTransfer(a,b,TransferPhase::Abort,false,true,x));verify(f,b,"newer");
+        x={};OK(f.fileTransfer(a,b,TransferPhase::Begin,true,true,x));
+        while(x.done<x.total)OK(f.fileTransfer(a,b,TransferPhase::Step,true,true,x));
+        OK(f.save(a,"changed",7));EXPECT(f.fileTransfer(a,b,TransferPhase::Commit,true,true,x),Error::conflict);
+        OK(f.fileTransfer(a,b,TransferPhase::Abort,true,true,x));verify(f,a,"changed");verify(f,b,"newer");
+        x={};OK(f.fileTransfer(a,b,TransferPhase::Begin,false,true,x));
+        OK(f.fileTransfer(a,b,TransferPhase::Step,false,true,x));OK(f.fileTransfer(a,b,TransferPhase::Commit,false,true,x));
+        CHECK(x.committed);verify(f,b,"changed");
+        x={};EXPECT(f.fileTransfer(path("C:/"),b,TransferPhase::Begin,false,true,x),Error::denied);
+        // Directory cleanup is type-checked and non-recursive under the
+        // storage lock: never remove a file which replaced a planned folder.
+        const auto srcDir=path("C:/FO-EMPTY"),dstDir=path("D:/FO-EMPTY");
+        OK(f.mkdir(srcDir));OK(f.mkdir(dstDir));
+        OK(f.create(path("C:/FO-EMPTY/NEW.TXT"),"new",3));
+        CHECK(f.fileTransfer(srcDir,dstDir,TransferPhase::RemoveEmptyDir,true,false,x)!=Error::ok);
+        verify(f,path("C:/FO-EMPTY/NEW.TXT"),"new");
+        EXPECT(f.fileTransfer(a,dstDir,TransferPhase::RemoveEmptyDir,true,false,x),Error::denied);verify(f,a,"changed");
+        OK(f.remove(path("C:/FO-EMPTY/NEW.TXT")));
+        OK(f.fileTransfer(srcDir,dstDir,TransferPhase::RemoveEmptyDir,true,false,x));absent(f,srcDir);
+        OK(f.remove(dstDir));
+    }else{verify(f,a,"changed");verify(f,b,"changed");absent(f,c);verify(f,d,bytes);}
+    for(char drive:std::string("CD")){std::vector<Entry> entries;OK(f.list(path(std::string(1,drive)+":/"),collect,&entries));
+        for(const auto& en:entries)CHECK(!strstr(en.name,".TMP") && !strstr(en.name,".BAK") && strcmp(en.name,"OSRECV.JRN"));}
+    pair.close();
+}
+static void fileOperationsCrash(char drive,unsigned phase,bool write,bool sourceCrash){
+    Pair pair;pair.open(false,false);auto& f=pair.files;
+    const char from=drive=='C'?'D':'C';
+    auto a=path(std::string(1,from)+":/FOMOVE.BIN"),b=path(std::string(1,drive)+":/FORESULT.BIN");
+    std::string bytes(2*size_t(TransferQuantum)+41,'a');for(size_t i=0;i<bytes.size();++i)bytes[i]=char(i*17u+(i>>7));
+    if(write){
+        OK(f.create(a,bytes.data(),bytes.size()));OK(f.create(b,"old",3));
+        TransferState state{};OK(f.fileTransfer(a,b,TransferPhase::Begin,true,true,state));
+        while(state.done<state.total)OK(f.fileTransfer(a,b,TransferPhase::Step,true,true,state));
+        if(!phase){std::puts("CRASH before publication");std::fflush(stdout);std::_Exit(77);}
+        auto& device=(sourceCrash?from:drive)=='C'?pair.c.device:pair.d.device;
+        realSync=device.sync;crashAt=phase;crashSyncs=0;device.sync=crashSync;
+        OK(f.fileTransfer(a,b,TransferPhase::Commit,true,true,state));CHECK(false);
+    }
+    CHECK(!f.recoveryPending('C') && !f.recoveryPending('D'));
+    absent(f,path(std::string(1,drive)+":/OSRECV.JRN"));
+    Entry src{},dst{};auto se=f.stat(a,src);OK(f.stat(b,dst));
+    if(sourceCrash){verify(f,b,bytes);if(se==Error::ok)verify(f,a,bytes);else CHECK(se==Error::notFound);}
+    else {CHECK(se==Error::ok);verify(f,a,bytes);if(dst.size==3)verify(f,b,"old");else verify(f,b,bytes);}
+    std::vector<Entry> list;OK(f.list(path(std::string(1,drive)+":/"),collect,&list));
+    unsigned scratch=0;for(const auto& en:list){CHECK(!strstr(en.name,".BAK"));if(strstr(en.name,".TMP"))++scratch;}
+    // A crash before the journal leaves only a reserved staging file; neither
+    // the original nor the destination was modified. Publication crashes must
+    // be recovered by the existing durable journal with no scratch remaining.
+    CHECK(scratch==(!phase?1u:0u));if(!phase)verify(f,b,"old");
+    std::printf("PASS staged move crash drive=%c phase=%u sourceCrash=%u\n",drive,phase,sourceCrash);pair.close();
+}
 int main(int argc, char** argv) {
+    if(argc==6 && !strcmp(argv[1],"fileops-crash")){
+        fileOperationsCrash(argv[2][0],unsigned(std::atoi(argv[3])),!strcmp(argv[4],"write"),!strcmp(argv[5],"source"));return 0;
+    }
     if(argc==6 && !strcmp(argv[1],"crash")) {
         crashTest(argv[2][0],unsigned(std::atoi(argv[3])),!strcmp(argv[4],"write"),!strcmp(argv[5],"new"),!strcmp(argv[5],"copy"));
         return 0;
@@ -665,6 +756,7 @@ int main(int argc, char** argv) {
     std::string mode = argv[1];
     if (mode=="unit") unit();
     else if (mode=="display") displayTests();
+    else if (mode=="context-menu") contextMenuTests();
     else if (mode=="gui") graphicsTest();
     else if (mode=="browser") browserTest();
     else if (mode=="desktop") desktopTest();
@@ -673,6 +765,7 @@ int main(int argc, char** argv) {
     else if (mode=="tui") tuiTest();
     else if (mode=="session-write" || mode=="session-verify") sessionTest(mode=="session-write");
     else if (mode=="deadline") deadlineTest();
+    else if(mode=="fileops-write" || mode=="fileops-verify")fileOperationsTest(mode=="fileops-write");
     else if (mode=="scheduler-disk-write" || mode=="scheduler-disk-verify") schedulerDiskTest(mode=="scheduler-disk-write");
     else if(mode=="large-editor-write" || mode=="large-editor-verify")largeEditorTest(mode=="large-editor-write"); else if (mode=="vm-editor") editorReadback();
     else if (mode=="fault-write" || mode=="fault-verify") faultTest(mode=="fault-write");

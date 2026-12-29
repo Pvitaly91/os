@@ -10,7 +10,7 @@ inline GdiRect intersect(GdiRect a,GdiRect b) {
 struct Record {
     uint32_t owner{},modalParent{};
     GdiRect frame{},source{};
-    bool painted{},minimized{},capture{},refresh{},fileChanged{};
+    bool painted{},minimized{},capture{},refresh{},fileChanged{},dropTarget{};
     char title[32]{};
 };
 // Stable slots are surface IDs. Never retain an application stack pointer.

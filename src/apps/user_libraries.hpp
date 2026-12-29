@@ -4,6 +4,7 @@
 #include "core/tui_api.h"
 #include "core/user_gdi.h"
 #include "core/user_gui.hpp"
+#include "core/clipboard_api.hpp"
 namespace os::user {
 inline uint32_t libraryOpen(module::Id id,LibraryView& out,uint32_t abi=module::Abi) {
     const LibraryRequest r{uint32_t(id),abi,address(&out)};
@@ -37,5 +38,15 @@ inline bool openTui(const OsConio& conio,OsTui& out) {
     LibraryView v{};out={OS_TUI_ABI,sizeof(OsTui)};
     return libraryOpen(module::Id::Tui,v)==Ok && validLibrary(v,module::Id::Tui) &&
         reinterpret_cast<TuiStart>(v.entry)(&conio,&out) && tui_valid(&out);
+}
+inline uint32_t openClipboard(clipboard::Api& out) {
+    out={};
+    if((invoke(Call::Capabilities)&(Ipc|Shared))!=(Ipc|Shared))return Denied;
+    LibraryView v{};
+    const auto rc=libraryOpen(module::Id::ClipboardLib,v);
+    if(rc!=Ok)return rc;
+    if(!validLibrary(v,module::Id::ClipboardLib))return InvalidImage;
+    out={clipboard::LibraryAbi,sizeof(out)};
+    return reinterpret_cast<clipboard::Start>(v.entry)(&out) && clipboard::validApi(out)?Ok:InvalidImage;
 }
 }

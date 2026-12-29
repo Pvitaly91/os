@@ -178,16 +178,19 @@ void pumpWindows(const app::Services& api) {
         Pointer p{};
         const int k=pollWindowInput(c->pid,p);
         if(!k){windowCursor(true);return;}
-        if(k<0){syncFocus(api);continue;}
+        if(k<0){if(p.pressed&3)post(*c,WinDismissPopup);syncFocus(api);continue;}
+        if(k==K_DROP){post(*c,WinDrop,0,&p);continue;}
         auto& w=c->win;
         const auto op=api.gui->input(&w,k,&p);
         if(op==GUI_CLOSE || k==K_ESC || k==K_F10)post(*c,WinClose,k);
         else if(op==GUI_RESIZED || op==GUI_MAXIMIZED || op==GUI_RESTORED) {
             frame(*c,api);post(*c,WinResize);
         } else if(op==GUI_MOVED)post(*c,WinMove);
+
         else if(k==K_POINTER && !w.capture && p.x>w.frame.x && p.y>=w.frame.y+28 &&
                 p.x<w.frame.x+w.frame.w-1 && p.y<w.frame.y+w.frame.h-1)
             post(*c,WinPointer,0,&p);
+        else if(k==K_POINTER && (p.pressed&3))post(*c,WinDismissPopup);
         else if(op==GUI_PASS && k!=K_POINTER && k!=K_WINDOW_REFRESH)post(*c,WinKey,k);
         syncFocus(api);
     }

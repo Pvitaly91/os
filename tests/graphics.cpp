@@ -56,6 +56,9 @@ void windowPolicies() {
     using namespace os::user;using namespace os::wm;
     WmRequest q{};q.token=1;q.kind=WmPlace;q.width=800;q.height=600;q.barY=568;q.minW=220;q.minH=210;
     WmResponse r{};REQUIRE(plan(q,r) && valid(q,r) && os::wm::same(r.state.frame,{60,54,680,460}));
+    // Explicit placement must be respected even with other windows open.
+    auto popup=q;popup.count=2;popup.state.normal={32,400,280,210};
+    WmResponse menu{};REQUIRE(plan(popup,menu) && valid(popup,menu) && os::wm::same(menu.state.frame,{32,358,280,210}));
     q.state=r.state;q.kind=WmGeometry;q.managed=1;q.slot=0;q.key=K_POINTER;q.x=100;q.y=65;q.buttons=q.pressed=1;
     REQUIRE(plan(q,r) && valid(q,r) && r.state.capture==Move);
     q.state=r.state;q.pressed=0;
@@ -69,6 +72,10 @@ void windowPolicies() {
     q.kind=WmRoute;q.count=2;q.slot=1;q.key=K_POINTER;q.buttons=q.pressed=1;q.x=20;q.y=20;
     q.rows[0]={0,0,{0,0,300,300}};q.rows[1]={1,0,{100,100,300,300}};
     REQUIRE(plan(q,r) && valid(q,r) && r.activate==0 && r.forward && !r.deliver);
+    q.buttons=q.pressed=2;
+    REQUIRE(plan(q,r) && valid(q,r) && r.activate==0 && r.forward && !r.deliver);
+    auto noForward=r;noForward.forward=0;REQUIRE(!valid(q,noForward));
+    q.buttons=q.pressed=1;
     auto bad=r;bad.activate=3;REQUIRE(!valid(q,bad));bad=r;bad.minimize=8;REQUIRE(!valid(q,bad));
     q.x=150;q.y=150;REQUIRE(plan(q,r) && valid(q,r) && r.deliver && !r.forward);
     q.x=8;q.y=580;REQUIRE(plan(q,r) && valid(q,r) && r.minimize==3);

@@ -52,7 +52,14 @@ struct Dialog {
     bool filtered=false,hasSelection=false,nameFocus=true,replaceName=false,confirm=false,dirtyPage=true;
     const char* notice=nullptr;
     app::DoubleClick clicks{};
-    bool saving()const{return q.mode==FileSave;}
+    bool saving()const{return (q.mode&~FileDialogSearchEnabled)==FileSave;}
+    bool searchEnabled()const{return (q.mode&FileDialogSearchEnabled)&&q.search;}
+    int searchFiles(){
+        copy(q.search->directory,directory.text(),sizeof q.search->directory);
+        copy(q.search->name,name,sizeof q.search->name);q.search->filtered=filtered;q.search->resume=1;
+        return FileDialogSearch;
+    }
+    GdiRect searchButton(const Layout& l)const{return {l.panel.x+l.panel.w-97,l.up.y,89,24};}
     bool folder(const FileInfo& f)const{return (f.flags&Directory)!=0;}
     bool permitted(const FileInfo& f)const{return folder(f)||!filtered||matches(f.name,q.extensions);}
     void reset(){dirtyPage=true;first=0;selected=0;hasSelection=false;clicks.reset();confirm=false;notice=nullptr;}
@@ -177,8 +184,9 @@ struct Dialog {
         auto r=l.panel;g.paint(r,0xf4f7fa);g.fill(r.x,r.y,r.w,2,0x55d6c4);
         g.caption(r.x+9,r.y+7,r.w-18,0x253b50,saving()?"Save file":"Open file");
         button(l.up,"Up",directory.drive()!=0);
-        GdiRect address{l.up.x+l.up.w+5,l.up.y,r.w-l.up.w-24,24};
+        GdiRect address{l.up.x+l.up.w+5,l.up.y,r.w-l.up.w-24-(searchEnabled()?94:0),24};
         g.paint(address,0xffffff);g.label(address.x+5,address.y+5,address.w-10,0x253b50,directory.drive()?directory.text():"All drives");
+        if(searchEnabled())button(searchButton(l),"Search F3");
         button(l.all,"All drives");button(l.desktop,"Desktop");
         for(unsigned i=0;i<l.locations;++i){
             char drive=driveAt(scroll+i);if(!drive)break;char label[]={drive,':',0};
@@ -219,10 +227,15 @@ struct Dialog {
     }
     int run(){
         mask=h.drives();if(mask>0x03ffffff)return FileDialogError;filtered=q.filterLabel && q.extensions && *q.extensions;
-        Path p;if(q.directory && Path::parse(q.directory,p)==Error::ok && (mask&(1u<<unsigned(p.drive()-'A'))))directory=p;
+        const bool resume=searchEnabled()&&q.search->resume;
+        const char* initial=resume?q.search->directory:q.directory;
+        Path p;if(initial && *initial && Path::parse(initial,p)==Error::ok && (mask&(1u<<unsigned(p.drive()-'A'))))directory=p;
+        else if(resume&&!q.search->directory[0])directory={};
         else if(mask&(1u<<2))Path::parse("C:\\",directory);
         else if(driveAt(0)){char root[]={driveAt(0),':','\\',0};Path::parse(root,directory);}
-        filename(q.name,q.name&&*q.name);
+        if(resume)filtered=q.search->filtered!=0;
+        const char* initialName=resume?q.search->name:q.name;
+        filename(initialName,initialName&&*initialName);
         for(;;){
             GdiRect r{};if(!h.begin(h.context,&r) || r.w<218 || r.h<176)return FileDialogError;
             const Layout l(r);if(dirtyPage || pageLimit!=l.rows){if(pageLimit && pageLimit!=l.rows)reset();page(l.rows);}if(selected>=count)hasSelection=false;
@@ -235,6 +248,7 @@ struct Dialog {
                 if(k<0)return FileDialogError;
                 if(k==K_WINDOW_REFRESH)break;
                 if(k==K_ENTER){int rc=accept();if(rc>=0)return rc;break;}
+                if(k==K_F3&&searchEnabled())return searchFiles();
                 if(k==K_F5){clicks.reset();dirtyPage=true;break;}
                 if(k==K_F6){if(q.filterLabel && q.extensions){filtered=!filtered;reset();}break;}
                 if(k==K_TAB){nameFocus=!nameFocus;replaceName=false;if(!nameFocus && !hasSelection && count)select(0);break;}
@@ -251,6 +265,7 @@ struct Dialog {
                 if(k==K_POINTER){
                     clicks.observe(pt);if(!(pt.pressed&1))continue;
                     if(l.cancel.contains(pt.x,pt.y))return FileDialogCancel;
+                    if(searchEnabled()&&searchButton(l).contains(pt.x,pt.y))return searchFiles();
                     if(l.accept.contains(pt.x,pt.y)){int rc=accept();if(rc>=0)return rc;break;}
                     if(l.up.contains(pt.x,pt.y)){up();break;}
                     if(l.all.contains(pt.x,pt.y)){go(Path{});scroll=0;break;}
@@ -279,7 +294,8 @@ struct Dialog {
 int fileDialog(const FileDialogHost* host,const FileDialogRequest* request,FileDialogResult* result,const OsGdi& graphics){
     if(!host || !request || !result || !host->begin || !host->present || !host->event ||
        !host->drives || !host->list || !host->stat || !host->ticks ||
-       (request->mode!=FileOpen && request->mode!=FileSave))return FileDialogError;
+       ((request->mode&~FileDialogSearchEnabled)!=FileOpen && (request->mode&~FileDialogSearchEnabled)!=FileSave) ||
+       ((request->mode&FileDialogSearchEnabled)&&!request->search))return FileDialogError;
     *result={};chooser::Dialog dialog{*host,*request,*result,graphics};return dialog.run();
 }
 }

@@ -24,12 +24,16 @@ template<class Message,unsigned Depth> struct Queue {
     }
 };
 // A small, bounded mailbox table, shared only inside the kernel. The x86
-// runtime allocates one page on first use and frees it when the last box closes.
+// runtime allocates the bounded table on first use and frees it when the last box closes.
 // Serialized by the single-CPU scheduler; never accessed from a user mapping.
 class Table {
     struct Box : Queue<IpcMessage,IpcDepth> {
         uint32_t owner;
         char name[IpcNameBytes];
+        // Reserved response storage does not consume normal FIFO capacity.
+        uint32_t rpcPeer,rpcType,rpcToken;
+        IpcMessage rpcReply;
+        void cancelRpc(){rpcPeer=rpcType=rpcToken=0;rpcReply={};}
     };
     Box boxes[app::MaxTasks]{};
     Box* box(uint32_t id) {
@@ -68,7 +72,11 @@ public:
         return Busy;
     }
     bool exists(uint32_t id) const { return box(id)!=nullptr; }
-    bool pending(uint32_t id) const { const auto* b=box(id); return b && b->count; }
+    bool rpcActive(uint32_t id) const {const auto* b=box(id);return b && b->rpcPeer;}
+    bool pending(uint32_t id) const {
+        const auto* b=box(id);
+        return b && (b->rpcPeer?(b->rpcReply.sender || !box(b->rpcPeer)):b->count!=0);
+    }
     uint32_t close(uint32_t id) {
         auto* b=box(id);
         if (!b) return NoPeer;
@@ -89,11 +97,39 @@ public:
         if (!b) return NoPeer;
         return b->pop(out);
     }
+    uint32_t beginCall(uint32_t from,const IpcCallRequest& r,const void* data) {
+        if(!r.destination || r.destination==from || !r.token || !r.replyType)return BadArgument;
+        auto* b=box(from);
+        if(!b || !box(r.destination))return NoPeer;
+        if(b->rpcPeer)return Busy;
+        b->rpcPeer=r.destination;b->rpcType=r.replyType;b->rpcToken=r.token;b->rpcReply={};
+        const auto rc=send(from,r.destination,r.type,r.token,data,r.bytes);
+        if(rc!=Ok)b->cancelRpc();
+        return rc;
+    }
+    uint32_t reply(uint32_t from,uint32_t to,uint32_t type,uint32_t token,const void* data,uint32_t bytes) {
+        if(bytes>IpcPayload || (bytes && !data))return BadArgument;
+        auto* b=box(to);
+        if(!box(from) || !b || !b->rpcPeer)return NoPeer;
+        if(b->rpcPeer!=from || b->rpcType!=type || b->rpcToken!=token)return Denied;
+        if(b->rpcReply.sender)return Busy;
+        b->rpcReply={from,type,token,bytes};
+        if(bytes)memcpy(b->rpcReply.data,data,bytes);
+        return Ok;
+    }
+    uint32_t callResult(uint32_t id,IpcMessage& out) {
+        auto* b=box(id);
+        if(!b || !b->rpcPeer)return NoPeer;
+        if(b->rpcReply.sender){out=b->rpcReply;b->cancelRpc();return Ok;}
+        if(!box(b->rpcPeer)){b->cancelRpc();return NoPeer;}
+        return Empty;
+    }
+    void cancelCall(uint32_t id) {if(auto* b=box(id))b->cancelRpc();}
     unsigned size() const {
         unsigned n=0; for (const auto& b:boxes) if (b.owner) ++n; return n;
     }
     unsigned queued() const {
-        unsigned n=0; for (const auto& b:boxes) n+=b.count; return n;
+        unsigned n=0; for (const auto& b:boxes) n+=b.count+(b.rpcReply.sender?1u:0u); return n;
     }
 };
 static_assert(sizeof(Table)<=65536,"bounded IPC state");

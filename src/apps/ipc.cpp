@@ -2,6 +2,7 @@
 #include "apps/ipc_demo.hpp"
 #include "apps/shared_demo.hpp"
 #include "apps/sync_demo.hpp"
+#include "apps/clipboard_library_demo.hpp"
 #include <string.h>
 
 namespace {
@@ -94,6 +95,9 @@ bool handleSync(const IpcMessage& m,bool& done) {
 extern "C" void app_main(unsigned) {
     using namespace os::user;
     using namespace os::ipc_demo;
+    os::clipboard_library_demo::Args clip{};
+    if(appArguments(&clip,sizeof clip)==sizeof clip && clip.magic==os::clipboard_library_demo::Magic)
+        os::clipboard_library_demo::probe(clip);
     if (invoke(Call::Version)!=Abi || invoke(Call::Capabilities)!=(Basic|Ipc|Shared|Sync) ||
         invoke(Call::FileMask)!=Denied || invoke(Call::TaskStart,15)!=Denied ||
         ipcOpen(Service)!=Ok) {

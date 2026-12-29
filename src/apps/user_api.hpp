@@ -39,6 +39,15 @@ inline uint32_t ipcReceive(IpcMessage& out,uint32_t timeout=IpcForever) {
     return invoke(Call::IpcReceive,address(&r));
 }
 inline uint32_t ipcClose() { return invoke(Call::IpcClose); }
+inline uint32_t ipcCall(uint32_t destination,uint32_t type,uint32_t token,const void* data,uint32_t bytes,
+                        uint32_t replyType,IpcMessage& out,uint32_t timeout) {
+    const IpcCallRequest r{destination,type,token,bytes,address(data),replyType,address(&out),timeout};
+    return invoke(Call::IpcCall,address(&r));
+}
+inline uint32_t ipcReply(uint32_t destination,uint32_t type,uint32_t token,const void* data,uint32_t bytes) {
+    const IpcSendRequest r{destination,type,token,bytes,address(data)};
+    return invoke(Call::IpcReply,address(&r));
+}
 inline uint32_t sharedCreate(uint32_t bytes) { return invoke(Call::SharedCreate,bytes); }
 inline uint32_t sharedGrant(uint32_t handle,uint32_t task,uint32_t rights) {
     const SharedGrantRequest r{handle,task,rights};

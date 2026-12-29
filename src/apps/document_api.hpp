@@ -1,9 +1,11 @@
 #pragma once
 #include "core/program.hpp"
 #include "core/file_dialog.hpp"
+#include "core/context_menu.hpp"
 namespace os::app {
 void runDocument(ProgramMain);
 int chooseFileDialog(GuiWindow&,const user::FileDialogRequest&,user::FileDialogResult&);
+const menu::Api* contextMenuApi();
 uint32_t executeFile(module::Id);
 uint32_t executePath(const Path&,const Path&);
 uint32_t startDocumentWindowResult();

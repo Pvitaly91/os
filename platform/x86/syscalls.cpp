@@ -1,4 +1,7 @@
 #include "core/user_policy.hpp"
+#include "core/clipboard_protocol.hpp"
+#include "core/fileops_protocol.hpp"
+#include "core/drag_drop.hpp"
 #include "syscalls.hpp"
 #include "window_runtime.hpp"
 #include "document_runtime.hpp"
@@ -16,6 +19,8 @@
 #include "apps/desktop.hpp"
 #include "apps/desktop_items.hpp"
 #include "core/associations.hpp"
+#include "core/app_registry.hpp"
+#include "modules.hpp"
 #include <string.h>
 
 namespace os::x86 {
@@ -64,7 +69,8 @@ bool entry(void* context,const Entry& e) {
     ++c.count;
     return true;
 }
-uint32_t files(Call call,uint32_t arg,const app::Storage& fs) {
+uint32_t files(Call call,uint32_t arg,const app::Storage& fs,bool fileOps) {
+    auto protectedWrite=[&](const Path& p){return app::systemPath(p) || (app::recyclePath(p) && !fileOps);};
     switch (call) {
     case Call::FileMask: return fs.mountedMask();
     case Call::FileSpace: {
@@ -93,6 +99,13 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs) {
         ListContext c{r.first,r.entries,r.capacity,0,false};
         const auto rc=fs.list(p,entry,&c);
         put(r.result,ListResult{c.count,c.more?r.first+c.count:Invalid});
+        return code(rc);
+    }
+    case Call::FileDetails: {
+        StatRequest r;if(!request(arg,r)||!output<FileDetails>(r.out))return BadAddress;
+        Path p;if(auto e=path(r.path,p))return e;
+        Entry e{};const auto rc=fs.stat(p,e);
+        if(rc==Error::ok)put(r.out,FileDetails{info(e),e.created,e.modified,e.accessed,uint32_t(e.accessTime)});
         return code(rc);
     }
     case Call::FileRead: {
@@ -141,7 +154,7 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs) {
         if(!span(r.buffer,r.bytes,false)||!output<FileVersion>(r.next)||
            (r.expected && !request(r.expected,expected))||(r.primary && !output<uint32_t>(r.primary)))return BadAddress;
         Path p;if(auto e=path(r.path,p))return e;
-        if(app::systemPath(p))return code(Error::denied);
+        if(protectedWrite(p))return code(Error::denied);
         Error primary=Error::ok;
         auto e=documentSaveVersion(p,reinterpret_cast<const void*>(r.buffer),r.bytes,r.expected?&expected:nullptr,next,&primary);
         if(e==Error::ok)put(r.next,next);if(r.primary)put(r.primary,code(primary));return code(e);
@@ -151,7 +164,7 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs) {
         if (r.bytes>MaxTransfer) return BadArgument;
         if (!span(r.buffer,r.bytes,false)) return BadAddress;
         Path p; if (auto e=path(r.path,p)) return e;
-        if (app::systemPath(p)) return code(Error::denied);
+        if (protectedWrite(p)) return code(Error::denied);
         auto* data=reinterpret_cast<const void*>(r.buffer);
                 if(r.primary && !output<uint32_t>(r.primary))return BadAddress;
         Error primary=Error::ok;
@@ -164,7 +177,7 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs) {
         if (r.replace>1) return BadArgument;
         Path a,b; if (auto e=path(r.source,a)) return e;
         if (auto e=path(r.destination,b)) return e;
-        if (app::systemPath(b)) return code(Error::denied);
+        if (protectedWrite(b)) return code(Error::denied);
                 if(r.primary && !output<uint32_t>(r.primary))return BadAddress;
         Error primary=Error::ok;
         runtime.log("DISK COPY START\r\n");
@@ -173,9 +186,25 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs) {
         if(r.primary)put(r.primary,code(primary));
         return code(rc);
     }
+    case Call::FileMutation: {
+        FileMutationRequest r{};if(!fileOps)return Denied;
+        if(!request(arg,r))return BadAddress;
+        if(r.flags&~uint32_t(Directory))return BadArgument;
+        Path a,b;if(auto e=path(r.source,a))return e;
+        if(r.destination){if(auto e=path(r.destination,b))return e;}
+        return code(fileMutation(a,r.destination?&b:nullptr,(r.flags&Directory)!=0,uint64_t(r.sizeHigh)<<32|r.sizeLow));
+    }
+    case Call::FileTransfer: {
+        FileTransferRequest r{};TransferState state{};
+        if(!request(arg,r) || !request(r.state,state) || !output<TransferState>(r.state))return BadAddress;
+        if(r.phase<1 || r.phase>uint32_t(TransferPhase::RemoveEmptyDir) || r.move>1 || r.replace>1)return BadArgument;
+        Path a,b;if(auto e=path(r.source,a))return e;if(auto e=path(r.destination,b))return e;
+        const auto rc=fileTransfer(a,b,TransferPhase(r.phase),r.move!=0,r.replace!=0,state);
+        put(r.state,state);return code(rc);
+    }
     case Call::FileMkdir: case Call::FileRemove: {
         Path p; if (auto e=path(arg,p)) return e;
-        if (app::systemPath(p) || p.root()) return code(Error::denied);
+        if (protectedWrite(p) || p.root()) return code(Error::denied);
         const auto rc=call==Call::FileMkdir ? fs.mkdir(p) : fs.remove(p);
         return code(rc);
     }
@@ -289,7 +318,7 @@ uint32_t systemUI(Call call,uint32_t arg,const UserContext& ctx) {
         if(r.accent>2 || r.pointerSpeed<1 || r.pointerSpeed>2 || r.startupGraphics>1 || r.videoMode>=(count?count:1))return BadArgument;
         if((!home && r.homeCursor!=s.homeCursor) ||
             ((!home && !shell) && r.launchModule!=uint32_t(s.launchModule)) ||
-            (r.launchModule!=uint32_t(s.launchModule) && r.launchModule!=uint32_t(module::Id::Syscall)) ||
+            (r.launchModule!=uint32_t(s.launchModule) && r.launchModule!=uint32_t(module::Id::Syscall) && !(shell && (r.launchModule==uint32_t(module::Id::TransferManager) || r.launchModule==uint32_t(module::Id::RecycleBin) || r.launchModule==uint32_t(module::Id::Search) || r.launchModule==uint32_t(module::Id::AppManager)))) ||
             ((home || shell) && (r.accent!=s.prefs.accent || r.pointerSpeed!=s.prefs.pointerSpeed || r.startupGraphics!=s.prefs.startupGraphics)) ||
             (home && r.videoMode!=s.prefs.videoMode))return Denied;
         if(module::settingsClient(ctx.program)) {
@@ -317,6 +346,12 @@ uint32_t systemUI(Call call,uint32_t arg,const UserContext& ctx) {
         const auto rc=openDesktopItem(a.fs,s,p,home,action);
         return rc==Error::ok?app::desktop::OpenResult+uint32_t(action):code(rc);
     }
+    case Call::SystemProperties: {
+        if(!shell || s.mode.width<640 || s.mode.height<480)return Denied;
+        Path p,parent;if(auto e=path(arg,p))return e;
+        if(p.child("..",parent)!=Error::ok || !app::desktop::same(parent.text(),app::desktop::Folder))return Denied;
+        s.browser.selected=p;s.browser.directory=parent;s.launchModule=module::Id::Dialog;return Ok;
+    }
     case Call::SystemPanel: {
         if(!shell || !s.mode.width || !a.panel)return Denied;
         SystemPanelRequest r;if(!request(arg,r))return BadAddress;
@@ -328,22 +363,52 @@ uint32_t systemUI(Call call,uint32_t arg,const UserContext& ctx) {
     default:return Invalid;
     }
 }
-uint32_t messaging(Call call,uint32_t arg) {
+bool recycleRequest(uint32_t buffer,uint32_t bytes){
+    fileops::Request r{};return bytes==sizeof r && request(buffer,r) && fileops::valid(r) &&
+        (r.command==fileops::RestoreItem || r.command==fileops::PurgeItem || r.command==fileops::Query);
+}
+bool transferMonitorRequest(uint32_t buffer,uint32_t bytes){
+    fileops::Request r{};
+    if(bytes!=sizeof r || !request(buffer,r) || !fileops::valid(r))return false;
+    return r.command!=fileops::Submit && r.command!=fileops::Paste &&
+        r.command!=fileops::PasteKeepBoth && r.command!=fileops::PasteInteractive && r.command!=fileops::RecycleGroup && r.command!=fileops::DeleteGroup && r.command!=fileops::RenameItem && r.command!=fileops::RestoreItem && r.command!=fileops::PurgeItem;
+}
+uint32_t messaging(Call call,uint32_t arg,module::Id program) {
     switch (call) {
+    case Call::ClipboardConnect: return arg?BadArgument:connectService(module::Id::Clipboard);
+    case Call::FileOpsConnect: return arg?BadArgument:(!userTarget(currentTask(),WriteFiles) && program!=module::Id::TransferManager && program!=module::Id::RecycleBin)?Denied:connectService(module::Id::FileOps);
     case Call::IpcOpen: case Call::IpcFind: {
         if (!arg) return call==Call::IpcOpen ? ipcOpen(nullptr) : BadAddress;
         char name[IpcNameBytes];
         if (!string(arg,name,sizeof(name))) return BadAddress;
+        if(call==Call::IpcOpen && !strcmp(name,clipboard::Endpoint) && !module::clipboardProgram(program))return Denied;
+        if(call==Call::IpcOpen && !strcmp(name,fileops::Endpoint) && !module::fileOpsProgram(program))return Denied;
+        if(call==Call::IpcOpen && !strcmp(name,fileops::TransferUiEndpoint) && program!=module::Id::TransferManager)return Denied;
+        if(call==Call::IpcOpen && !strcmp(name,"os.recycleui") && program!=module::Id::RecycleBin)return Denied;
         return call==Call::IpcOpen ? ipcOpen(name) : ipcFind(name);
     }
-    case Call::IpcSend: {
+    case Call::IpcSend: case Call::IpcReply: {
         IpcSendRequest r;
         if (!request(arg,r)) return BadAddress;
+        if(r.type==fileops::RequestType && !userTarget(currentTask(),WriteFiles) && (program!=module::Id::TransferManager || !transferMonitorRequest(r.buffer,r.bytes)) && (program!=module::Id::RecycleBin || !recycleRequest(r.buffer,r.bytes)))return Denied;
         if (r.bytes>IpcPayload) return BadArgument;
         if (!span(r.buffer,r.bytes,false)) return BadAddress;
         uint8_t data[IpcPayload]{};
         if (r.bytes) memcpy(data,reinterpret_cast<const void*>(r.buffer),r.bytes);
-        return ipcSend(r,data);
+        return call==Call::IpcReply?ipcReply(r,data):ipcSend(r,data);
+    }
+    case Call::IpcCall: {
+        IpcCallRequest r{};
+        if(!request(arg,r) || !output<IpcMessage>(r.out))return BadAddress;
+        if(r.type==fileops::RequestType && !userTarget(currentTask(),WriteFiles) && (program!=module::Id::TransferManager || !transferMonitorRequest(r.buffer,r.bytes)) && (program!=module::Id::RecycleBin || !recycleRequest(r.buffer,r.bytes)))return Denied;
+        if(r.bytes>IpcPayload)return BadArgument;
+        if(!span(r.buffer,r.bytes,false))return BadAddress;
+        uint8_t data[IpcPayload]{};
+        if(r.bytes)memcpy(data,reinterpret_cast<const void*>(r.buffer),r.bytes);
+        IpcMessage reply{};
+        const auto rc=ipcCall(r,data,reply);
+        if(rc==Ok)put(r.out,reply);
+        return rc;
     }
     case Call::IpcReceive: {
         IpcReceiveRequest r;
@@ -417,6 +482,13 @@ uint32_t synchronizing(Call call,uint32_t arg) {
 }
 uint32_t windowCalls(Call call,uint32_t arg,const UserContext& ctx) {
     switch(call) {
+    case Call::SearchReveal: {
+        if(ctx.program!=module::Id::Search)return Denied;
+        Path p;if(auto e=path(arg,p))return e;
+        Entry f{};storageCall(true);const auto rc=ctx.services->fs.stat(p,f);storageCall(false);
+        if(rc!=Error::ok)return code(rc);
+        return revealSearchResult(p,f.directory);
+    }
     case Call::WindowCreate: {
         WindowCreateRequest r; char title[WindowTitleBytes]; WindowInfo info{};
         if(!request(arg,r) || !output<WindowInfo>(r.out) || !string(r.title,title,sizeof(title)))return BadAddress;
@@ -484,7 +556,7 @@ uint32_t modalCalls(Call call,uint32_t arg,const UserContext& ctx){
         if(!(ctx.caps&Surfaces) || ctx.program==module::Id::Dialog)return Denied;
         ModalRunRequest r{};if(!request(arg,r)||!span(r.request,sizeof(ModalRequest),false)||!output<ModalResponse>(r.out))return BadAddress;
         const auto& q=*reinterpret_cast<const ModalRequest*>(r.request);
-        if(q.kind<ModalOpen || q.kind>ModalChooseApplication || q.path[MaxPath-1] || q.name[MaxPath-1] ||
+        if(q.kind<ModalOpen || q.kind>ModalProperties || q.path[MaxPath-1] || q.name[MaxPath-1] ||
            q.filter[sizeof q.filter-1] || q.extensions[sizeof q.extensions-1] ||
            (q.kind==ModalOpenWith && ctx.program!=module::Id::Manager) ||
            (q.kind==ModalChooseApplication && ctx.program!=module::Id::AssociationConfig))return BadArgument;
@@ -514,6 +586,76 @@ uint32_t associateSelected(uint32_t arg,const UserContext& ctx){
     if(!change(old.text,i,key,program,false,next.text))return BadArgument;
     return saveAssociations(next);
 }
+// Registry entries do not confer execution authority. Check the real OSM1
+// image at registration and again in the normal application loader at launch.
+uint32_t registryImage(const app::Storage& fs,const Path& p,module::PortableMetadata& meta){
+    Entry e{};const auto rc=fs.stat(p,e);if(rc!=Error::ok)return NoPeer;
+    if(e.directory||e.size<=4096||e.size>module::external.capacity())return InvalidImage;
+    auto* data=static_cast<uint8_t*>(allocateBuffer(uint32_t(e.size),memory::Owner::Kernel));if(!data)return OutOfMemory;
+    size_t got=0;const auto read=fs.read(p,data,size_t(e.size),got,0);
+    const bool good=read==Error::ok&&got==e.size&&module::valid(module::external,data,got);
+    if(good)module::portableMetadata(data,got,meta);releaseBuffer(data,memory::Owner::Kernel);
+    return good?Ok:InvalidImage;
+}
+void registryDetails(const app::Storage& fs,const Path& p,AppDetails& result){
+    module::PortableMetadata meta{};Entry e{};result.art=-1;
+    result.available=fs.stat(p,e)==Error::ok&&!e.directory;
+    if(result.available)app::readApplicationMetadata(fs,p,meta);
+    if(app::registry::builtin(p)){
+        memcpy(meta.version,"1.0",4);memcpy(meta.author,"OS",3);
+        if(app::file_open::installed(p)==module::Id::Editor){const char types[]="txt;text;log;md;ini;cfg;conf;csv;tsv;json;xml;html;htm;css;js;c;cpp;h;hpp;asm;s;py;yaml;yml";memcpy(meta.extensions,types,sizeof types);}
+    }
+    if(!meta.name[0]){const auto* name=p.name();unsigned n=0;while(name[n]&&n+1<sizeof meta.name){meta.name[n]=name[n];++n;}meta.name[n]=0;}
+    memcpy(result.name,meta.name,sizeof result.name);result.art=meta.art;memcpy(result.version,meta.version,sizeof result.version);
+    memcpy(result.author,meta.author,sizeof result.author);memcpy(result.extensions,meta.extensions,sizeof result.extensions);
+}
+uint32_t registryDefaults(const Path& p,const char* types,bool replace){
+    using namespace app::associations;
+    if(!*types)return Ok;if(!validTarget(p.text()))return BadArgument;
+    auto* buffers=static_cast<AssociationSnapshot*>(allocateBuffer(2*sizeof(AssociationSnapshot),memory::Owner::Kernel));if(!buffers)return OutOfMemory;
+    auto& next=buffers[0];auto& temp=buffers[1];next=associationSnapshot();memset(&temp,0,sizeof temp);bool changed=false;
+    const bool ok=app::registry::extensions(types,[&](const char* key){
+        Catalog index;if(!index.parse(next.text))return false;unsigned i=0;
+        for(;i<index.count;++i){char k[KeySize],target[TargetSize];index.get(next.text,i,k,target);if(app::file_open::same(k,key))break;}
+        if(i<index.count&&!replace)return true;
+        if(!change(next.text,i,key,p.text(),false,temp.text))return false;
+        memcpy(next.text,temp.text,sizeof next.text);changed=true;return true;
+    });
+    const auto rc=!ok?BadArgument:changed?saveAssociations(next):Ok;releaseBuffer(buffers,memory::Owner::Kernel);return rc;
+}
+__declspec(noinline) uint32_t registryControlImpl(uint32_t arg,const UserContext& ctx){
+    if(ctx.program!=module::Id::AppManager)return Denied;
+    AppRegistryRequest q{};if(!request(arg,q))return BadAddress;Path p;if(auto rc=path(q.path,p))return rc;
+    const bool builtin=app::registry::builtin(p),portable=app::registry::validPath(p);if(!builtin&&!portable)return Denied;
+    const auto& old=appRegistrySnapshot();const bool registered=builtin||app::registry::contains(old.text,p);
+    if(q.revision!=old.revision)return Busy;
+    if(q.operation==AppLaunchRegistered)return registered?launchRegisteredApp(p):Denied;
+    if(q.operation<AppRegister||q.operation>AppSetDefaults)return BadArgument;
+    if(q.operation==AppRegister||q.operation==AppUnregister){
+        if(!portable)return Denied;
+        if(q.operation==AppUnregister&&!registered)return NoPeer;
+        module::PortableMetadata meta{};if(q.operation==AppRegister){const auto rc=registryImage(ctx.services->fs,p,meta);if(rc!=Ok)return rc;if(!app::registry::extensions(meta.extensions,[](const char*){return true;}))return BadArgument;}
+        auto* next=static_cast<AppRegistrySnapshot*>(allocateBuffer(sizeof(AppRegistrySnapshot),memory::Owner::Kernel));if(!next)return OutOfMemory;
+        memset(next,0,sizeof *next);next->revision=old.revision;const bool valid=app::registry::update(old.text,p,q.operation==AppRegister,next->text);
+        const auto rc=valid?saveAppRegistry(*next):OutOfMemory;releaseBuffer(next,memory::Owner::Kernel);if(rc!=Ok)return rc;
+        return q.operation==AppRegister?registryDefaults(p,meta.extensions,false):Ok;
+    }
+    if(!registered)return Denied;
+    AppDetails details{};registryDetails(ctx.services->fs,p,details);if(!details.available)return NoPeer;
+    if(q.operation==AppSetDefaults){
+        module::PortableMetadata checked{};if(portable){const auto rc=registryImage(ctx.services->fs,p,checked);if(rc!=Ok)return rc;}
+        return registryDefaults(p,portable?checked.extensions:details.extensions,true);
+    }
+    if(q.operation==AppCreateShortcut){
+        if(portable){module::PortableMetadata checked{};const auto rc=registryImage(ctx.services->fs,p,checked);if(rc!=Ok)return rc;}
+        Path folder,link;Path::parse(app::desktop::Folder,folder);char name[NameCapacity]{};const auto* s=p.name();unsigned n=unsigned(strlen(s));if(n<5||n+1>=sizeof name)return BadArgument;
+        memcpy(name,s,n-4);memcpy(name+n-4,".lnk",5);
+        if(folder.child(name,link)!=Error::ok)return BadArgument;
+        Entry e{};if(ctx.services->fs.stat(link,e)==Error::ok)return NameInUse;
+        const auto rc=app::desktop::createShortcut(ctx.services->fs,p,link);return rc==Error::ok?Ok:code(rc);
+    }
+    return BadArgument;
+}
 }
 uint32_t userCall(uint32_t number,uint32_t arg) {
     using namespace user;
@@ -528,9 +670,33 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
     // allocate arbitrary memory, load libraries or open unrelated endpoints.
     if(cap==Basic && !serviceBasicAllowed(ctx.caps,call,(ctx.caps&PanelService) && panelDrawActive()))return Denied;
     switch (call) {
+    case Call::DragControl: {
+        if(!(ctx.caps&(Documents|Windows|SystemUI)) || !ctx.session || !ctx.session->mode.width)return Denied;
+        drag::Request r{};if(!request(arg,r))return BadAddress;
+        if(r.op<drag::Register || r.op>drag::Cancel)return BadArgument;
+        if(r.op==drag::Begin && (!r.bytes || r.bytes>clipboard::MaxBytes || !span(r.data,r.bytes,false)))return BadAddress;
+        if((r.op==drag::Query || r.op==drag::Take) && !output<drag::Info>(r.out))return BadAddress;
+        if(r.op==drag::Take && (!r.bytes || r.bytes>clipboard::MaxBytes || !span(r.data,r.bytes,true)))return BadAddress;
+        const bool desktop=ctx.program==module::Id::Desktop ||
+            (ctx.program==module::Id::Manager && ctx.session->desktop.command==K_DROP);
+        return drag::control(currentTask(),r,desktop);
+    }
     case Call::Exit: userExit(arg);
     case Call::ModalRun:case Call::ModalRead:case Call::ModalReply:return modalCalls(call,arg,ctx);
     case Call::AssociationSet:return associateSelected(arg,ctx);
+    case Call::AppRegistryRead:
+        if(!output<AppRegistrySnapshot>(arg))return BadAddress;put(arg,appRegistrySnapshot());return Ok;
+    case Call::AppRegistryDetails: {
+        ApplicationMetadataRequest r{};if(!request(arg,r)||!output<AppDetails>(r.out))return BadAddress;Path p;if(auto rc=path(r.path,p))return rc;
+        if(!app::registry::builtin(p)&&!app::registry::validPath(p))return Denied;
+        AppDetails details{};storageCall(true);registryDetails(ctx.services->fs,p,details);storageCall(false);put(r.out,details);return Ok;
+    }
+    case Call::AppRegistryControl: {
+        AppRegistryRequest q{};if(!request(arg,q))return BadAddress;
+        if(q.operation==AppLaunchRegistered)return registryControlImpl(arg,ctx);
+        storageCall(true);uint32_t rc=Busy;
+        if(acquireStorageGuard()){rc=registryControlImpl(arg,ctx);releaseStorageGuard();}storageCall(false);return rc;
+    }
             case Call::AssociationResolve: {
         AssociationLookup query{};char name[MaxName];Path target;
         if(!request(arg,query)||!string(query.name,name,sizeof name)||!output<AssociationTarget>(query.out))return BadAddress;
@@ -617,21 +783,37 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
         LibraryRequest r;if(!request(arg,r) || !output<LibraryView>(r.out))return BadAddress;
         LibraryView view{};
         const auto id=static_cast<module::Id>(r.module); if((ctx.caps&PanelService) && id!=module::Id::Gdi)return Denied;
+        if(id==module::Id::ClipboardLib && (ctx.caps&(Ipc|Shared))!=(Ipc|Shared))return Denied;
         const auto rc=call==Call::LibraryOpen?libraryOpen(id,r.abi,view):libraryInfo(id,r.abi,view);
         if(rc==Ok)put(r.out,view);
         return rc;
     }
     default: break;
     }
-    if (cap==Ipc) return messaging(call,arg);
+    if (cap==Ipc) return messaging(call,arg,ctx.program);
     if (cap==Shared) return sharing(call,arg);
     if (cap==Sync) return synchronizing(call,arg);
     if (cap==Applications || call==Call::AppInfo || call==Call::AppArguments) return applicationCalls(call,arg);
     if (!ctx.services || !ctx.session) return Unavailable;
-    if(call==Call::FileWatch)return files(call,arg,ctx.services->fs); // no live storage transaction while waiting
+    if(call==Call::FileWatch)return files(call,arg,ctx.services->fs,module::fileOpsProgram(ctx.program)); // no live storage transaction while waiting
     if (cap==ReadFiles || cap==WriteFiles) {
+        if((call==Call::FileTransfer || call==Call::FileMutation || call==Call::FileGuarded) && !module::fileOpsProgram(ctx.program))return Denied;
         storageCall(true);
-        const auto result=files(call,arg,ctx.services->fs);
+        uint32_t result;
+        if(call==Call::FileGuarded){
+            GuardedFileRequest r{};
+            if(!request(arg,r) || !output<GuardedFileRequest>(arg))result=BadAddress;
+            else if(!acquireStorageGuard())result=Busy;
+            else {
+                const auto op=Call(r.operation);
+                r.before=fileRevision();
+                if(r.before!=r.expected)result=code(Error::conflict);
+                else if(op==Call::FileTransfer || op==Call::FileMutation || op==Call::FileMkdir || op==Call::FileRemove || op==Call::FileCreate)
+                    result=files(op,r.argument,ctx.services->fs,true);
+                else result=BadArgument;
+                r.actual=fileRevision();put(arg,r);releaseStorageGuard();
+            }
+        } else result=files(call,arg,ctx.services->fs,module::fileOpsProgram(ctx.program));
         storageCall(false);
         return result;
     }

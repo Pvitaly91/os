@@ -1,6 +1,8 @@
 #include "apps/user_libraries.hpp"
 #include "apps/file_dialog_api.hpp"
 #include "apps/file_open.hpp"
+#include "apps/context_menu_api.hpp"
+#include "apps/drag_drop_api.hpp"
 #include "user/photo_decode.hpp"
 
 namespace {
@@ -17,6 +19,10 @@ struct Viewer {
     UserGui gui{};
     Image image{};
     Path file;
+    menu::State context{};
+    clipboard::Api clipboardApi{};
+    menu::ClipboardCommands commands{};
+    menu::ClipboardHistoryMenu history{};
 
     const char* status="Choose a photo";
     bool fit=true,closing=false;
@@ -78,7 +84,7 @@ struct Viewer {
         d.fill(0,0,w,h,0x192a3c);d.fill(0,0,w,60,0xe5edf3);
         const char* labels[]={"Open","Previous","Next",fit?"100%":"Fit"};
         for(unsigned i=0;i<4;++i)gui.ui.button(button(i),labels[i],1);
-        d.label(8,36,w-16,0x243d51,file.drive()?file.text():"D:\\Photos");
+        d.label(8,36,w-16,0x243d51,file.drive()?file.text():image.pixels?"Clipboard image":"D:\\Photos");
         const int areaW=w-12,areaH=h-92;
         if(image.pixels && areaW>0 && areaH>0){
             unsigned sw=image.width,sh=image.height;
@@ -102,6 +108,7 @@ struct Viewer {
         char dims[80]{};char* end=dims;
         if(image.pixels){number(end,image.width);*end++=' ';*end++='x';*end++=' ';number(end,image.height);*end++=' ';*end++=' ';copyText(end,fit?"Fit":"100%",sizeof dims-unsigned(end-dims));}
         d.label(8,h-20,w-16,0x243d51,status?status:dims);
+        gui.contextMenu->draw(&context);
         return surfaceSubmit(win.handle,surface,{0,0,w,h})==Ok;
     }
     void openInput(){
@@ -115,12 +122,75 @@ struct Viewer {
         if(rc==FileDialogAccept){Path next;if(Path::parse(result.path,next)==Error::ok)load(next);}
     }
     void key(int k){
-        if(k==K_F3 || k=='o')openInput();
+        if(k==K_COPY)copyImage();else if(k==K_PASTE)pasteImage();
+        else if(k==K_F3 || k=='o')openInput();
         else if(k==' ' || k==K_RIGHT && fit)adjacent(1);
         else if(k==K_LEFT && fit)adjacent(-1);
         else if(k=='f' || k==K_F2){fit=!fit;panX=panY=0;}
         else if(!fit){if(k==K_RIGHT)panX-=32;if(k==K_LEFT)panX+=32;if(k==K_UP)panY+=32;if(k==K_DOWN)panY-=32;
             const int mx=int(image.width),my=int(image.height);if(panX>mx)panX=mx;if(panX< -mx)panX=-mx;if(panY>my)panY=my;if(panY< -my)panY=-my;}
+    }
+    enum : uint32_t { PreviousPhoto=menu::Custom,NextPhoto,FitPhoto,ActualSize,CopyImage,PasteImage };
+    static bool imageFormat(uint32_t f){return f==clipboard::Bmp||f==clipboard::Png||f==clipboard::Jpeg;}
+    bool clipboardReady(){return clipboard::validApi(clipboardApi)||openClipboard(clipboardApi)==Ok;}
+    void copyImage(){
+        if(!image.pixels||!clipboardReady()){status="No image or clipboard unavailable";return;}
+        // Encode the displayed original pixels, not the desktop or scaled view.
+        const uint32_t row=(image.width*3+3)&~3u;
+        if(!row||image.height>(clipboard::MaxBytes-54)/row){status="Image exceeds clipboard capacity (1 MiB)";return;}
+        const uint32_t bytes=54+row*image.height;auto* data=static_cast<uint8_t*>(allocate(bytes));if(!data){status="Not enough memory";return;}
+        memset(data,0,bytes);auto put=[&](unsigned pos,uint32_t v){for(unsigned j=0;j<4;++j)data[pos+j]=uint8_t(v>>(8*j));};
+        data[0]='B';data[1]='M';put(2,bytes);put(10,54);put(14,40);put(18,image.width);put(22,image.height);data[26]=1;data[28]=24;put(34,row*image.height);
+        for(unsigned y=0;y<image.height;++y){auto* dest=data+54+(image.height-1-y)*row;const auto* src=image.pixels+y*image.width;for(unsigned x=0;x<image.width;++x){const uint32_t v=src[x];*dest++=uint8_t(v);*dest++=uint8_t(v>>8);*dest++=uint8_t(v>>16);}}
+        const auto rc=clipboardApi.setData(clipboard::Bmp,data,bytes,nullptr,nullptr);release(data);
+        status=rc==Ok?"Image copied":"Cannot copy image";if(rc==Ok)log("PHOTO IMAGE COPY PASS\r\n");
+    }
+    void pasteImage(const clipboard::Snapshot* expected=nullptr){
+        clipboard::Snapshot snap{};if(!clipboardReady()){status="Clipboard unavailable";return;}
+        if(expected)snap=*expected;else if(clipboardApi.query(&snap)!=Ok){status="Cannot read clipboard";return;}
+        if(!imageFormat(snap.info.format)||!snap.info.bytes){status="Clipboard does not contain an image";return;}
+        auto* data=static_cast<uint8_t*>(allocate(snap.info.bytes));if(!data){status="Not enough memory";return;}
+        const auto rc=clipboardApi.readData(&snap,data,snap.info.bytes,nullptr);Image next{};const bool ok=rc==Ok&&decode(data,snap.info.bytes,heap,next);release(data);
+        if(!ok){status=rc==clipboard::Stale?"Clipboard changed":"Cannot decode clipboard image";return;}
+        discard(heap,image);image=next;file={};panX=panY=0;status="Image pasted";log("PHOTO IMAGE PASTE PASS\r\n");
+    }
+    bool openMenu(int x,int y){
+        // Cut remains disabled. Keep the path commands, and expose separate
+        // typed image actions so files and text are never treated as pixels.
+        if(!clipboard::validApi(clipboardApi))openClipboard(clipboardApi);
+        commands.refresh(clipboardApi,clipboard::Utf8,file.drive()!=0,false,true);
+        if(commands.snapshot.info.bytes>=MaxPath)commands.paste.flags|=menu::Disabled;
+        commands.copy.label="Copy path";commands.copy.shortcut=nullptr;
+        commands.cut.shortcut=nullptr;commands.paste.label="Open pasted path";commands.paste.shortcut=nullptr;
+        menu::Item items[menu::MaxItems]={
+            menu::standard(menu::Open),menu::separator(),commands.copy,commands.cut,commands.paste,
+            menu::separator(),{PreviousPhoto,menu::Root,0,menu::NoIcon,"Previous",nullptr},
+            {NextPhoto,menu::Root,0,menu::NoIcon,"Next",nullptr}};
+        unsigned n=8;const menu::Item extension[]={menu::submenu(menu::Root,"Image clipboard"),{CopyImage,0,image.pixels?0u:uint32_t(menu::Disabled),menu::CopyIcon,"Copy image","Ctrl+C"},{PasteImage,0,imageFormat(commands.snapshot.info.format)?0u:uint32_t(menu::Disabled),menu::PasteIcon,"Paste image","Ctrl+V"}};
+        menu::appendSection(items,menu::MaxItems,n,extension,3);history.append(clipboardApi,items,menu::MaxItems,n,clipboard::None,3);const unsigned view=n;items[n++]=menu::submenu(menu::Root,"View");items[n++]={FitPhoto,view,fit?uint32_t(menu::Checked):0u,menu::NoIcon,"Fit to window",nullptr};items[n++]={ActualSize,view,!fit?uint32_t(menu::Checked):0u,menu::NoIcon,"Actual size",nullptr};
+        if(!gui.contextMenu->open(&context,{0,0,int(win.width),int(win.height)},x,y,items,n))return false;
+        log("CONTEXT MENU OPEN\r\n");return true;
+    }
+    void menuCommand(uint32_t command){
+        if(command==menu::Open)openInput();
+        else if(command==PreviousPhoto)adjacent(-1);
+        else if(command==NextPhoto)adjacent(1);
+        else if(command==CopyImage)copyImage();
+        else if(command==PasteImage)pasteImage(&commands.snapshot);
+        else if(history.handles(command)){const auto rc=history.execute(clipboardApi,command);status=rc!=Ok?"Clipboard history changed":command==menu::ClipboardHistoryMenu::ClearCommand?"Clipboard history cleared":"Clipboard restored - use Ctrl+V";}
+        else if(command==FitPhoto || command==ActualSize){
+            fit=command==FitPhoto;panX=panY=0;log("CONTEXT MENU CUSTOM PASS\r\n");
+        }else if(command==menu::Copy && file.drive()){
+            if(menu::copyText(clipboardApi,file.text(),uint32_t(strlen(file.text())))==Ok){
+                status="Path copied";log("CONTEXT MENU COPY PASS\r\n");
+            }else status="Cannot copy path";
+        }else if(command==menu::Paste){
+            char text[MaxPath]{};Path next;
+            const auto rc=menu::pasteText(clipboardApi,commands.snapshot,text,sizeof text);
+            if(rc==Ok && Path::parse(text,next)==Error::ok && app::file_open::image(next.name()) && load(next)){
+                log("CONTEXT MENU PASTE PASS\r\n");
+            }else status=rc==clipboard::Stale?"Clipboard changed; open menu again":"Clipboard does not contain a readable photo path";
+        }
     }
 };
 }
@@ -136,11 +206,28 @@ extern "C" void app_main(unsigned){
         if(os::Path::parse(argument,path)==os::Error::ok)viewer.load(path);
     }else viewer.adjacent(1);
     if(!viewer.draw())os::user::exit(2);
+    os::drag::acceptFiles();
     log("PHOTO VIEWER READY\r\n");
     for(;;){
-        WindowEvent e{};if(windowEvent(viewer.win.handle,e)!=Ok || e.kind==WinClose)break;
-        bool redraw=false;
+        WindowEvent e{};if(windowEvent(viewer.win.handle,e)!=Ok)break;
+        if(e.kind==WinDrop){
+            os::drag::Drop d;const auto rc=d.receive();os::Path next;
+            if(rc!=Ok || d.info.items!=1 || os::Path::parse(d.paths(),next)!=os::Error::ok)viewer.status="Drop one photo";
+            else if(viewer.load(next))log("PHOTO DROP OPEN\r\n");
+            viewer.context={};if(!viewer.draw())break;continue;
+        }
+        const auto menuEvent=viewer.gui.contextMenu->step(&viewer.context,&e);
+        bool redraw=(menuEvent.flags&menu::Redraw)!=0;
+        if(menuEvent.flags&menu::Dismissed)log("CONTEXT MENU DISMISS\r\n");
+        if(menuEvent.flags&menu::Chosen)viewer.menuCommand(menuEvent.command);
+        if(menuEvent.flags&menu::Consumed){
+            if(viewer.closing || (redraw && !viewer.draw()))break;
+            continue;
+        }
+        if(e.kind==WinClose)break;
         if((e.kind==WinResize || e.kind==WinInputReset)){if(windowInfo(viewer.win.handle,viewer.win)!=Ok)break;redraw=true;log("PHOTO RESIZED\r\n");}
+        else if(e.kind==WinPointer && (e.pressed&2))redraw=viewer.openMenu(e.x,e.y);
+        else if(e.kind==WinKey && e.key==K_F7)redraw=viewer.openMenu(int(viewer.win.width)/2,int(viewer.win.height)/2);
         else if(e.kind==WinKey){viewer.key(int(e.key));redraw=true;}
         else if(e.kind==WinPointer && (e.pressed&1)){
             if(viewer.button(0).contains(e.x,e.y))viewer.openInput();

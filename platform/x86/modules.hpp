@@ -5,7 +5,10 @@
 
 namespace os::module {
 constexpr uint32_t I386 = 0x014c, Magic = 0x314d534f; // OSM1
-constexpr uint32_t KernelBase = 0x10000, KernelLimit = 0x30000;
+constexpr uint32_t KernelBase = 0x10000, KernelLimit = 0x38000;
+// Relocatable programs are sized by their actual image, not their link
+// preference. Keep this virtual ceiling in sync with the private guard.
+constexpr uint32_t ProgramImageLimit=0x18000;
 struct Spec {
     Id id;
     const char* name;
@@ -16,6 +19,7 @@ struct Spec {
     constexpr uint32_t capacity() const {
         if (role==Role::Panel) return 0x4000;
         if (id==Id::Video) return 0xc000;
+        if (role==Role::Program) return ProgramImageLimit;
         return role==Role::Library || id==Id::Audio || id==Id::Input || id==Id::Network ? 0x8000 : 0x10000;
     }
     constexpr uint32_t linkBase() const { return base & ~0xffffu; }
@@ -34,20 +38,20 @@ constexpr const Spec* find(Id id) {
 }
 constexpr bool layout() {
     for (auto& a : all) {
-        if (a.role==Role::Program || a.id==Id::Gdi || a.id==Id::Gui) {
+        if (a.role==Role::Program || a.id==Id::Gdi || a.id==Id::Gui || a.id==Id::ClipboardLib) {
             if (a.base!=0x1000000u) return false;
             for (auto& b:all) if (&a!=&b && a.id==b.id) return false;
             continue; // link preference only; no conventional RAM reserved
         }
         if ((a.base&(a.id==Id::Video?0xfff:0x7fff)) || a.base<KernelBase+KernelLimit ||
-            (a.linkBase()!=a.base && a.role!=Role::Library && a.id!=Id::Video)) return false;
+            (a.linkBase()!=a.base && a.role!=Role::Library && a.id!=Id::Video && a.id!=Id::Input)) return false;
         if (a.base>0x74000-a.capacity() &&
             !(a.role==Role::Library && a.base>=0x90000 && a.base<=0x98000-a.capacity())) return false;
         for (auto& b : all) {
             if (&a==&b) continue;
             if (a.id==b.id) return false;
             if (a.base<b.base+b.capacity() && b.base<a.base+a.capacity() &&
-                b.role!=Role::Program && b.id!=Id::Gdi && b.id!=Id::Gui) return false;
+                b.role!=Role::Program && b.id!=Id::Gdi && b.id!=Id::Gui && b.id!=Id::ClipboardLib) return false;
         }
     }
     return true;

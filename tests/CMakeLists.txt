@@ -6,7 +6,7 @@ foreach(program IN LISTS programs)
   target_sources(fs_checks PRIVATE "${source}")
 endforeach()
 target_sources(fs_checks PRIVATE modules.cpp conio.cpp ../src/libs/conio.c ../src/graphics/raster.c ../src/graphics/console.c ../src/apps/taskbar.cpp ../src/core/session.cpp)
-target_sources(fs_checks PRIVATE widgets.cpp graphics.cpp ../src/libs/tui.c ../src/libs/gdi.c ../src/libs/gdi_backend.c ../src/libs/gui.cpp ../src/libs/gui_backend.cpp)
+target_sources(fs_checks PRIVATE widgets.cpp graphics.cpp context_menu.cpp ../src/libs/tui.c ../src/libs/gdi.c ../src/libs/gdi_backend.c ../src/libs/gui.cpp ../src/libs/gui_backend.cpp)
 add_executable(exfat_check exfat_check.cpp)
 add_executable(memory_checks memory.cpp ../src/core/memory.cpp)
 target_include_directories(memory_checks PRIVATE ../src)
@@ -45,6 +45,7 @@ add_test(NAME dos_conio COMMAND fs_checks conio)
 add_test(NAME tui_widgets COMMAND fs_checks tui)
 add_test(NAME module_format_and_utf8 COMMAND fs_checks modules)
 add_test(NAME framebuffer_and_layout COMMAND fs_checks display)
+add_test(NAME context_menu_api COMMAND fs_checks context-menu)
 add_test(NAME gui_drag_and_resize COMMAND fs_checks gui)
 add_test(NAME drive_browser COMMAND fs_checks browser)
 add_test(NAME text_desktop COMMAND fs_checks desktop)
@@ -73,6 +74,15 @@ endforeach()
 add_executable(api_contract_checks api_contract.cpp)
 target_include_directories(api_contract_checks PRIVATE ../src)
 add_test(NAME stable_api_contract COMMAND api_contract_checks)
+add_executable(clipboard_checks clipboard.cpp ../src/fs/path.cpp)
+target_include_directories(clipboard_checks PRIVATE ../src)
+add_test(NAME clipboard_transactions COMMAND clipboard_checks)
+add_test(NAME file_operations_transactions COMMAND ${CMAKE_COMMAND}
+    -DMODE=pair -DFILEOPS=ON -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/run.cmake)
+add_test(NAME file_operations_crash_recovery COMMAND ${CMAKE_COMMAND}
+    -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/fileops-crash.cmake)
 
 add_test(NAME filesystem_case_preservation COMMAND ${CMAKE_COMMAND}
     -DMODE=pair -DCASE_NAMES=ON -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
@@ -83,3 +93,12 @@ add_test(NAME portable_photo_decoders COMMAND photo_checks
     "${CMAKE_SOURCE_DIR}/assets/demo-photos/Lake.bmp"
     "${CMAKE_SOURCE_DIR}/assets/demo-photos/Mountain-lake.png"
     "${CMAKE_SOURCE_DIR}/assets/demo-photos/Wildflowers.jpg")
+add_executable(properties_checks properties.cpp ../src/fs/path.cpp)
+target_include_directories(properties_checks PRIVATE ../src)
+add_test(NAME file_properties_metadata COMMAND properties_checks)
+add_executable(search_checks search.cpp ../src/fs/path.cpp)
+target_include_directories(search_checks PRIVATE ../src)
+add_test(NAME file_search_streaming COMMAND search_checks)
+add_executable(registry_checks registry.cpp ../src/fs/path.cpp)
+target_include_directories(registry_checks PRIVATE ../src)
+add_test(NAME application_registry COMMAND registry_checks)

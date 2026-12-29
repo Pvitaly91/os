@@ -80,11 +80,14 @@ static Bytes flatten(const Bytes& pe, unsigned& entry,const os::module::Spec* sp
     require(get(pe,opt+28)==linkBase && !get(pe,opt+104) && !get(pe,opt+108) &&
             !get(pe,opt+96+9*8) && !get(pe,opt+96+13*8),"unexpected base/imports/TLS");
     unsigned size=get(pe,opt+56);
-    require(size && size<=limit && get(pe,opt+16)<size,"image exceeds its module size limit");
+    const bool movable=spec && (spec->role==mod::Role::Program || mod::userLibrary(spec->id));
+    // A dedicated trailing PE relocation page is discarded after packing
+    // fixups into the first OSM page. Bound the input separately; only the
+    // final loaded image may use the module's actual capacity.
+    require(size && size<=limit+(movable?4096u:0u) && get(pe,opt+16)<size,"image exceeds its module size limit");
     entry=base+get(pe,opt+16);
     Bytes flat(size);
     bool executable=false;
-    const bool movable=spec && (spec->role==mod::Role::Program || mod::userLibrary(spec->id));
     unsigned programEnd=size, writable=size;
     unsigned section=opt+get(pe,nt+20,2);
     for (unsigned i=0; i<get(pe,nt+6,2); ++i,section+=40) {
@@ -116,6 +119,7 @@ static Bytes flatten(const Bytes& pe, unsigned& entry,const os::module::Spec* sp
         flat.resize(programEnd);
         size=programEnd;
     }
+    require(size<=limit,"packed image exceeds its module size limit");
     // The first PE page has no mapped sections. Keep all RVA and BSS offsets.
     // This same flat payload boots from either medium. Sum of LE DWORDs is zero.
     require(size%512==0 && entry>=base+4096 && executable,"invalid alignment or entry point");
@@ -158,18 +162,20 @@ static size_t record(Bytes& iso, size_t p, unsigned lba, unsigned bytes,
     return p+size;
 }
 int main(int argc,char** argv) try {
-    if((argc==4 || argc==6) && !std::strcmp(argv[1],"user-app")) {
+    if((argc==4 || argc==6 || argc==9) && !std::strcmp(argv[1],"user-app")) {
         unsigned entry;
         auto payload=flatten(load(argv[2]),entry,&os::module::external);
-        if(argc==6){
+        if(argc==6 || argc==9){
             namespace m=os::module;
             const size_t len=std::strlen(argv[4]);
             const int art=std::stoi(argv[5]);
             require(len && len<sizeof(m::PortableMetadata::name) && art>=-1 && art<m::ArtCount,"invalid app metadata");
             require(get(payload,m::FixupCount*4)<=(m::MetadataOffset-44)/4,"no room for app metadata");
             const unsigned at=m::MetadataOffset;
-            put(payload,at,m::MetadataMagic);put(payload,at+4,1);put(payload,at+8,unsigned(art));
-            std::memcpy(payload.data()+at+16,argv[4],len);
+            put(payload,at,m::MetadataMagic);put(payload,at+4,argc==9?2:1);put(payload,at+8,unsigned(art));
+            unsigned pos=at+16;
+            auto field=[&](const char* s){const auto n=std::strlen(s)+1;require(n<=at+m::MetadataBytes-pos,"app metadata exceeds first-page capacity");std::memcpy(payload.data()+pos,s,n);pos+=unsigned(n);};
+            field(argv[4]);if(argc==9){field(argv[6]);field(argv[7]);field(argv[8]);}
             m::PortableMetadata parsed{};
             require(m::portableMetadata(payload.data(),payload.size(),parsed),"invalid app title");
             put(payload,m::Checksum*4,0);

@@ -1,5 +1,7 @@
 #include "core/user_policy.hpp"
 #include "task_runtime.hpp"
+#include "apps/file_open.hpp"
+#include "core/drag_drop.hpp"
 #include "core/tasks.hpp"
 #include "core/windows.hpp"
 #include "physical.hpp"
@@ -333,7 +335,8 @@ unsigned list(TaskInfo* out,unsigned capacity) { return state->table.list(out,ca
 bool endable(unsigned slot) {
     const auto* t=state->table.at(slot);
     if(!t || slot==state->table.current() || t->privilege!=3 || state->contexts[slot].hostChild || modalFor(t->id,false) ||
-        module::location(t->program)==module::Folder::SYSTEM || t->state==TaskState::Exited)return false;
+        (module::location(t->program)==module::Folder::SYSTEM &&
+         !(state->stopping && module::lazyService(t->program))) || t->state==TaskState::Exited)return false;
     if(t->background || t->windowed)return true;
     // The primary GUI client is a foreground root in the legacy dispatcher,
     // but its managed window is independent of the other GUI clients.
@@ -402,7 +405,7 @@ bool refreshTaskMonitor(bool consume) {
 bool canLaunchWindow() {
     const auto* t=state->table.at(state->table.current());
     const auto* gui=state->services->gui;
-    return t && t->program==module::Id::Manager && gui && gui->owns(t->id) && gui->focused(t->id) && !state->opening;
+    return t && (t->program==module::Id::Manager || t->program==module::Id::AppManager) && gui && gui->owns(t->id) && gui->focused(t->id) && !state->opening;
 }
 uint32_t awaitWindow(uint32_t,bool);
 bool startBackground(module::Id program) {
@@ -541,6 +544,7 @@ void reap(unsigned slot) {
         state->services->gui->remove(pid);
         if(c.windowSession && !c.hostOwner && failedOpen)state->services->gui->cancelReserve();
     }
+    drag::detach(pid);
     if (!syncDetach(t.id)) panic();
     if (!ipcDetach(t.id)) panic();
     if (!sharedDetach(t.id,c.directory)) panic();
@@ -878,7 +882,6 @@ uint32_t runModal(const user::ModalRequest& request,user::ModalResponse& respons
     using namespace user;
     const auto owner=currentTask(), visualOwner=windowOwner();const auto* gui=state->services->gui;
     if(!owner || !gui || modalFor(owner,false) || modalFor(owner,true))return Denied;
-    // A direct-mode document has no managed window to host a modal child.
     if(!gui->count() && state->table.current()==state->table.foreground())return Unavailable;
     if(!gui->focused(visualOwner))return Denied;
     if(state->opening)return Busy;
@@ -968,6 +971,42 @@ uint32_t startDocumentWindow(module::Id id,bool fresh,bool transient) {
     if(fresh){s.browser={};s.viewOnly=false;}
     return startManagedImpl(id,s,transient);
 }
+uint32_t startSearchWindow(const Path& scope){
+    using namespace user;
+    if(!canLaunchWindow())return Denied;
+    const auto pid=launchApplication(module::Id::Search,AppDetached,scope.drive()?scope.text():nullptr,
+        scope.drive()?uint32_t(strlen(scope.text())+1):0);
+    if(!pid||failed(pid))return pid?pid:Unavailable;
+    // The initiating desktop host can disappear immediately after launch.
+    // Ordinary Files clients also stay available during the independent scan.
+    return awaitWindow(pid,true);
+}
+uint32_t revealSearchResult(const Path& path,bool directory){
+    using namespace user;
+    const auto* t=state->table.at(state->table.current());const auto* gui=state->services->gui;
+    if(!t||t->program!=module::Id::Search||!gui||!gui->owns(t->id)||!gui->focused(t->id)||!state->session->mode.width)return Denied;
+    auto s=*state->session;s.caller=Action::Files;s.browser={};s.viewOnly=false;s.openAssociated=false;s.notice=nullptr;
+    if(directory)s.browser.directory=path;
+    else {if(path.child("..",s.browser.directory)!=Error::ok)return BadArgument;s.browser.selected=path;}
+    // Search must keep processing its cursor when Files receives focus.
+    return startManagedImpl(module::Id::Manager,s,true);
+}
+uint32_t startApplicationMenu(){
+    using namespace user;if(!canLaunchWindow())return Denied;
+    const auto pid=launchApplication(module::Id::AppManager,AppDetached,nullptr,0);
+    if(!pid||failed(pid))return pid?pid:Unavailable;return awaitWindow(pid,true);
+}
+uint32_t launchRegisteredApp(const Path& path){
+    using namespace user;if(!canLaunchWindow())return Denied;
+    const auto id=app::file_open::installed(path);
+    if(module::location(id)==module::Folder::APPS){
+        if(id==module::Id::Search)return startSearchWindow(Path{});
+        if(id!=module::Id::Manager&&id!=module::Id::Editor&&id!=module::Id::Settings)return Denied;
+        auto s=*state->session;s.caller=app::Action::Files;s.browser={};s.notice=nullptr;s.viewOnly=false;s.openAssociated=false;
+        return startManagedImpl(id,s,true);
+    }
+    return app::file_open::portable(path)?startExternalWindow(path,Path{},true):Denied;
+}
 uint32_t launchSettingsProvider(module::Id id) {
     using namespace user;
     const auto slot=state->table.current();
@@ -1047,11 +1086,29 @@ int projectedEvent(Pointer* out) {
     }
 }
 bool taskSlotAvailable() { return state && state->table.size()<task::Capacity; }
+uint32_t connectService(module::Id id) {
+    using namespace user;
+    if(!state || userStopping())return Interrupted;
+    if(!module::lazyService(id))return Denied;
+    for(unsigned i=0;i<state->table.extent();++i)if(const auto* t=state->table.at(i))
+        if(t->program==id && t->state!=TaskState::Exited)return t->id;
+    // Reserve the storage transaction across stat + read + image creation.
+    // Other callers can retry without waiting on a partially started service.
+    // No per-caller flag can be abandoned if that caller is terminated.
+    if(storageBusy())return Busy;
+    if(!taskSlotAvailable())return TaskLimit;
+    storageCall(true);
+    if(!storageEnter()){storageCall(false);return Busy;}
+    const auto pid=launchSystemService(id);
+    storageLeave();
+    storageCall(false);
+    return pid;
+}
 uint32_t createTask(module::Id id,uint8_t* image,uint32_t bytes,Code entry,Session* windowSession) {
     const bool background=module::backgroundProgram(id),user=module::userProgram(id);
     const bool panel=module::panelProgram(id),display=module::displayProgram(id),manager=module::wmProgram(id);
     if((panel && state->panelSlot!=task::None) || (display && state->displaySlot!=task::None) || (manager && state->wmSlot!=task::None))return 0;
-    const unsigned kernelBytes=user ? (background ? (module::windowProgram(id)?WindowKernelBytes:UserKernelBytes) : ForeKernelBytes) : 0;
+    const unsigned kernelBytes=user ? (background && !module::fileOpsProgram(id) ? (module::windowProgram(id)?WindowKernelBytes:UserKernelBytes) : ForeKernelBytes) : 0;
     const unsigned bytesStack=(panel || display || manager)?24*1024:user ? StackBytes+kernelBytes-UserKernelBytes : StackBytes;
     auto* stack=static_cast<uint32_t*>(allocateBuffer(bytesStack,Owner::Stack));
     if (!stack) return false;
@@ -1147,6 +1204,8 @@ void storageCall(bool enter){
     // while FatFs has a live transaction. Honor it at the syscall boundary.
     if(!enter && c.ending)suspend(TaskState::Ready);
 }
+bool acquireStorageGuard(){return storageEnter();}
+void releaseStorageGuard(){storageLeave();}
 extern "C" void storage_checkpoint(int waiting){
     if(!state || !state->storageDepth || state->critical || state->opening ||
        state->panelResponse || state->displayResponse || state->wmResponse)return;

@@ -2,7 +2,7 @@
 #include "core/user_calls.hpp"
 namespace os::user {
 // Fixed wire records: only copies, never user pointers shared with a child.
-enum ModalKind : uint32_t { ModalOpen=1, ModalSave=2, ModalOpenWith=3, ModalChooseApplication=4 };
+enum ModalKind : uint32_t { ModalOpen=1, ModalSave=2, ModalOpenWith=3, ModalChooseApplication=4, ModalProperties=5 };
 struct ModalRequest {
     uint32_t kind,width,height;
     char path[MaxPath],name[MaxPath],filter[96],extensions[96];

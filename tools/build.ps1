@@ -89,7 +89,7 @@ try {
     Run-Tool "$bin\cl.exe" ($flags + @('/std:c11','platform/x86/runtime.c') + $driverSources)
     # Only the freestanding library needs the compiler-provided variadic header.
     Run-Tool "$bin\cl.exe" ($flags + @('/std:c11',"/I$($toolset.FullName)/include") + $librarySources)
-    # The resident kernel fits a fixed 192 KiB region before the first driver.
+    # The resident kernel fits a fixed 224 KiB region before the first driver.
 # Prefer explicit inline functions over automatic expansion in kernel C++.
 Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/DOS_KERNEL_GUI','/GL','/Gw') + $cpp)
     Run-Tool "$bin\cl.exe" ($flags + @('/GR-','/EHs-c-','/std:c++17','/DOS_KERNEL_GUI') + @($appSources | Where-Object {$_ -notmatch "apps/(manager|editor|desktop|shell|settings|taskbar|dispcfg|mouse|keyboard|sysinfo|other|taskmgr|assoc)\.cpp$"}))
@@ -100,7 +100,7 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
     Run-Tool "$bin\link.exe" @('/nologo','/nodefaultlib','/entry:app_main','/fixed:no','/base:0x1000000',
         '/subsystem:native','/safeseh:no','/incremental:no','/opt:ref','/opt:icf',"/out:$out/photo.exe",
         "$out/photo.obj","$out/path.obj","$out/runtime.obj")
-    Run-Tool "$build\x64\Release\mkiso.exe" @('user-app',"$out/photo.exe","$out/PHOTO.APP","Photo Viewer","11")
+    Run-Tool "$build\x64\Release\mkiso.exe" @('user-app',"$out/photo.exe","$out/PHOTO.APP","Photo Viewer","11","1.0","OS","bmp;png;jpg;jpeg")
     foreach($name in 'Lake.bmp','Mountain-lake.png','Wildflowers.jpg') {
         Copy-Item -LiteralPath "$root\assets\demo-photos\$name" -Destination "$build\guest\$name"
     }
@@ -115,11 +115,12 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
         $stem=$spec.Stem
         $inputs=@("$out/$stem.obj","$out/runtime.obj")
         if ($spec.Name -eq 'VGA.DRV') { $inputs+=@("$out/font.obj","$out/raster.obj","$out/console.obj") }
-        if ($spec.Folder -eq 'SETTINGS' -or $spec.Name -in 'DIALOG.APP','GUI.LIB','FILES.APP','DESKTOP.APP','EDITOR.APP','SHELL.APP','SETTINGS.APP') { $inputs+="$out/path.obj" }
+        if ($spec.Folder -eq 'SETTINGS' -or $spec.Name -in 'DIALOG.APP','GUI.LIB','FILES.APP','DESKTOP.APP','EDITOR.APP','SHELL.APP','SETTINGS.APP','CLIPBRD.APP','CLIPBRD.LIB','FILEOPS.APP','TRANSFER.APP','RECYCLE.APP','SEARCH.APP','APPMGR.APP','SYSCALL.APP') { $inputs+="$out/path.obj" }
         if ($spec.Folder -eq 'SETTINGS' -or $spec.Name -in 'FILES.APP','EDITOR.APP','DESKTOP.APP','SHELL.APP','SETTINGS.APP') { $inputs+=@("$out/document_api.obj","$out/files.obj") }
+        if($spec.Name -in 'TRANSFER.APP','RECYCLE.APP','DIALOG.APP','SEARCH.APP','APPMGR.APP'){$inputs+="$out/files.obj"}
         # mkiso resolves absolute references once for a half-slot. Programs keep a compact RVA list.
         $linkBase=([int]$spec.Base -band 0xffff0000)
-        $fixed=if ($spec.Role -ne 'Program' -and $spec.Name -notin 'CONIO.LIB','TUI.LIB','GDI.LIB','GUI.LIB' -and $linkBase -eq [int]$spec.Base) { '/fixed' } else { '/fixed:no' }
+        $fixed=if ($spec.Role -ne 'Program' -and $spec.Name -notin 'CONIO.LIB','TUI.LIB','GDI.LIB','GUI.LIB','CLIPBRD.LIB' -and $linkBase -eq [int]$spec.Base) { '/fixed' } else { '/fixed:no' }
         Run-Tool "$bin\link.exe" (@('/nologo','/nodefaultlib',"/entry:$($spec.Entry)",$fixed,
             "/base:$linkBase",'/subsystem:native','/safeseh:no','/incremental:no','/opt:ref',
             '/opt:icf',"/map:$out/$stem.map","/out:$out/$stem.exe") + $inputs)
@@ -140,7 +141,7 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
     [string[]]$version=@('OS x86 BIOS / FAT32 modular system v33 (layout 3)',"Build $id ($profile)",
         "Built UTC $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))",
         "KERNEL.BIN $((Get-Item "$out/kernel.bin").Length) bytes, base 0x10000",
-        'SHA-256',$digest,'','Module ABI 34 / syscall ABI 24','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 2.0 / backends GDI 2.0, GUI 2.0')
+        'SHA-256',$digest,'','Module ABI 35 / syscall ABI 28','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 3.0 / backends GDI 2.0, GUI 2.0','Clipboard API: CLIPBRD 2.0','Clipboard History: 1.0','Context Menu API: 1.0','Context Menu Extensions: 1.0','File Clipboard UI: 1.0','Editor Clipboard UI: 1.0','File Selection UI: 1.0','Recursive File Operations: 1.0','File Transfer Manager: 1.0','Recycle Bin Manager: 1.0','Undo / Redo Manager: 1.0','Drag & Drop API: 1.0','File Properties API: 1.0','File Search API: 1.0','Application Registry: 1.0','Program image span: 96 KiB')
     foreach ($spec in $modules) {
         $version+="$($spec.Name) $((Get-Item -LiteralPath "$out/$($spec.Name)").Length) bytes"
     }
@@ -148,7 +149,7 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
     $version+=@(Get-Content -LiteralPath "$root\src\graphics\GUI-FONT-LICENSE.txt")
     [IO.File]::WriteAllLines("$build\guest\version.txt",$version,[Text.Encoding]::ASCII)
     Copy-Item -LiteralPath "$root\configs\SETTINGS.CFG" -Destination "$build\guest\SETTINGS.CFG"
-    foreach($name in 'display.cfg','mouse.cfg','keyboard.cfg','sysinfo.cfg','other.cfg','taskmgr.cfg','assoc.cfg') {Copy-Item -LiteralPath "$root\configs\$name" -Destination "$build\guest\$name"}
+    foreach($name in 'display.cfg','mouse.cfg','keyboard.cfg','sysinfo.cfg','other.cfg','taskmgr.cfg','assoc.cfg','apps.cfg') {Copy-Item -LiteralPath "$root\configs\$name" -Destination "$build\guest\$name"}
     Get-SystemArtifacts $build | Set-Content -LiteralPath "$build\artifacts.sha256" -Encoding Ascii
     New-SystemPair $build $build 'disks'
     $marker=if ($IdeTrace) { 'modules-trace.ok' } else { 'modules.ok' }

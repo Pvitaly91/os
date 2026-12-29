@@ -1,3 +1,4 @@
+#include "apps/desktop_items.hpp"
 #include "document_runtime.hpp"
 #include "virtual.hpp"
 #include "physical.hpp"
@@ -69,9 +70,12 @@ uint32_t open(const UserContext& ctx,uint32_t arg) {
     auto& s=*ctx.session;const auto& a=*ctx.services;
     const bool files=ctx.program==module::Id::Manager;
     const bool settings=module::settingsClient(ctx.program);
-    copy(c->title,settings?module::settingsTitle(ctx.program):files?"File manager":s.browser.selected.drive()?s.browser.selected.name():"Editor",sizeof c->title);
+    const bool popup=files && s.notice && !strcmp(s.notice,desktop::ContextNotice);
+    const bool properties=files && s.notice && !strcmp(s.notice,desktop::PropertiesNotice);
+    copy(c->title,settings?module::settingsTitle(ctx.program):files?(popup?"Desktop menu":properties?"Properties host":"File manager"):s.browser.selected.drive()?s.browser.selected.name():"Editor",sizeof c->title);
     windowCursor(false);
-    if(!a.gui->open(&c->win,settings?&c->placement:files?&s.filesWindow:&s.editorWindow,s.mode,s.prefs.accent,c->title,settings?540:files?480:400,settings?370:files?336:240)) {
+    if(properties)c->placement.normal={int(s.mode.width-280)/2,int(s.mode.height-242)/2,280,210};
+    if(!a.gui->open(&c->win,settings||properties?&c->placement:files?&s.filesWindow:&s.editorWindow,s.mode,s.prefs.accent,c->title,popup||properties?280:settings?540:files?480:400,popup||properties?210:settings?370:files?336:240)) {
         release(c,memory::Owner::Kernel);return Unavailable;
     }
     a.gdi->target(SURFACE_SCREEN);clients[i]=c;
@@ -152,7 +156,7 @@ uint32_t documentCall(user::Call call,uint32_t arg,const UserContext& ctx) {
         copy(r.clipboard,s.browser.clipboard.text(),MaxPath);copy(r.notice,s.notice,sizeof r.notice);
         r.cursor=s.browser.cursor;r.caller=uint32_t(s.caller);r.width=s.mode.width;r.height=s.mode.height;r.format=s.mode.format;
         r.accent=s.prefs.accent;r.pointerSpeed=s.prefs.pointerSpeed;r.videoMode=s.prefs.videoMode;r.viewOnly=s.openAssociated?2:s.viewOnly;
-        r.graphics=graphic(ctx);r.mouse=a.mouse;put(arg,r);return Ok;
+        r.graphics=graphic(ctx);r.mouse=a.mouse;r.desktop=s.desktop;put(arg,r);return Ok;
     }
     case Call::DocUpdate: {
         if(!files)return Denied;
@@ -256,6 +260,13 @@ uint32_t documentCall(user::Call call,uint32_t arg,const UserContext& ctx) {
         return files && c && c->win.managed && a.gui->focused(currentTask())?startDocumentWindow(module::Id::Editor):Denied;
     case Call::DocStartSketch:
         return files && c && c->win.managed && a.gui->focused(currentTask()) && a.tasks->startBackground(module::Id::Window)?Ok:Unavailable;
+    case Call::DocSearch: {
+        if(!files||!c||!c->win.managed)return Denied;
+        Path scope;char text[MaxPath];
+        if(arg&&(!string(arg,text,sizeof text)||Path::parse(text,scope)!=Error::ok))return BadArgument;
+        return startSearchWindow(scope);
+    }
+    case Call::DocStartMenu:return files&&c&&c->win.managed?startApplicationMenu():Denied;
     default:return Invalid;
     }
 }

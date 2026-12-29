@@ -4,6 +4,9 @@
 #include "core/associations.hpp"
 #include "apps/double_click.hpp"
 #include "apps/association_display.hpp"
+#include "apps/file_properties_dialog.hpp"
+#include "apps/file_search_view.hpp"
+#include "apps/app_registry_api.hpp"
 
 namespace {
 using namespace os;
@@ -39,6 +42,10 @@ struct OpenWith {
             association::Catalog catalog;if(catalog.parse(snapshot.text))for(unsigned i=0;i<catalog.count;++i){
                 char key[association::KeySize],app[association::TargetSize];catalog.get(snapshot.text,i,key,app);add(app);
             }
+        }
+        AppRegistrySnapshot registered{};
+        if(registryRead(registered)==Ok && app::registry::valid(registered.text)){
+            const char* pos=registered.text+10;while(*pos&&count<48){Path p;if(!app::registry::next(pos,p))break;add(p.text());}
         }
         // Conventional application directories on every mounted drive; other
         // locations remain reachable through Browse (no recursive disk scan).
@@ -148,15 +155,36 @@ extern "C" void app_main(unsigned){
     if(invoke(Call::ModalRead,address(&q))!=Ok || !openGdi(nullptr,v.gdi) || !openGui(v.gdi.draw,nullptr,v.gui) ||
        invoke(Call::SurfaceFont,address(atlas))!=Ok || !v.gdi.fontRows(atlas,sizeof atlas))exit(1);
     const bool application=q.kind==ModalOpenWith||q.kind==ModalChooseApplication;
-    unsigned w=application?480:620,h=application?350:380;
+    const bool properties=q.kind==ModalProperties;
+    unsigned w=properties?560:application?480:620,h=properties?368:application?350:380;
     if(w>q.width-20)w=q.width-20;if(h>q.height-70)h=q.height-70;
-    if(windowCreate(q.kind==ModalChooseApplication?"Default application":q.kind==ModalOpenWith?"Open with":q.kind==ModalSave?"Save file":"Open file",w,h,v.win)!=Ok)exit(2);
-    log(q.kind==ModalChooseApplication?"APPLICATION CHOOSER READY\r\n":q.kind==ModalOpenWith?"OPEN WITH READY\r\n":"FILE DIALOG WINDOW READY\r\n");
-    if(application){OpenWith dialog{v,q,result};dialog.run();}
+    if(windowCreate(properties?"File properties":q.kind==ModalChooseApplication?"Default application":q.kind==ModalOpenWith?"Open with":q.kind==ModalSave?"Save file":"Open file",w,h,v.win)!=Ok)exit(2);
+    if(properties){os::properties::Dialog<DialogWindow> dialog{v,q,result};dialog.run();}
+    else if(application){log(q.kind==ModalChooseApplication?"APPLICATION CHOOSER READY\r\n":"OPEN WITH READY\r\n");OpenWith dialog{v,q,result};dialog.run();}
     else{
-        FileDialogRequest request{q.kind==ModalSave?FileSave:FileOpen,q.path[0]?q.path:nullptr,q.name[0]?q.name:nullptr,
-            q.filter[0]?q.filter:nullptr,q.extensions[0]?q.extensions:nullptr};
-        FileDialogResult r{};result.status=windowFileDialog(v.gui,v.gdi,v.win,v.surface,request,r);
+        log("FILE DIALOG WINDOW READY\r\n");
+        FileDialogSearchState searchState{};
+        FileDialogRequest request{(q.kind==ModalSave?FileSave:FileOpen)|FileDialogSearchEnabled,q.path[0]?q.path:nullptr,q.name[0]?q.name:nullptr,
+            q.filter[0]?q.filter:nullptr,q.extensions[0]?q.extensions:nullptr,&searchState};
+        FileDialogResult r{};
+        for(;;){
+            result.status=windowFileDialog(v.gui,v.gdi,v.win,v.surface,request,r);
+            if(result.status!=FileDialogSearch)break;
+            Path selected;bool chosen=false,ownerClosed=false;
+            {os::search::SearchView<DialogWindow> search{v,searchState.directory,searchState.filtered?request.extensions:nullptr,true,selected};
+             chosen=search.run();ownerClosed=search.ownerClosed();}
+            if(ownerClosed){result.status=FileDialogCancel;break;}
+            if(chosen){
+                FileDetails f{};if(fileDetails(selected,f)==Ok){
+                    Path folder=selected;
+                    if(!(f.info.flags&Directory)&&selected.child("..",folder)==Error::ok)modalCopy(searchState.name,sizeof searchState.name,selected.name());
+                    modalCopy(searchState.directory,sizeof searchState.directory,folder.text());
+                    log("SEARCH DIALOG SELECT\r\n");
+                }
+            }
+            // Return to the usual chooser; normal filter/overwrite validation
+            // remains authoritative even if the search matched a changed file.
+        }
         result.option=r.replace;modalCopy(result.path,sizeof result.path,r.path);
     }
     invoke(Call::ModalReply,address(&result));exit();

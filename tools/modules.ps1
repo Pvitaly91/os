@@ -18,8 +18,58 @@ function Get-ModuleSpecs {
         $entry=if ($role -eq 'Driver') { 'driver_main' } elseif ($role -eq 'Panel') { 'panel_main' } elseif ($role -eq 'Library') { "$($stem)_main" } else { 'app_main' }
         $source=if ($role -eq 'Driver') { "platform/x86/drivers/$stem.c" } elseif ($role -eq 'Library') { "src/libs/$stem.c" } else { "src/apps/$stem.cpp" }
         if ($name -ceq 'GUI.LIB') { $source='src/libs/gui.cpp' }
+        if ($name -ceq 'CLIPBRD.LIB') { $source='src/libs/clipbrd_lib.cpp'; $stem='clipbrd_lib'; $entry='clipbrd_main' }
         [pscustomobject]@{ Name=$name; Role=$role; Folder=$folder; Base=$address; Stem=$stem; Source=$source; Entry=$entry }
     }
     if (!$seen.Count) { throw 'Empty module registry' }
 }
 
+# Published pre-clipboard images remain usable for baseline comparisons.
+# Never make the new module optional while creating a new manifest.
+function Test-PreModuleBuild([string]$Guest,[string]$Name,[int]$Abi) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    if (!(Test-Path -LiteralPath $manifest -PathType Leaf) -or
+        !(Test-Path -LiteralPath $version -PathType Leaf)) { return $false }
+    $match=[regex]::Match([IO.File]::ReadAllText($version),'(?i)syscall ABI (\d+)')
+    return $match.Success -and [int]$match.Groups[1].Value -lt $Abi -and
+        !(Select-String -LiteralPath $manifest -Pattern ('  guest\\'+[regex]::Escape($Name)+'$') -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest $Name))
+}
+function Test-PreClipboardBuild([string]$Guest) { Test-PreModuleBuild $Guest 'CLIPBRD.APP' 25 }
+function Test-PreClipboardLibBuild([string]$Guest) { Test-PreModuleBuild $Guest 'CLIPBRD.LIB' 26 }
+
+function Test-PreFileOpsBuild([string]$Guest) { Test-PreModuleBuild $Guest 'FILEOPS.APP' 27 }
+function Test-PreRecycleBuild([string]$Guest) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    if(!(Test-Path -LiteralPath $manifest) -or !(Test-Path -LiteralPath $version)){return $false}
+    return !(Select-String -LiteralPath $version -Pattern 'Recycle Bin Manager: 1.0' -Quiet) -and
+        !(Select-String -LiteralPath $manifest -Pattern '  guest\\RECYCLE\.APP$' -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest 'RECYCLE.APP'))
+}
+function Test-PreTransferBuild([string]$Guest) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    return (Test-Path -LiteralPath $manifest) -and (Test-Path -LiteralPath $version) -and
+        !(Select-String -LiteralPath $version -Pattern '^File Transfer Manager:' -Quiet) -and
+        !(Select-String -LiteralPath $manifest -Pattern '  guest\\TRANSFER\.APP$' -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest 'TRANSFER.APP'))
+}
+
+function Test-PreSearchBuild([string]$Guest) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    return (Test-Path -LiteralPath $manifest) -and (Test-Path -LiteralPath $version) -and
+        !(Select-String -LiteralPath $version -Pattern '^File Search API:' -Quiet) -and
+        !(Select-String -LiteralPath $manifest -Pattern '  guest\\SEARCH\.APP$' -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest 'SEARCH.APP'))
+}
+function Test-PreAppManagerBuild([string]$Guest) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    return (Test-Path -LiteralPath $manifest) -and (Test-Path -LiteralPath $version) -and
+        !(Select-String -LiteralPath $version -Pattern '^Application Registry:' -Quiet) -and
+        !(Select-String -LiteralPath $manifest -Pattern '  guest\\APPMGR\.APP$' -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest 'APPMGR.APP'))
+}

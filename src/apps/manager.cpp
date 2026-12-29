@@ -1,11 +1,19 @@
 #include "core/program.hpp"
 #include "apps/desktop_items.hpp"
+#include "apps/desktop_scene.hpp"
 #include "apps/file_open.hpp"
 #include "apps/association_api.hpp"
 #include "apps/double_click.hpp"
 #include "apps/file_icons.hpp"
 #include "core/api_error.hpp"
 #include <string.h>
+#ifdef OS_USER_DOCUMENT
+#include "apps/file_clipboard_ui.hpp"
+#include "apps/file_properties_api.hpp"
+#include "apps/file_search_api.hpp"
+#include "core/app_registry.hpp"
+#include "apps/document_api.hpp"
+#endif
 #ifndef OS_USER_DOCUMENT
 #include <chrono>
 #endif
@@ -58,7 +66,20 @@ struct Manager {
     const char* status;
     bool mouse;
     GuiWindow* window;
+#ifdef OS_USER_DOCUMENT
+    FileClipboardUi clipboard;
+    FileSelection selection;
+#endif
 };
+#ifdef OS_USER_DOCUMENT
+void decimal(char (&s)[21],FileSize n);
+void line(const char* action,const char* detail);
+Path currentPath(const Listing& p){Path path;if(const auto* e=p.selection())p.path.child(e->name,path);return path;}
+unsigned selectionCount(const Manager& m){return m.selection.active?m.selection.count():m.list.selection()?1u:0u;}
+void reportGroup(const Manager& m){
+    char count[21];decimal(count,selectionCount(m));line("FILES SELECTED",count);
+}
+#endif
 void line(const char* action,const char* detail) {
     serial(action); serial(" "); serial(detail); serial("\r\n");
 }
@@ -207,6 +228,7 @@ struct FileLayout {
         status={r.x+9,r.y+r.h-30,r.w-18,22};
     }
     Rect tool(int i) const { int step=toolbar.w/7; return {toolbar.x+i*step,toolbar.y,step-4,toolbar.h}; }
+    Rect searchButton() const {return {location.x+location.w-98,location.y,98,location.h};}
     Rect row(unsigned i) const {return {list.x,list.y+int(i)*rowHeight,list.w,rowHeight};}
     Rect nav(unsigned i) const {return {sidebar.x+5,sidebar.y+28+int(i)*navStep,sidebar.w-10,navStep-3};}
 };
@@ -225,11 +247,27 @@ void drawGraphic(Manager& m) {
     Path selected;const bool app=e && !e->directory && p.path.child(e->name,selected)==Error::ok && desktop::launchable(selected);
     Path target;const bool associated=e && !e->directory && associations::resolve(e->name,target);
     const bool text=e && !e->directory && (file_open::text(e->name)||(associated&&file_open::same(target.text(),associations::Editor)));
-    bool available[]={!p.atDrives(),p.count!=0,associated,text||app,e&&!e->directory,m.state->clipboard.drive()!=0,!p.atDrives()};
+    bool canPaste=m.state->clipboard.drive()!=0;
+#ifdef OS_USER_DOCUMENT
+    canPaste=!p.atDrives() && !systemPath(p.path) && !recyclePath(p.path) && m.clipboard.canPaste();
+#endif
+    bool available[]={!p.atDrives(),p.count!=0,associated,text||app,e&&!e->directory,canPaste,!p.atDrives()};
+#ifdef OS_USER_DOCUMENT
+    if(!p.atDrives()){
+        const auto n=selectionCount(m);
+        if(n!=1 || (m.selection.active && !m.selection.contains(currentPath(p))))available[1]=available[2]=available[3]=false;
+        available[4]=n!=0;
+    }
+#endif
     for(int i=0;i<7;++i) api->gui->button(l.tool(i),i==3 && app?"Link+":i==6 && l.tool(i).w<110?"Folder+":actions[i],available[i]);
     d.paint(l.location,0xffffff);
     d.caption(l.location.x+6,l.location.y+4,48,muted,"Path:");
+ #ifdef OS_USER_DOCUMENT
+    d.label(l.location.x+56,l.location.y+4,l.location.w-164,ink,p.atDrives()?"Drives":p.path.text());
+    api->gui->button(l.searchButton(),"Search S",w.managed);
+ #else
     d.label(l.location.x+56,l.location.y+4,l.location.w-62,ink,p.atDrives()?"Drives":p.path.text());
+ #endif
     d.paint(l.sidebar,0xe3ebf2);
     d.text(l.sidebar.x+8,l.sidebar.y+9,muted,"Locations");
     api->gui->button(l.nav(0),"All drives",1);
@@ -255,6 +293,9 @@ void drawGraphic(Manager& m) {
     else if(!p.count) d.text(x+8,l.list.y+8,muted,"No items");
     else for(unsigned i=0;i<p.rows && p.top+i<p.count;++i) {
         Rect r=l.row(i); unsigned idx=p.top+i; bool selected=idx==p.cursor;
+#ifdef OS_USER_DOCUMENT
+        if(!p.atDrives() && m.selection.active){Path path;selected=p.path.child(p.entries[i].name,path)==Error::ok && m.selection.contains(path);}
+#endif
         d.paint(r,selected?0xc1e1f2:i%2?0xf1f5f8:0xffffff);
         if(selected) d.fill(r.x,r.y,3,r.h,0x327da7);
         int y=r.y+(r.h-GUI_FONT_H)/2, iy=r.y+(r.h-22)/2;
@@ -278,10 +319,19 @@ void drawGraphic(Manager& m) {
     char count[21]; decimal(count,p.count); d.text(l.sidebar.x+8,l.sidebar.y+l.sidebar.h-15,muted,count);
     d.text(l.sidebar.x+58,l.sidebar.y+l.sidebar.h-15,muted,p.count==1?"item":"items");
     d.paint(l.status,0xe3ebf2);
+#ifdef OS_USER_DOCUMENT
+    if(!*m.status && m.selection.active && !p.atDrives()){
+        char n[21];decimal(n,selectionCount(m));d.text(l.status.x+6,l.status.y+4,ink,n);
+        d.text(l.status.x+6+int(strlen(n)+1)*GUI_FONT_W,l.status.y+4,ink,"selected");
+    }else
+#endif
     if(*m.status) d.caption(l.status.x+6,l.status.y+4,l.status.w-12,ink,m.status);
     else if(m.state->clipboard.drive()) d.label(l.status.x+6,l.status.y+4,l.status.w-12,ink,m.state->clipboard.text());
     else if(e) d.label(l.status.x+6,l.status.y+4,l.status.w-12,ink,e->name);
     else d.text(l.status.x+6,l.status.y+4,muted,"Double-click an item to open");
+#ifdef OS_USER_DOCUMENT
+    if(const auto* menu=contextMenuApi();os::menu::valid(menu) && m.clipboard.popup.depth)menu->draw(&m.clipboard.popup);
+#endif
     api->gui->present(m.window);
 }
 void draw(Manager& m) {
@@ -517,6 +567,9 @@ void openPath(Manager& m,const Path& dst,bool restoreChild=false) {
             p.cursor=i; choosePage(p); break;
         }
     } else if (restoreChild) restore(m,old);
+#ifdef OS_USER_DOCUMENT
+    m.selection.reset();
+#endif
     reportLocation(p);
 }
 void handle(Manager& m,int key,const Pointer* pointer) {
@@ -573,12 +626,206 @@ void handle(Manager& m,int key,const Pointer* pointer) {
         line("CLIPBOARD",dst.text());
     }
 }
+#ifdef OS_USER_DOCUMENT
+constexpr uint32_t MenuFolder=menu::Custom,MenuRefresh=menu::Custom+1,MenuShortcut=menu::Custom+2,MenuSearch=menu::Custom+4,MenuOpenWith=menu::Custom+5;
+void graphicalDelete(Manager& m,const Path& path,bool permanent){
+    if(!selectionCount(m)){m.status="Select files or folders";return;}
+    TuiDialog prompt{permanent?"Permanent deletion":"Move to Recycle bin",permanent?"Permanently delete selected items?":"Move selected items to Recycle bin?",nullptr,permanent?"Delete":"Move",nullptr,0,0};
+    drawPrompt(m,prompt);serial("DELETE CONFIRM\r\n");
+    if(readPrompt(m,prompt)!=TUI_ACCEPT){m.status="Cancelled";return;}
+    const auto rc=m.clipboard.remove(m.selection,path,permanent);
+    m.status=rc==user::Ok?"Delete operation queued":FileClipboardUi::error(rc);
+    if(rc==user::Ok){serial("DELETE QUEUED\r\n");m.selection.reset();}
+}
+void graphicalRename(Manager& m,const Path& path){
+    if(!path.drive() || selectionCount(m)!=1){m.status="Select one item";return;}
+    char name[NameCapacity]{};memcpy(name,path.name(),strlen(path.name())+1);
+    TuiEdit edit{name,sizeof name,unsigned(strlen(name)),1};
+    TuiDialog prompt{"Rename","New name",path.text(),"Rename",&edit,0,1};
+    drawPrompt(m,prompt);serial("RENAME INPUT\r\n");
+    if(readPrompt(m,prompt)!=TUI_ACCEPT){m.status="Cancelled";return;}
+    const auto rc=m.clipboard.rename(path,name);m.status=rc==user::Ok?"Rename queued":FileClipboardUi::error(rc);
+    if(rc==user::Ok){serial("RENAME QUEUED\r\n");m.selection.reset();}
+}
+void refreshClipboard(Manager& m){
+    m.clipboard.refresh(false,false,!m.list.atDrives() && m.list.error==Error::ok && !systemPath(m.list.path));
+}
+void graphicalCopy(Manager& m,uint32_t command,const Path& path){
+    const auto rc=m.selection.active?m.clipboard.select(m.fs,m.selection,command):m.clipboard.select(m.fs,path,command);
+    m.status=rc==user::Ok?(command==menu::Cut?"Cut to clipboard":"Copied to clipboard"):FileClipboardUi::error(rc);
+    if(rc==user::Ok){
+        if(selectionCount(m)==1){Path single=path;if(m.selection.active)Path::parse(m.selection.at(0),single);m.state->clipboard=single;line(command==menu::Cut?"CUT CLIPBOARD":"CLIPBOARD",single.text());}
+        else {m.state->clipboard={};char n[21];decimal(n,selectionCount(m));line(command==menu::Cut?"CUT GROUP":"COPY GROUP",n);}
+    }
+    else line("CLIPBOARD ERROR",m.status);
+    refreshClipboard(m);
+}
+void graphicalPaste(Manager& m,bool keepBoth=false){
+    const auto rc=m.clipboard.paste(m.list.path,keepBoth);
+    m.status=rc==user::Ok?"File transfer queued":FileClipboardUi::error(rc);
+    line(rc==user::Ok?"FILES PASTE QUEUED":"FILES PASTE BLOCKED",m.status);
+}
+void pollClipboard(Manager& m){
+    if(const auto* status=m.clipboard.poll()){
+        m.status=status;if(!m.clipboard.busy()){refresh(m);restore(m,m.clipboard.completedTarget);refreshClipboard(m);}
+    }
+}
+// A small temporary document window for the retained desktop. Commands use
+// exactly the same clipboard and asynchronous file service as Files itself.
+Action desktopSearch(const Services* api,Session& session);
+Action desktopMenu(const Services* api,Session& session){
+    GuiWindow w{};
+    const auto* widgets=contextMenuApi();
+    FileClipboardUi clipboard;Entry e{};const auto& path=session.browser.selected;
+    FileSelection selected;
+    const auto& snapshot=session.desktop;
+    if(snapshot.command==K_START)return desktopSearch(api,session);
+    if(session.desktop.command==K_DROP){
+        const auto rc=clipboard.drop(session.browser.directory);
+        serial(rc==user::Ok?"DESKTOP DROP QUEUED\r\n":"DESKTOP DROP FAILED\r\n");
+        if(rc!=user::Ok)line("DROP ERROR",FileClipboardUi::error(rc));
+        return Action::Shell;
+    }
+    auto current=[&](){user::FileWatchResult r{};return user::fileWatch(snapshot.revision,1u<<2,r,0)==user::Ok && !r.changed;};
+    const bool valid=snapshot.command!=K_PASTE && current() && selected.collectMask(api->fs,session.browser.directory,snapshot.top,
+        desktop::pageSize(desktop::Layout(session.mode)),snapshot.mask,snapshot.all!=0) && current();
+    const bool hit=valid && selected.count();
+    clipboard.refresh(hit,hit && (selected.count()>1 || (path.drive() && api->fs.stat(path,e)==Error::ok && FileClipboardUi::canCut(path,e))),true);
+    auto execute=[&](uint32_t command){
+        if(clipboard.historyCommand(command))return clipboard.clipboardHistory(command);
+        if(command==FileClipboardUi::UndoCommand || command==FileClipboardUi::RedoCommand)return clipboard.history(command==FileClipboardUi::RedoCommand);
+        if(command==FileClipboardUi::BinCommand)return openRecycleBin();
+        if(command==FileClipboardUi::TransfersCommand)return openTransferManager();
+        if(command==MenuSearch)return search::open(Path{});
+        if(command==menu::Paste || command==FileClipboardUi::KeepBothCommand)return clipboard.paste(session.browser.directory,command==FileClipboardUi::KeepBothCommand);
+        if(!valid || !current())return uint32_t(user::Busy);
+        if(command==FileClipboardUi::CopyPathCommand){if(selected.count()!=1)return uint32_t(user::BadArgument);Path item;if(Path::parse(selected.at(0),item)!=Error::ok)return uint32_t(user::BadArgument);return clipboard.copyPath(item);}
+        if(command==menu::Properties){if(selected.count()!=1)return uint32_t(user::BadArgument);Path item;if(Path::parse(selected.at(0),item)!=Error::ok)return uint32_t(user::BadArgument);return user::showFileProperties(item);}
+        if(command==menu::Delete || command==FileClipboardUi::EraseCommand){
+            const bool permanent=command==FileClipboardUi::EraseCommand;
+            TuiDialog prompt{permanent?"Permanent deletion":"Move to Recycle bin",permanent?"Permanently delete selected items?":"Move selected items to Recycle bin?",nullptr,permanent?"Delete":"Move",nullptr,0,0};
+            api->gui->dialog(&w,&prompt);serial("DELETE CONFIRM\r\n");
+            if(api->gui->readDialog(&w,&prompt)!=TUI_ACCEPT)return uint32_t(user::Interrupted);
+            return clipboard.remove(selected,path,permanent);
+        }
+        if(command==FileClipboardUi::RenameCommand){
+            if(selected.count()!=1)return uint32_t(user::BadArgument);
+            Path item;if(Path::parse(selected.at(0),item)!=Error::ok)return uint32_t(user::BadArgument);
+            char name[NameCapacity]{};memcpy(name,item.name(),strlen(item.name())+1);
+            TuiEdit edit{name,sizeof name,unsigned(strlen(name)),1};TuiDialog prompt{"Rename","New name",item.text(),"Rename",&edit,0,1};
+            api->gui->dialog(&w,&prompt);serial("RENAME INPUT\r\n");
+            if(api->gui->readDialog(&w,&prompt)!=TUI_ACCEPT)return uint32_t(user::Interrupted);
+            return clipboard.rename(item,name);
+        }
+        return clipboard.select(api->fs,selected,command);
+    };
+    auto report=[&](uint32_t command,uint32_t rc){
+        if(command==menu::Properties||command==MenuSearch||clipboard.historyCommand(command)||command==FileClipboardUi::CopyPathCommand)return;
+        if(rc==user::Ok)serial(command==menu::Paste || command==FileClipboardUi::KeepBothCommand?"DESKTOP PASTE QUEUED\r\n":command==menu::Cut?"DESKTOP CUT\r\n":"DESKTOP COPY\r\n");
+        else serial("DESKTOP CLIPBOARD ERROR\r\n");
+    };
+    const char* error=nullptr;
+    const bool needsPrompt=snapshot.command==K_DELETE || snapshot.command==K_DELETE_PERMANENT || snapshot.command==K_F2;
+    if(snapshot.command && !needsPrompt){
+        const auto command=snapshot.command==K_COPY?menu::Copy:snapshot.command==K_CUT?menu::Cut:snapshot.command==K_PASTE?menu::Paste:snapshot.command==K_UNDO?FileClipboardUi::UndoCommand:snapshot.command==K_REDO?FileClipboardUi::RedoCommand:FileClipboardUi::BinCommand;
+        const auto rc=execute(command);report(command,rc);
+        if(rc==user::Ok)return Action::Shell;
+        error=(command==FileClipboardUi::UndoCommand || command==FileClipboardUi::RedoCommand)?FileClipboardUi::historyMessage(rc,command==FileClipboardUi::RedoCommand):FileClipboardUi::error(rc);
+    }
+    if(!api->gui || !menu::valid(widgets) || !api->gui->open(&w,&session.filesWindow,session.mode,session.prefs.accent,"Desktop menu",280,210))return Action::Rejected;
+    if(needsPrompt){
+        const auto command=snapshot.command==K_F2?FileClipboardUi::RenameCommand:snapshot.command==K_DELETE_PERMANENT?FileClipboardUi::EraseCommand:menu::Delete;
+        const auto rc=execute(command);if(rc==user::Ok || rc==user::Interrupted)return Action::Shell;
+        error=FileClipboardUi::error(rc);
+    }
+    const auto& c=clipboard.items();auto copy=c.copy,cut=c.cut,paste=c.paste;
+    if(!clipboard.canPaste())paste.flags|=menu::Disabled;
+    constexpr uint32_t CancelMenu=menu::Custom+3;
+    menu::Item items[menu::MaxItems]{};unsigned n=0;
+    if(hit){items[n++]=copy;items[n++]=cut;}
+    items[n++]=paste;items[n++]=clipboard.keepBothItem();clipboard.appendHistory(items,menu::MaxItems,n,12);if(hit)items[n++]=clipboard.copyPathItem(selected.count()==1);items[n++]=clipboard.transfersItem();items[n++]=clipboard.binItem();if(hit){items[n++]=menu::standard(menu::Delete);items[n++]=clipboard.eraseItem(true);items[n++]=clipboard.renameItem(selected.count()==1);items[n++]=menu::standard(menu::Properties,selected.count()==1);}if(!hit)items[n++]={MenuSearch,menu::Root,0,menu::NoIcon,"Search files",nullptr};items[n++]=clipboard.historyItem(false);items[n++]=clipboard.historyItem(true);items[n++]=menu::separator();items[n++]={CancelMenu,menu::Root,0,menu::NoIcon,"Cancel",nullptr};
+    auto bounds=[&](){const auto f=w.frame;return GdiRect{f.x+1,f.y+28,f.w-2,f.h-29};};
+    auto b=bounds();if(!widgets->open(&clipboard.popup,b,b.x+4,b.y+4,items,n))return Action::Rejected;
+    auto paint=[&](){api->gui->begin(&w);if(error){const auto r=bounds();api->gdi->label(r.x+8,r.y+12,r.w-16,0x253b50,error);api->gdi->label(r.x+8,r.y+40,r.w-16,0x546a7d,"Esc to close");}else widgets->draw(&clipboard.popup);api->gui->present(&w);};
+    paint();serial("DESKTOP CONTEXT MENU OPEN\r\n");
+    for(;;){
+        Pointer p{};const int k=api->event(&p);
+        if(k==K_ESC || k==K_WINDOW_REFRESH)return Action::Shell;
+        if(!error){
+            const auto evt=menu::documentEvent(k,&p);const auto result=widgets->step(&clipboard.popup,&evt);
+            if(result.flags&menu::Chosen){
+                if(result.command==CancelMenu)return Action::Shell;
+                const auto rc=execute(result.command);report(result.command,rc);
+                if(rc==user::Ok || rc==user::Interrupted)return Action::Shell;
+                error=FileClipboardUi::error(rc);paint();continue;
+            }
+            if(result.flags&menu::Dismissed)return Action::Shell;
+            if(result.flags&menu::Consumed){if(result.flags&menu::Redraw)paint();continue;}
+        }
+        const auto op=api->gui->input(&w,k,&p);
+        if(op==GUI_CLOSE || op==GUI_MOVED || op==GUI_RESIZED || op==GUI_MAXIMIZED || op==GUI_RESTORED)return Action::Shell;
+    }
+}
+Action desktopProperties(const Services* api,Session& session){
+    GuiWindow w{};if(!api->gui||!api->gui->open(&w,&session.filesWindow,session.mode,session.prefs.accent,"Properties host",280,210))return Action::Shell;
+    api->gui->begin(&w);const auto f=w.frame;api->gdi->label(f.x+12,f.y+42,f.w-24,0x253b50,"Opening file properties...");api->gui->present(&w);
+    const auto rc=user::showFileProperties(session.browser.selected);
+    if(rc!=user::Ok){TuiDialog prompt{"Properties",FileClipboardUi::error(rc),nullptr,"OK",nullptr,0,0};api->gui->dialog(&w,&prompt);api->gui->readDialog(&w,&prompt);}
+    return Action::Shell;
+}
+Action desktopSearch(const Services* api,Session& session){
+    const bool launcher=session.desktop.command==K_START||(session.notice&&!strcmp(session.notice,registry::StartNotice));const char* title=launcher?"Applications":"Search";
+    GuiWindow w{};if(!api->gui||!api->gui->open(&w,&session.filesWindow,session.mode,session.prefs.accent,title,280,210))return Action::Shell;
+    api->gui->begin(&w);auto f=w.frame;api->gdi->label(f.x+12,f.y+42,f.w-24,0x253b50,launcher?"Opening applications...":"Opening file search...");api->gui->present(&w);
+    const auto rc=launcher?user::invoke(user::Call::DocStartMenu):search::open(Path{});
+    if(rc!=user::Ok){TuiDialog prompt{title,user::apiError(rc),nullptr,"OK",nullptr,0,0};api->gui->dialog(&w,&prompt);api->gui->readDialog(&w,&prompt);}
+    return Action::Shell;
+}
+bool openMenu(Manager& m,const Pointer& pointer){
+    const auto* widgets=contextMenuApi();if(!menu::valid(widgets))return false;
+    auto& p=m.list;const FileLayout l(*m.window);
+    if(!l.list.contains(pointer.x,pointer.y))return false;
+    const unsigned row=unsigned((pointer.y-l.list.y)/l.rowHeight);
+    const bool hit=p.error==Error::ok && row<p.rows && p.top+row<p.count;
+    if(hit){p.cursor=p.top+row;reportSelection(p);}
+    const auto* e=hit?p.selection():nullptr;
+    Path path;const bool item=e && p.path.child(e->name,path)==Error::ok;
+    if(item && (!m.selection.active || !m.selection.contains(path)))m.selection.reset();
+    if(!hit)m.selection.reset(true);
+    const bool single=selectionCount(m)==1;
+    m.clipboard.target=item?path:Path{};
+    if(hit && p.atDrives()){char name[4];driveName(p.drives[p.cursor].letter,name);Path::parse(name,m.clipboard.target);}
+    const bool writableFolder=!p.atDrives() && p.error==Error::ok && !systemPath(p.path) && !recyclePath(p.path);
+    m.clipboard.refresh(item,item && (!single || FileClipboardUi::canCut(path,*e)),writableFolder);
+    const auto& c=m.clipboard.items();
+    auto copy=c.copy,cut=c.cut,paste=c.paste;
+    if(!m.clipboard.canPaste())paste.flags|=menu::Disabled;
+    menu::Item items[menu::MaxItems]{};unsigned n=0;
+    if(hit){items[n++]=menu::standard(menu::Open,p.atDrives() || single);items[n++]=menu::separator();
+        if(!p.atDrives()){items[n++]=copy;items[n++]=cut;}}
+    items[n++]=paste;items[n++]=m.clipboard.keepBothItem();
+    m.clipboard.appendHistory(items,menu::MaxItems,n,16);
+    if(item){items[n++]=menu::separator();
+        items[n++]=m.clipboard.copyPathItem(single);
+        if(single&&!e->directory&&!file_open::executable(path.name())&&!file_open::extension(path.name(),".LNK")&&!file_open::extension(path.name(),".LIB")&&!file_open::extension(path.name(),".DRV"))items[n++]={MenuOpenWith,menu::Root,0,menu::OpenIcon,"Open with...",nullptr};
+        if(single && desktop::launchable(path))items[n++]={MenuShortcut,menu::Root,0,menu::NoIcon,"Create desktop shortcut",nullptr};
+        const bool can= !systemPath(path) && !recyclePath(path) && !desktop::same(path.text(),desktop::Folder) && !e->readOnly && !e->hidden && !e->system;
+        auto del=menu::standard(menu::Delete,can);del.label="Move to Recycle bin";items[n++]=del;items[n++]=m.clipboard.eraseItem(can);items[n++]=m.clipboard.renameItem(can && single);
+        items[n++]=menu::standard(menu::Properties,single);}
+    if(hit && p.atDrives())items[n++]=menu::standard(menu::Properties);
+    items[n++]=menu::separator();items[n++]={MenuFolder,menu::Root,writableFolder?0u:uint32_t(menu::Disabled),menu::OpenIcon,"New folder",nullptr};
+    items[n++]={MenuRefresh,menu::Root,0,menu::NoIcon,"Refresh",nullptr};items[n++]=m.clipboard.transfersItem();items[n++]=m.clipboard.binItem();items[n++]=m.clipboard.historyItem(false);items[n++]=m.clipboard.historyItem(true);
+    const auto f=m.window->frame;
+    if(!widgets->open(&m.clipboard.popup,{f.x+1,f.y+28,f.w-2,f.h-29},pointer.x,pointer.y,items,n))return false;
+    serial("FILES CONTEXT MENU OPEN\r\n");draw(m);return true;
+}
+#endif
 }
 
 #ifdef OS_USER_DOCUMENT
 #include "document_api.hpp"
 #include "file_dialog_api.hpp"
-static os::app::Action documentMain(
+static __declspec(noinline) os::app::Action managerMain(
 #else
 extern "C" os::app::Action app_main(
 #endif
@@ -596,6 +843,9 @@ const os::app::Services* services,os::app::Session& session) {
         if (!api->gui->open(&native,&session.filesWindow,session.mode,session.prefs.accent,"File manager",480,336))
             return false;
         m.window=&native;
+#ifdef OS_USER_DOCUMENT
+        if(native.managed)drag::acceptFiles();
+#endif
         m.list.rows=FileLayout(native).rows;
         serial(native.cached?"FILES GUI CACHED\r\n":"FILES GUI DIRECT\r\n");
         serial("FILES GUI READY\r\n");
@@ -611,6 +861,9 @@ const os::app::Services* services,os::app::Session& session) {
     refresh(m);
     restore(m,state.selected);
     m.status=session.notice ? session.notice : native.managed ? "Ready    F1 Ring 3 window" : "Ready";
+#ifdef OS_USER_DOCUMENT
+    if(m.window)refreshClipboard(m);
+#endif
     draw(m);
     reportLocation(p);
     serial("READY\r\n");
@@ -631,8 +884,11 @@ const os::app::Services* services,os::app::Session& session) {
         }else line("OPEN WITH ONCE",target.text());
         return true;
     };
+    if(m.window && session.notice && !strcmp(session.notice,TransferNotice)){session.notice=nullptr;const auto rc=openTransferManager();m.status=rc==user::Ok?"File transfers (see taskbar)":user::apiError(rc);draw(m);}
+    if(m.window && session.notice && !strcmp(session.notice,recycle::Notice)){session.notice=nullptr;openRecycleBin();draw(m);}
     if(session.openAssociated){
         session.openAssociated=false;Path target;
+        if(native.managed && file_open::installed(state.selected)==module::Id::Search){const auto rc=search::open(Path{});if(rc==user::Ok)return Action::Shell;m.status=user::apiError(rc);draw(m);}
         const bool executable=file_open::portable(state.selected);
         if(executable)target=state.selected;
         if(native.managed && (executable||associations::resolve(state.selected.name(),target)||chooseUnknown(state.selected,target))){
@@ -650,6 +906,62 @@ const os::app::Services* services,os::app::Session& session) {
         if(k==K_POINTER)clicks.observe(pointer);
         else clicks.reset();
         if (m.window) {
+            bool menuCommand=false;
+#ifdef OS_USER_DOCUMENT
+            if(k==K_DROP){
+                clicks.reset();m.clipboard.popup={};Path target=p.path;const FileLayout l(native);
+                if(l.list.contains(pointer.x,pointer.y)){
+                    const unsigned row=unsigned((pointer.y-l.list.y)/l.rowHeight);
+                    if(row<p.rows && p.top+row<p.count && p.error==Error::ok){
+                        if(p.atDrives()){char name[4];driveName(p.drives[p.top+row].letter,name);Path::parse(name,target);}
+                        else if(p.entries[row].directory)p.path.child(p.entries[row].name,target);
+                    }
+                }
+                if(l.nav(5).contains(pointer.x,pointer.y))Path::parse(desktop::Folder,target);
+                else{unsigned pos=1;uint32_t mask=m.fs.mountedMask();for(unsigned i=0;i<26 && pos<=5;++i)if(mask&(uint32_t(1)<<i)){
+                    if(l.nav(pos++).contains(pointer.x,pointer.y)){char name[4];driveName(char('A'+i),name);Path::parse(name,target);break;}
+                }}
+                const auto rc=m.clipboard.drop(target);m.status=rc==user::Ok?"File drop queued":FileClipboardUi::error(rc);
+                serial(rc==user::Ok?"FILES DROP QUEUED\r\n":"FILES DROP FAILED\r\n");
+                if(rc!=user::Ok)line("DROP ERROR",m.status);draw(m);continue;
+            }
+#endif
+#ifdef OS_USER_DOCUMENT
+            if(const auto* widgets=contextMenuApi();menu::valid(widgets)){
+                const auto e=menu::documentEvent(k,&pointer);
+                const auto result=widgets->step(&m.clipboard.popup,&e);
+                if(result.flags&menu::Chosen){
+                    clicks.reset();draw(m); // remove popup before launching dialogs or applications
+                    if(m.clipboard.historyCommand(result.command)){const auto rc=m.clipboard.clipboardHistory(result.command);m.status=FileClipboardUi::clipboardHistoryMessage(result.command,rc);refreshClipboard(m);draw(m);continue;}
+                    switch(result.command){
+                    case menu::Copy:case menu::Cut:graphicalCopy(m,result.command,m.clipboard.target);draw(m);continue;
+                    case menu::Paste:graphicalPaste(m);draw(m);continue;
+                    case FileClipboardUi::KeepBothCommand:graphicalPaste(m,true);draw(m);continue;
+                    case FileClipboardUi::CopyPathCommand:{const auto rc=m.clipboard.copyPath(m.clipboard.target);m.status=rc==user::Ok?"Path copied":FileClipboardUi::error(rc);refreshClipboard(m);draw(m);continue;}
+                    case MenuOpenWith:{Path target;if(chooseUnknown(m.clipboard.target,target)){const auto rc=executePath(target,m.clipboard.target);m.status=rc==user::Ok?"Opened":user::apiError(rc);}draw(m);continue;}
+                    case FileClipboardUi::TransfersCommand:openTransferManager();draw(m);continue;
+                    case MenuRefresh:refresh(m);refreshClipboard(m);draw(m);continue;
+                    case MenuShortcut:k='l';break;
+                    case MenuFolder:k=K_F7;break;
+                    case menu::Open:k=K_ENTER;break;
+                    case menu::Delete:graphicalDelete(m,m.clipboard.target,false);draw(m);continue;
+                    case FileClipboardUi::EraseCommand:graphicalDelete(m,m.clipboard.target,true);draw(m);continue;
+                    case FileClipboardUi::RenameCommand:graphicalRename(m,m.clipboard.target);draw(m);continue;
+                    case FileClipboardUi::BinCommand:openRecycleBin();draw(m);continue;
+                    case FileClipboardUi::UndoCommand:case FileClipboardUi::RedoCommand:{const bool redo=result.command==FileClipboardUi::RedoCommand;m.status=FileClipboardUi::historyMessage(m.clipboard.history(redo),redo);draw(m);continue;}
+                    case menu::Properties:{bool changed=false;const auto rc=user::showFileProperties(m.clipboard.target,&changed);m.status=rc==user::Ok?(changed?"Shortcut target saved":""):FileClipboardUi::error(rc);if(changed)refresh(m);draw(m);continue;}
+                    default:continue;
+                    }
+                    // Pending click belonged to the menu, not the window frame.
+                    // GUI geometry processing below must not see that click.
+                    pointer={};menuCommand=true;
+                }else if(result.flags&menu::Consumed){
+                    if(result.flags&menu::Redraw)draw(m);continue;
+                }else if(result.flags&menu::Redraw)draw(m);
+                if(k==K_POINTER && (pointer.pressed&2) && !native.capture){clicks.reset();if(openMenu(m,pointer))continue;}
+            }
+            if(!menuCommand && !m.clipboard.popup.depth && (k!=K_POINTER || pointer.pressed))pollClipboard(m);
+#endif
             if(k==K_F1 && native.managed) {
                 if(!api->tasks->startBackground(module::Id::Window)) {
                     m.status="Cannot open Ring 3 window"; draw(m);
@@ -657,10 +969,13 @@ const os::app::Services* services,os::app::Session& session) {
                 continue;
             }
             if(k==K_WINDOW_REFRESH) {
+#ifdef OS_USER_DOCUMENT
+                refreshClipboard(m);
+#endif
                 refresh(m); draw(m); serial("WINDOW Files\r\n"); serial("READY\r\n"); continue;
             }
             if (!native.capture) moving=false;
-            int op=api->gui->input(&native,k,&pointer);
+            int op=menuCommand?GUI_PASS:api->gui->input(&native,k,&pointer);
             if (op==GUI_HANDLED) {
                 if(k==K_POINTER && (pointer.pressed&1))clicks.reset();
                 continue;
@@ -690,6 +1005,9 @@ const os::app::Services* services,os::app::Session& session) {
                 if(!(pointer.pressed&1))continue;
                 FileLayout l(native); int x=pointer.x,y=pointer.y;
                 if(!l.list.contains(x,y))clicks.reset();
+#ifdef OS_USER_DOCUMENT
+                if(l.searchButton().contains(x,y)&&native.managed){const auto rc=search::open(p.path);m.status=rc==user::Ok?"":user::apiError(rc);draw(m);continue;}
+#endif
                 if(l.nav(0).contains(x,y)) {openPath(m,Path{}); m.status=""; draw(m); continue;}
                   else if(l.nav(5).contains(x,y)) k='d';
                   else if(l.nav(6).contains(x,y)) k=K_PAGEUP;
@@ -726,6 +1044,69 @@ const os::app::Services* services,os::app::Session& session) {
                 }
             }else clicks.reset();
         }else clicks.reset();
+#ifdef OS_USER_DOCUMENT
+        if(m.window && !p.atDrives() && p.error==Error::ok){
+            if(k==K_SELECT_ALL){
+                clicks.reset();m.status=m.selection.collect(m.fs,p.path)?"":"Cannot select all (memory or item limit)";
+                reportGroup(m);draw(m);continue;
+            }
+            if(k==K_POINTER){
+                const int row=pointer.row;
+                if(row>=0 && unsigned(row)<p.rows && p.top+unsigned(row)<p.count){
+                    const Path previous=currentPath(p);Path target;
+                    if(p.path.child(p.entries[row].name,target)==Error::ok){
+                        if(native.managed)drag::beginFiles(m.selection,target,pointer);
+                        if(!(pointer.buttons&(PointerCtrl|PointerShift)) && m.selection.active && m.selection.count()>1 && m.selection.contains(target)){
+                            p.cursor=p.top+unsigned(row);draw(m);continue;
+                        }
+                    }
+                    if(p.path.child(p.entries[row].name,target)==Error::ok && (pointer.buttons&(PointerCtrl|PointerShift))){
+                        clicks.reset();
+                        const bool ok=(pointer.buttons&PointerShift)?m.selection.range(m.fs,p.path,target,previous):m.selection.toggle(target,previous);
+                        if(ok)p.cursor=p.top+unsigned(row);
+                        m.status=ok?"":"Cannot extend selection";
+                        reportGroup(m);draw(m);continue;
+                    }
+                    m.selection.reset(); // plain click or double click
+                }else {m.selection.reset(true);m.status="";reportGroup(m);draw(m);continue;}
+            }
+            int move=0;
+            switch(k){case K_SELECT_UP:case K_SELECT_LEFT:move=K_UP;break;
+                case K_SELECT_DOWN:case K_SELECT_RIGHT:move=K_DOWN;break;
+                case K_SELECT_HOME:move=K_HOME;break;case K_SELECT_END:move=K_END;break;}
+            if(move){
+                const Path previous=currentPath(p);
+                const unsigned top=p.top,cursor=p.cursor;
+                ui_navigate(&p,int(p.rows),move,-1);if(p.top!=top)refresh(m);
+                const Path target=currentPath(p);
+                if(!target.drive() || !m.selection.range(m.fs,p.path,target,previous)){
+                    p.cursor=cursor;p.top=top;refresh(m);m.status="Cannot extend selection";
+                }else m.status="";
+                reportGroup(m);draw(m);continue;
+            }
+            if(k==K_UP || k==K_DOWN || k==K_LEFT || k==K_RIGHT || k==K_HOME || k==K_END || k==K_TAB)m.selection.reset();
+            // Do not silently apply a single-item action to one member of a group.
+            if((k==K_ENTER || k==K_F2 || k==K_F3 || k==K_F4 || k=='l' || k=='L') &&
+               m.selection.active && (selectionCount(m)!=1 || !m.selection.contains(currentPath(p)))){
+                m.status="Select one item for this action";draw(m);continue;
+            }
+        }
+        if(m.window && (k==K_DELETE || k==K_DELETE_PERMANENT)){graphicalDelete(m,currentPath(p),k==K_DELETE_PERMANENT);draw(m);continue;}
+        if(m.window && k==K_F2){graphicalRename(m,currentPath(p));draw(m);continue;}
+        if(m.window && (k==K_UNDO || k==K_REDO)){const bool redo=k==K_REDO;m.status=FileClipboardUi::historyMessage(m.clipboard.history(redo),redo);draw(m);continue;}
+        if(m.window && (k=='b' || k=='B')){openRecycleBin();draw(m);continue;}
+        if(m.window && native.managed && (k=='s' || k=='S')){const auto rc=search::open(p.path);m.status=rc==user::Ok?"":user::apiError(rc);draw(m);continue;}
+        if(m.window && (k=='t' || k=='T')){const auto rc=openTransferManager();m.status=rc==user::Ok?"File transfers (see taskbar)":user::apiError(rc);draw(m);continue;}
+        if(m.window && (k==K_F5 || k==K_F6 || k==K_COPY || k==K_CUT || k==K_PASTE)){
+            pollClipboard(m);
+            if(k==K_F5 || k==K_COPY || k==K_CUT){
+                const auto selected=currentPath(p);
+                if(selectionCount(m) && (selected.drive() || m.selection.active))graphicalCopy(m,k==K_CUT?menu::Cut:menu::Copy,selected);else m.status="Select files or folders";
+            }
+            else {refreshClipboard(m);graphicalPaste(m);}
+            draw(m);continue;
+        }
+#endif
         const Entry* file=p.selection();
         const bool openFile=(k==K_ENTER || k==K_F3) && file && !file->directory;
         if (openFile || k==K_F4 || k==K_F8 || k==K_F9 || k==K_ESC) {
@@ -755,7 +1136,27 @@ const os::app::Services* services,os::app::Session& session) {
                 auto id=file_open::installed(path);
                 const bool shortcut=desktop::shortcut(path.name());
                 if(shortcut) {
-                    Path target;const auto rc=desktop::resolveApplication(m.fs,path,target,id);
+                    Path target;auto rc=desktop::readTarget(m.fs,path,target);
+                    if(rc==Error::ok){
+                        Entry linked{};rc=m.fs.stat(target,linked);
+                        if(rc==Error::ok && linked.directory){openPath(m,target);draw(m);continue;}
+                        if(rc==Error::ok && !desktop::launchable(target)){
+                            if(desktop::shortcut(target.name()) || file_open::executable(target.name()))rc=Error::denied;
+#ifdef OS_USER_DOCUMENT
+                            else if(native.managed){
+                                Path application;
+                                if(associations::resolve(target.name(),application) || chooseUnknown(target,application)){
+                                    const auto result=executePath(application,target);
+                                    if(result!=user::Ok)m.status=user::apiError(result);
+                                    else line("SHORTCUT OPEN",target.text());
+                                }
+                                draw(m);continue;
+                            }
+#endif
+                            else rc=Error::denied;
+                        }
+                    }
+                    if(rc==Error::ok)rc=desktop::resolveApplication(m.fs,path,target,id);
                     if(rc!=Error::ok){m.status=m.fs.describe(rc);line("SHORTCUT BLOCKED",path.text());draw(m);continue;}
 #ifdef OS_USER_DOCUMENT
                     if(id==module::Id::External){
@@ -864,5 +1265,15 @@ const os::app::Services* services,os::app::Session& session) {
     }
 }
 #ifdef OS_USER_DOCUMENT
+static os::app::Action documentMain(const os::app::Services* services,os::app::Session& session){
+    if(!os::app::accepts(services) || !services->fs.mountedMask)return os::app::Action::Rejected;
+    api=services;
+    // Do not reserve the large normal Files stack when dispatching a compact
+    // desktop clipboard client. Its directory scan has its own list buffer.
+    if(session.notice && !strcmp(session.notice,os::app::desktop::ContextNotice))return desktopMenu(services,session);
+    if(session.notice && !strcmp(session.notice,os::app::desktop::PropertiesNotice))return desktopProperties(services,session);
+    if(session.notice && (!strcmp(session.notice,os::search::Notice)||!strcmp(session.notice,os::app::registry::StartNotice)))return desktopSearch(services,session);
+    return managerMain(services,session);
+}
 extern "C" void app_main(unsigned) {os::app::runDocument(documentMain);}
 #endif

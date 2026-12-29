@@ -163,7 +163,7 @@ void moduleTests() {
         const char* names[]={"","DRIVERS","LIBS","APPS","SYSTEM","TOOLS","APPS\\SETTINGS"};
         REQUIRE(std::string(spec.path)==std::string("C:\\OS\\")+names[unsigned(folder)]+"\\"+spec.name);
     }
-    REQUIRE(folders[1]==4 && folders[2]==4 && folders[3]==3 && folders[4]==6 && folders[5]==7 && folders[6]==7);
+    REQUIRE(folders[1]==4 && folders[2]==5 && folders[3]==4 && folders[4]==11 && folders[5]==7 && folders[6]==7);
     {
         using namespace os::user;
         PanelRequest q{1,800,600,PIXEL_XRGB8888,0,0,uint32_t(Action::Shell),-1,-1};
@@ -259,6 +259,19 @@ void moduleTests() {
     b.length=1; b.data[0]=0; REQUIRE(!b.valid());
     b.data[0]=char(0xd0); REQUIRE(!b.valid());
     b.length=b.cursor=b.capacity-1; REQUIRE(!b.insert('\n') && b.insert('a') && !b.insert('b'));
+    // Reverse and forward selections are byte ranges on UTF-8/CRLF boundaries.
+    char selected[24]={'a',char(0xd0),char(0x90),'\r','\n','z'};
+    TextBuffer sel{selected,6,6,false,sizeof selected};
+    sel.move(sel.previous(),true);sel.move(sel.previous(),true);
+    REQUIRE(sel.start()==3 && sel.end()==6 && sel.selectionBytes()==3);
+    sel.move(sel.previous(),true);REQUIRE(sel.start()==1 && sel.valid());
+    REQUIRE(!sel.replace("x",sizeof selected) && sel.length==6 && sel.selectionBytes()==5 && !sel.dirty);
+    REQUIRE(sel.replace("\xd0\x91",2) && sel.valid() && sel.length==3 && sel.cursor==3 && !sel.selected());
+    REQUIRE(std::string(sel.data,sel.length)=="a\xd0\x91");
+    sel.selectAll();REQUIRE(sel.insert('x') && sel.length==1 && sel.data[0]=='x');
+    sel.move(0);sel.eraseForward();REQUIRE(!sel.length && !sel.selected());
+    REQUIRE(sel.replace("\rA\n",3));sel.move(1);sel.move(2,true);sel.erase();
+    REQUIRE(sel.length==2 && sel.cursor==2 && sel.next(0)==2 && sel.valid());
     Path p;
     REQUIRE(Path::parse("c:/Os/Apps/FILES.APP",p)==Error::ok && systemPath(p));
     REQUIRE(Path::parse("C:/OS2",p)==Error::ok && !systemPath(p));
@@ -551,6 +564,7 @@ Code load(Files&,Id id) {
     case Id::Tui: return reinterpret_cast<Code>(tui_main);
     case Id::Gdi: return nullptr; // user library is not loaded as a resident module
     case Id::Gui: return nullptr; // user library is not loaded as a resident module
+    case Id::ClipboardLib: return nullptr;
     case Id::Home: return reinterpret_cast<Code>(desktop_main);
     case Id::Manager: return reinterpret_cast<Code>(manager_main);
     case Id::Editor: return reinterpret_cast<Code>(editor_main);

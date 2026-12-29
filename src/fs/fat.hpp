@@ -30,6 +30,7 @@ public:
     Error read(void*, size_t, size_t&) override;
     Error closeRead() override;
     Error createNew(const Path&) override;
+    Error openAppend(const Path&,FileSize) override;
     Error write(const void*, size_t) override;
     Error closeWrite() override;
 };
