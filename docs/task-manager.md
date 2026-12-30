@@ -1,0 +1,15 @@
+# Process monitor (Task Manager)
+
+Open Settings > Tasks (F1) in graphical or text mode. The same monitor model is used by both frontends.
+
+- Applications, System, and All filter the live task list. Diagnostic applications are not launched by the monitor. They remain in C:\OS\TOOLS and can be launched from the text Desktop's F4 tools catalog.
+- Select a process by mouse or Up/Down (Home/End, PgUp/PgDn). Delete or End task requests termination; confirm with Enter or the confirmation button, or cancel with Esc. The monitor itself, resident system components, and the synchronous foreground call chain are protected. Independent user-mode processes and the primary managed GUI client can be terminated.
+- CPU uses elapsed HPET time, sampled at IRQ0, dispatch, suspend and idle transitions. Sub-tick time is accumulated rather than assigning the entire PIT interval to the interrupted process; the public counters retain their 100 Hz units. Overall CPU is elapsed non-idle time, including scheduler overhead. Until an interval has elapsed, CPU is displayed as unavailable.
+- Process RAM is attributable physical memory: private resident pages, writable library data, private page-table overhead, the kernel stack and shared buffers owned by that PID. Shared read-only library code and unowned retained shared buffers are counted only in overall managed RAM, not repeatedly in each process row. Global compositor/service allocations and other kernel overhead are also visible in the physical managed allocation pool (not installed RAM and not the sum of rows).
+- A monitored input wait is woken by the scheduler once per second. F5 refreshes immediately; sampling does not use a polling loop. Closing/leaving Tasks disables periodic wakeups.
+- TaskList provides cumulative counters and the optional TaskSummary. ABI 22 adds TaskMonitor and TaskTerminate, restricted to Settings. The kernel validates the PID and schedules cancellation outside service and filesystem transactions. A task holding the storage transaction retains its stack until the transaction returns. The monitor reports Waiting storage, Waiting disk, and Ending as appropriate. Reaping releases windows, shared memory, IPC, synchronization resources, libraries, address space and task-owned allocations; app waiters receive an interrupted/terminated exit result.
+- The x86 resident image reservation is 144 KiB (0x10000–0x33FFF), with VGA.DRV at 0x34000. Boot loader, module packer and system verifier agree on the new bounds.
+
+Host checks exercise snapshot deltas, filtering, stable PID selection, confirmation, and column layout. QEMU tests start diagnostics from TOOLS and exercise the live refresh and window termination path.
+
+Release verification: build/system-40e0975e04a7; 22/22 x64 and 22/22 Win32 tests, complete QEMU acceptance PASS (41 task/VM lifecycle checks). Live CPU was 100% with CPU.APP; closing a GUI Files process reduced managed used RAM from 3128 KiB to 1764 KiB and removed its taskbar button. No leaked tasks, VMM directories or managed allocation blocks at shutdown. Screenshots: build/task-manager-evidence.
