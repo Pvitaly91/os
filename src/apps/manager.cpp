@@ -6,6 +6,7 @@
 #include "apps/double_click.hpp"
 #include "apps/scroll_api.hpp"
 #include "apps/file_icons.hpp"
+#include "apps/ui_theme.hpp"
 #include "core/api_error.hpp"
 #include <string.h>
 #ifdef OS_USER_DOCUMENT
@@ -227,8 +228,8 @@ struct FileLayout {
         const auto r=frame;
         toolbar={r.x+9,r.y+35,r.w-18,25};
         location={r.x+9,r.y+67,r.w-18,23};
-        sidebar={r.x+9,r.y+97,110,r.h-139};
-        header={r.x+125,r.y+97,r.w-148,22};
+        sidebar={r.x+9,r.y+97,124,r.h-139};
+        header={r.x+139,r.y+97,r.w-162,22};
         rows=unsigned((r.h-151)/22);
         if (rows>Rows) rows=Rows;
         if(!rows)rows=1;
@@ -238,7 +239,7 @@ struct FileLayout {
         status={r.x+9,r.y+r.h-30,r.w-18,22};
     }
     Rect tool(int i) const { int step=toolbar.w/7; return {toolbar.x+i*step,toolbar.y,step-4,toolbar.h}; }
-    Rect searchButton() const {return {location.x+location.w-98,location.y,98,location.h};}
+    Rect searchButton() const {return {location.x+location.w-108,location.y,108,location.h};}
     Rect scrollTrack()const{return {list.x+list.w,list.y,14,list.h};} Rect row(unsigned i) const {return {list.x,list.y+int(i)*rowHeight,list.w,rowHeight};}
     Rect nav(unsigned i) const {return {sidebar.x+5,sidebar.y+28+int(i)*navStep,sidebar.w-10,navStep-3};}
 };
@@ -250,7 +251,7 @@ void decimal(char (&s)[21],FileSize n) {
 void itemIcon(const OsGdi& d,int x,int y,FileIcon kind,bool link=false) {icons::drawFileIcon(d.fill,x,y,kind,22,link);}
 void drawGraphic(Manager& m) {
     const auto& d=*api->gdi; const auto& p=m.list; const auto& w=*m.window;
-    FileLayout l(w); const unsigned ink=0x253b50,muted=0x546a7d;
+    FileLayout l(w); const unsigned ink=theme::TextPrimary,muted=theme::TextMuted;
     api->gui->begin(m.window);
     const char* actions[]={"Up","Open","View","Edit","Copy","Paste","New folder"};
     const Entry* e=p.selection();
@@ -269,46 +270,65 @@ void drawGraphic(Manager& m) {
         available[4]=n!=0;
     }
 #endif
+    // Toolbar strip background & subtle bottom rule.
+    theme::gradientV(d.fill,w.frame.x+1,w.frame.y+28,w.frame.w-2,36,theme::PanelBg,theme::HeaderBg);
+    theme::hline(d.fill,w.frame.x+1,w.frame.y+64,w.frame.w-2,theme::HeaderLine);
     for(int i=0;i<7;++i) api->gui->button(l.tool(i),i==3 && app?"Link+":i==6 && l.tool(i).w<110?"Folder+":actions[i],available[i]);
-    d.paint(l.location,0xffffff);
+    d.paint(l.location,theme::InputBg);
+    theme::outline(d.fill,l.location.x,l.location.y,l.location.w,l.location.h,theme::BorderSoft);
     d.caption(l.location.x+6,l.location.y+4,48,muted,"Path:");
  #ifdef OS_USER_DOCUMENT
-    d.label(l.location.x+56,l.location.y+4,l.location.w-164,ink,p.atDrives()?"Drives":p.path.text());
+    d.label(l.location.x+56,l.location.y+4,l.location.w-174,ink,p.atDrives()?"Drives":p.path.text());
     api->gui->button(l.searchButton(),"Search S",w.managed);
  #else
     d.label(l.location.x+56,l.location.y+4,l.location.w-62,ink,p.atDrives()?"Drives":p.path.text());
  #endif
-    d.paint(l.sidebar,0xe3ebf2);
+    d.paint(l.sidebar,theme::SidebarBg);
+    theme::outline(d.fill,l.sidebar.x,l.sidebar.y,l.sidebar.w,l.sidebar.h,theme::SidebarEdge);
     d.text(l.sidebar.x+8,l.sidebar.y+9,muted,"Locations");
-    api->gui->button(l.nav(0),"All drives",1);
+    theme::buttonBox(d.fill,l.nav(0).x,l.nav(0).y,l.nav(0).w,l.nav(0).h,true,p.atDrives());
+    d.label(l.nav(0).x+6,l.nav(0).y+(l.nav(0).h-GUI_FONT_H)/2,l.nav(0).w-12,p.atDrives()?theme::TextPrimary:theme::TextMuted,"All drives");
     unsigned pos=1; uint32_t mask=m.fs.mountedMask();
     for(unsigned i=0;i<26 && pos<=4;++i) if(mask&(uint32_t(1)<<i)) {
         char name[4]; driveName(char('A'+i),name); name[2]=0;
-        Rect q=l.nav(pos++); api->gui->button(q,name,p.path.drive()!=char('A'+i));
-        if(i==2) d.text(q.x+30,q.y+(q.h-GUI_FONT_H)/2,muted,"System");
-        else if(p.removableMask&(1u<<i)) d.text(q.x+30,q.y+(q.h-GUI_FONT_H)/2,muted,"USB");
+        Rect q=l.nav(pos++);
+        const bool isCurrent=p.path.drive()==char('A'+i);
+        if(isCurrent){
+            theme::gradientV(d.fill,q.x,q.y,q.w,q.h,theme::SelectedNavHi,theme::SelectedNavBg);
+            theme::outline(d.fill,q.x,q.y,q.w,q.h,theme::SelectedNavBorder);
+        }else{
+            theme::buttonBox(d.fill,q.x,q.y,q.w,q.h,true,false);
+        }
+        const unsigned tcol=isCurrent?theme::SelectedText:theme::TextPrimary;
+        const unsigned mcol=isCurrent?0xdff2f8:muted;
+        d.label(q.x+6,q.y+(q.h-GUI_FONT_H)/2,24,tcol,name);
+        if(i==2) d.text(q.x+30,q.y+(q.h-GUI_FONT_H)/2,mcol,"System");
+        else if(p.removableMask&(1u<<i)) d.text(q.x+30,q.y+(q.h-GUI_FONT_H)/2,mcol,"USB");
     }
     api->gui->button(l.nav(5),"Desktop",1);
     api->gui->button(l.nav(6),"Prev page",p.top!=0);
     api->gui->button(l.nav(7),"Next page",p.top+p.rows<p.count);
-    d.paint(l.header,0xcbd9e6); d.paint(l.list,0xffffff);
+    theme::gradientV(d.fill,l.header.x,l.header.y,l.header.w,l.header.h,theme::PanelBg,theme::HeaderBg);
+    theme::outline(d.fill,l.header.x,l.header.y,l.header.w,l.header.h,theme::HeaderLine);
+    d.paint(l.list,theme::ListBg);
+    theme::outline(d.fill,l.list.x,l.list.y,l.list.w,l.list.h,theme::HeaderLine);
     int x=l.list.x, end=x+l.list.w;
     int sizeX=end-188,attrX=end-42;
     int fsX=x+112,totalX=end-180,freeX=end-86;
-    d.text(x+7,l.header.y+4,ink,p.atDrives()?"Drive":"Name");
+    d.text(x+7,l.header.y+4,muted,p.atDrives()?"Drive":"Name");
     if(p.atDrives()) {
-        d.text(fsX,l.header.y+4,ink,"Type");
-        d.text(totalX,l.header.y+4,ink,"Total MiB"); d.text(freeX,l.header.y+4,ink,"Free MiB");
-    } else { d.text(sizeX,l.header.y+4,ink,"Size (bytes)"); d.text(attrX,l.header.y+4,ink,"Attr"); }
-    if(p.error!=Error::ok) d.caption(x+8,l.list.y+8,l.list.w-16,0xa03540,m.fs.describe(p.error));
+        d.text(fsX,l.header.y+4,muted,"Type");
+        d.text(totalX,l.header.y+4,muted,"Total MiB"); d.text(freeX,l.header.y+4,muted,"Free MiB");
+    } else { d.text(sizeX,l.header.y+4,muted,"Size (bytes)"); d.text(attrX,l.header.y+4,muted,"Attr"); }
+    if(p.error!=Error::ok) d.caption(x+8,l.list.y+8,l.list.w-16,theme::PillErrText,m.fs.describe(p.error));
     else if(!p.count) d.text(x+8,l.list.y+8,muted,"No items");
     else for(unsigned i=0;i<p.rows && p.top+i<p.count;++i) {
         Rect r=l.row(i); unsigned idx=p.top+i; bool selected=idx==p.cursor;
 #ifdef OS_USER_DOCUMENT
         if(!p.atDrives() && m.selection.active){Path path;selected=p.path.child(p.entries[i].name,path)==Error::ok && m.selection.contains(path);}
 #endif
-        d.paint(r,selected?0xc1e1f2:i%2?0xf1f5f8:0xffffff);
-        if(selected) d.fill(r.x,r.y,3,r.h,0x327da7);
+        d.paint(r,selected?theme::SelectedRowBg:i%2?theme::RowOdd:theme::RowEven);
+        if(selected) d.fill(r.x,r.y,3,r.h,theme::SelectedRowBar);
         int y=r.y+(r.h-GUI_FONT_H)/2, iy=r.y+(r.h-22)/2;
         char n[21];
         if(p.atDrives()) {
@@ -316,8 +336,24 @@ void drawGraphic(Manager& m) {
             itemIcon(d,x+7,iy,(p.removableMask&(1u<<(drive.letter-'A')))?FileIcon::UsbDrive:FileIcon::Drive); d.text(x+34,y,ink,name);
             if(drive.error==Error::ok) {
                 d.text(fsX,y,ink,drive.space.type);
-                decimal(n,drive.space.capacity>>20); d.caption(totalX,y,90,ink,n);
-                decimal(n,drive.space.free>>20); d.caption(freeX,y,82,ink,n);
+                const FileSize capMiB=drive.space.capacity>>20,freeMiB=drive.space.free>>20;
+                decimal(n,capMiB); d.caption(totalX,y,40,ink,n);
+                decimal(n,freeMiB); d.caption(freeX,y,40,ink,n);
+                // Inline teal capacity bars matching the design mockup.
+                const int barW=38,barY=r.y+(r.h-6)/2;
+                if(drive.space.capacity>0 && freeX-totalX>78){
+                    const uint32_t cap32=capMiB?uint32_t(capMiB):1u;
+                    const uint32_t free32=freeMiB<=cap32?uint32_t(freeMiB):cap32;
+                    const uint32_t used32=cap32-free32;
+                    unsigned usedPx=ScrollBar::scale(used32,unsigned(barW-2),cap32);
+                    if(used32>0 && usedPx<2)usedPx=2;
+                    theme::capacityBar(d.fill,totalX+40,barY,barW,6,usedPx);
+                    if(end-(freeX+40)>=barW+4){
+                        unsigned freePx=ScrollBar::scale(free32,unsigned(barW-2),cap32);
+                        if(free32>0 && freePx<2)freePx=2;
+                        theme::capacityBar(d.fill,freeX+40,barY,barW,6,freePx);
+                    }
+                }
             } else d.caption(fsX,y,end-fsX-4,ink,m.fs.describe(drive.error));
         } else {
             const auto& entry=p.entries[i]; itemIcon(d,x+7,iy,p.icons[i],icons::isShortcut(entry));
@@ -329,7 +365,9 @@ void drawGraphic(Manager& m) {
     }
     char count[21]; decimal(count,p.count); d.text(l.sidebar.x+8,l.sidebar.y+l.sidebar.h-15,muted,count);
     d.text(l.sidebar.x+58,l.sidebar.y+l.sidebar.h-15,muted,p.count==1?"item":"items");
-    ScrollBar{}.draw(d,l.scrollTrack(),p.count,p.rows,p.top);d.paint(l.status,0xe3ebf2);
+    ScrollBar{}.draw(d,l.scrollTrack(),p.count,p.rows,p.top);
+    d.paint(l.status,theme::PanelBg);
+    theme::outline(d.fill,l.status.x,l.status.y,l.status.w,l.status.h,theme::HeaderLine);
 #ifdef OS_USER_DOCUMENT
     if(!*m.status && m.selection.active && !p.atDrives()){
         char n[21];decimal(n,selectionCount(m));d.text(l.status.x+6,l.status.y+4,ink,n);

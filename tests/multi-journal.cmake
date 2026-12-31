@@ -1,0 +1,21 @@
+# Each case gets an independent temporary FAT32/exFAT image pair.
+foreach(drive C D)
+  foreach(phase 0 1 2 3 4 5 6 7 8 9 97 98 99)
+    string(RANDOM LENGTH 20 ALPHABET 0123456789abcdef suffix)
+    set(leaf "multi_journal_${suffix}")
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/${leaf}")
+    execute_process(COMMAND "${MAKER}" pair "${leaf}" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${CHECK}" multi-journal "${drive}" "${phase}" write
+      WORKING_DIRECTORY "${dir}" RESULT_VARIABLE result)
+    if(phase LESS 97)
+      if(NOT result EQUAL 77)
+        message(FATAL_ERROR "Expected abrupt exit 77, got ${result}: ${dir}")
+      endif()
+      execute_process(COMMAND "${CHECK}" multi-journal "${drive}" "${phase}" verify
+        WORKING_DIRECTORY "${dir}" COMMAND_ERROR_IS_FATAL ANY)
+    elseif(NOT result EQUAL 0)
+      message(FATAL_ERROR "Concurrent transaction failed: ${dir}")
+    endif()
+    file(REMOVE_RECURSE "${dir}")
+  endforeach()
+endforeach()

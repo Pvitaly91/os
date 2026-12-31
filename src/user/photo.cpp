@@ -1,4 +1,5 @@
 #include "apps/user_libraries.hpp"
+#include "apps/system_memory.hpp"
 #include "apps/file_dialog_api.hpp"
 #include "apps/file_open.hpp"
 #include "apps/context_menu_api.hpp"
@@ -9,7 +10,10 @@ namespace {
 using namespace os;
 using namespace os::user;
 using namespace os::photo;
-const Heap heap{allocate,release};
+SystemMemoryAdapter systemMemory{};
+void* photoAllocate(uint32_t bytes){return systemMemory.allocate(bytes);}
+int photoRelease(void* p){return systemMemory.release(p);}
+const Heap heap{photoAllocate,photoRelease};
 void copyText(char* out,const char* in,unsigned cap){unsigned i=0;while(i+1<cap && in[i]){out[i]=in[i];++i;}out[i]=0;}
 void number(char*& p,unsigned v){char b[12];unsigned n=0;do{b[n++]=char('0'+v%10);v/=10;}while(v);while(n)*p++=b[--n];*p=0;}
 struct Viewer {
@@ -41,14 +45,14 @@ struct Viewer {
         if(invoke(Call::FileStat,address(&st))!=Ok || (f.flags&Directory)){status="File not found";return false;}
         if(f.size<2 || f.size>MaxFile){status="File exceeds limit or is empty";return false;}
         const unsigned bytes=unsigned(f.size);
-        auto* data=static_cast<uint8_t*>(allocate(bytes));if(!data){status="Not enough memory";return false;}
+        auto* data=static_cast<uint8_t*>(photoAllocate(bytes));if(!data){status="Not enough memory";return false;}
         bool ok=true;unsigned pos=0;
         while(pos<bytes){
             const unsigned count=bytes-pos>MaxTransfer?MaxTransfer:bytes-pos;
             uint32_t got=0;const ReadRequest r{address(path.text()),address(data+pos),count,address(&got),pos,0};
             if(invoke(Call::FileRead,address(&r))!=Ok || got!=count){ok=false;break;}pos+=got;
         }
-        Image next{};if(ok)ok=decode(data,bytes,heap,next);release(data);
+        Image next{};if(ok)ok=decode(data,bytes,heap,next);photoRelease(data);
         if(!ok){status="Unsupported or damaged image (BMP / PNG / JPEG)";log("PHOTO DECODE REJECTED\r\n");return false;}
         discard(heap,image);image=next;file=path;status=nullptr;panX=panY=0;
         log("PHOTO OPEN ");log(path.text());log("\r\n");return true;
@@ -138,19 +142,19 @@ struct Viewer {
         // Encode the displayed original pixels, not the desktop or scaled view.
         const uint32_t row=(image.width*3+3)&~3u;
         if(!row||image.height>(clipboard::MaxBytes-54)/row){status="Image exceeds clipboard capacity (1 MiB)";return;}
-        const uint32_t bytes=54+row*image.height;auto* data=static_cast<uint8_t*>(allocate(bytes));if(!data){status="Not enough memory";return;}
+        const uint32_t bytes=54+row*image.height;auto* data=static_cast<uint8_t*>(photoAllocate(bytes));if(!data){status="Not enough memory";return;}
         memset(data,0,bytes);auto put=[&](unsigned pos,uint32_t v){for(unsigned j=0;j<4;++j)data[pos+j]=uint8_t(v>>(8*j));};
         data[0]='B';data[1]='M';put(2,bytes);put(10,54);put(14,40);put(18,image.width);put(22,image.height);data[26]=1;data[28]=24;put(34,row*image.height);
         for(unsigned y=0;y<image.height;++y){auto* dest=data+54+(image.height-1-y)*row;const auto* src=image.pixels+y*image.width;for(unsigned x=0;x<image.width;++x){const uint32_t v=src[x];*dest++=uint8_t(v);*dest++=uint8_t(v>>8);*dest++=uint8_t(v>>16);}}
-        const auto rc=clipboardApi.setData(clipboard::Bmp,data,bytes,nullptr,nullptr);release(data);
+        const auto rc=clipboardApi.setData(clipboard::Bmp,data,bytes,nullptr,nullptr);photoRelease(data);
         status=rc==Ok?"Image copied":"Cannot copy image";if(rc==Ok)log("PHOTO IMAGE COPY PASS\r\n");
     }
     void pasteImage(const clipboard::Snapshot* expected=nullptr){
         clipboard::Snapshot snap{};if(!clipboardReady()){status="Clipboard unavailable";return;}
         if(expected)snap=*expected;else if(clipboardApi.query(&snap)!=Ok){status="Cannot read clipboard";return;}
         if(!imageFormat(snap.info.format)||!snap.info.bytes){status="Clipboard does not contain an image";return;}
-        auto* data=static_cast<uint8_t*>(allocate(snap.info.bytes));if(!data){status="Not enough memory";return;}
-        const auto rc=clipboardApi.readData(&snap,data,snap.info.bytes,nullptr);Image next{};const bool ok=rc==Ok&&decode(data,snap.info.bytes,heap,next);release(data);
+        auto* data=static_cast<uint8_t*>(photoAllocate(snap.info.bytes));if(!data){status="Not enough memory";return;}
+        const auto rc=clipboardApi.readData(&snap,data,snap.info.bytes,nullptr);Image next{};const bool ok=rc==Ok&&decode(data,snap.info.bytes,heap,next);photoRelease(data);
         if(!ok){status=rc==clipboard::Stale?"Clipboard changed":"Cannot decode clipboard image";return;}
         discard(heap,image);image=next;file={};panX=panY=0;status="Image pasted";log("PHOTO IMAGE PASTE PASS\r\n");
     }

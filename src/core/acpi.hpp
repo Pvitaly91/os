@@ -1,11 +1,13 @@
 #pragma once
 #include "core/power.hpp"
+#include "core/apic_topology.hpp"
 
 namespace os::acpi {
 struct Reader { const uint8_t* (*map)(uint32_t,uint32_t); };
 struct Register { uint32_t address=0; uint8_t space=0,bytes=0; explicit operator bool() const{return address&&bytes;} };
 struct Config {
     power::Status status{};
+    apic::Topology interrupts{};
     Register pm1a{},pm1b{},reset{},sleepControl{},sleepStatus{};
     uint32_t hpetAddress=0,smi=0;uint8_t enable=0,resetValue=0,s5a=0,s5b=0;
     bool hasS5=false,legacyReset=true;
@@ -123,10 +125,12 @@ inline Config discover(Reader r,uint32_t ebda,uint32_t suppliedRsdp=0){
     if(!root)root=table(r,le(p+16,4),"RSDT");
     if(!root||(le(root+4,4)-36)%stride)return c;
     c.status.flags|=power::RootTable;
-    const uint8_t* f=nullptr;const uint32_t n=le(root+4,4);bool hpetConflict=false;
+    const uint8_t* f=nullptr;const uint32_t n=le(root+4,4);bool hpetConflict=false,madtSeen=false,madtConflict=false;
     for(uint32_t i=36;i<n;i+=stride){
         if(stride==8&&le(root+i+4,4))continue;
         auto t=table(r,le(root+i,4),"FACP");if(t){if(f&&f!=t)return c;f=t;}
+        auto madt=table(r,le(root+i,4),"APIC");
+        if(madt){if(madtSeen)madtConflict=true;else{madtSeen=true;apic::parse(madt,le(madt+4,4),c.interrupts);}}
         auto h=table(r,le(root+i,4),"HPET");
         if(h&&le(h+4,4)>=56&&h[40]==0&&(h[41]==0||h[41]==64)&&h[42]==0&&!le(h+48,4)){
             const auto address=le(h+44,4);
@@ -137,6 +141,7 @@ inline Config discover(Reader r,uint32_t ebda,uint32_t suppliedRsdp=0){
         }
     }
     if(hpetConflict)c.hpetAddress=0;
+    if(madtConflict)c.interrupts={};
     if(!f||le(f+4,4)<116)return c;
     const uint32_t fl=le(f+112,4),len=le(f+4,4);
     c.status.flags|=power::FixedTable;

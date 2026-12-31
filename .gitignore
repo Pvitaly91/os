@@ -1,0 +1,25 @@
+/build*/
+/out/
+/.tools/
+/.vs/
+/work/
+*.img
+*.iso
+*.user
+# Raw VM/test evidence is retained locally; publish compact Stage 7 summaries.
+/docs/evidence/*
+!/docs/evidence/stage7-b1b192374eb5/
+/docs/evidence/stage7-b1b192374eb5/*
+!/docs/evidence/stage7-b1b192374eb5/artifacts.sha256
+!/docs/evidence/stage7-b1b192374eb5/complete-suite.csv
+!/docs/evidence/stage7-b1b192374eb5/benchmark-comparison.csv
+!/docs/evidence/stage7-b1b192374eb5/memory-teardown.csv
+!/docs/evidence/stage7-b1b192374eb5/completed-soak-soak-cycles.csv
+!/docs/evidence/stage7-b1b192374eb5/completed-soak-regressions.json
+!/docs/evidence/stage7-b1b192374eb5/completed-soak-result.txt
+
+!/docs/evidence/clipboard-final-c71ceb9403b9/
+/docs/evidence/clipboard-final-c71ceb9403b9/*
+!/docs/evidence/clipboard-final-c71ceb9403b9/artifacts.sha256
+!/docs/evidence/clipboard-final-c71ceb9403b9/host-tests.csv
+!/docs/evidence/clipboard-final-c71ceb9403b9/qemu-groups.csv

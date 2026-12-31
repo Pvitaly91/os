@@ -5,9 +5,12 @@
 #endif
 
 namespace os::app::desktop {
-// A small procedural wallpaper. Only fill() is needed, even on indexed VGA.
-// No screen-sized intermediate allocation or per-frame background work.
+// Procedural twilight lake & pine silhouette wallpaper matching the dusk theme.
+// Only fill() is needed, even on indexed VGA; zero intermediate allocations.
 inline unsigned blend(unsigned a,unsigned b,int t,int length) {
+    if(length<=0)return a;
+    if(t<=0)return a;
+    if(t>=length)return b;
     unsigned result=0;
     for (int shift=0;shift<=16;shift+=8) {
         int first=(a>>shift)&255, last=(b>>shift)&255;
@@ -25,90 +28,144 @@ inline unsigned noise(unsigned n) {
 template<class Painter>
 inline void wallpaper(const Painter& d,const Layout& l) {
     auto fill=d.fill;
-    const int w=l.width,h=l.barY,shore=h*63/100,light=w*68/100,r=h/14;
-    const int sky=h*36/100;
-    for (int y=0;y<shore;++y)
-        fill(0,y,w,1,y<sky ? blend(0x0c1b3d,0x686997,y,sky) :
-                             blend(0x686997,0xffb08a,y-sky,shore-sky));
-    for (int i=1;i<w/6;++i) {
-        unsigned seed=noise(i);
-        int x=seed%w,y=(seed>>16)%(sky*4/5);
-        fill(x,y,1,1,blend(0xf5f5ff,0x5a6499,i%8,8));
-        if (i%27==0) {
-            fill(x-1,y,3,1,0xb6c3ea);
-            fill(x,y-2,1,5,0xb6c3ea);
+    const int w=l.width,h=l.barY;
+    const int shore=h*62/100;
+    const int midSky=h*27/100;
+    const int lowSky=h*47/100;
+    const int glowX=w*56/100;
+
+    // 1. Seamless multi-stop dusk sky: deep slate indigo -> lavender -> dusty rose -> peach glow
+    for (int y=0;y<shore;++y) {
+        unsigned c;
+        if (y<midSky) c=blend(0x1a2240,0x43446c,y,midSky);
+        else if (y<lowSky) c=blend(0x43446c,0x91718e,y-midSky,lowSky-midSky);
+        else c=blend(0x91718e,0xe8ab9a,y-lowSky,shore-lowSky);
+        fill(0,y,w,1,c);
+    }
+
+    // 2. Soft feathered horizon afterglow (10 concentric bands -> no hard triangle seam)
+    const int glowTop=midSky+h/14;
+    const int glowH=shore-glowTop;
+    for (int y=glowTop;y<shore;++y) {
+        if (y<0) continue;
+        const int t=y-glowTop;
+        const unsigned base=y<lowSky ? blend(0x43446c,0x91718e,y-midSky,lowSky-midSky)
+                                     : blend(0x91718e,0xe8ab9a,y-lowSky,shore-lowSky);
+        const unsigned peak=blend(base,0xf5c8a4,t,glowH>0?glowH*2:1);
+        const int maxHalf=w*48/100;
+        for (int b=1;b<=8;++b) {
+            const int half=maxHalf*(9-b)/8;
+            fill(glowX-half,y,half*2,1,blend(base,peak,b,8));
         }
     }
-    int span=0;
-    for (int j=-r;j<=r;++j) {
-        while ((span+1)*(span+1)+j*j<=r*r) ++span;
-        while (span*span+j*j>r*r) --span;
-        fill(light-span,h*43/100+j,span*2+1,1,blend(0xfff7d2,0xffcb97,j+r,2*r));
+
+    // 3. Crisp stars in the upper twilight sky
+    for (int i=1;i<w/5;++i) {
+        unsigned seed=noise(i*17+3);
+        int x=int(seed%unsigned(w));
+        int y=int((seed>>16)%unsigned(midSky>1?midSky:1));
+        unsigned star=blend(0xf4f7ff,0x6e78a6,i%7,7);
+        fill(x,y,1,1,star);
+        if (i%29==0 && !l.compact) {
+            fill(x-1,y,3,1,0xb9c6e6);
+            fill(x,y-1,1,3,0xb9c6e6);
+        }
     }
-    for (int i=0;i<18;++i) {
-        unsigned seed=noise(812+i);
-        int y=sky+int(seed%unsigned(shore-sky));
-        int tip=(seed>>12)%w,length=w/30+int(seed%unsigned(w/6));
-        if (tip<=light+r && tip+length>=light-r && y<h/2) continue;
-        fill(tip,y,length,1,
-             blend(0x9883aa,0xffc89b,y-sky,shore-sky));
+
+    // 4. Subtle pastel cloud wisps near the lower sky
+    for (int i=0;i<22;++i) {
+        unsigned seed=noise(911+i*31);
+        int y=midSky+int(seed%unsigned(shore-midSky>1?shore-midSky:1));
+        int length=w/16+int((seed>>8)%unsigned(w/6>1?w/6:1));
+        int x=int((seed>>16)%unsigned(w))-length/3;
+        unsigned base=y<lowSky ? blend(0x43446c,0x91718e,y-midSky,lowSky-midSky)
+                               : blend(0x91718e,0xe8ab9a,y-lowSky,shore-lowSky);
+        unsigned c=blend(base,0xf3c9ad,2,5);
+        fill(x,y,length,1,c);
+        if (!l.compact) fill(x+length/5,y+1,length*3/5,1,blend(base,c,1,2));
     }
-    // Ridgelines across the lake, in thousandths of the usable screen height.
+
+    // 5. Distant hazy mountain/ridge lines across the horizon
     #ifdef OS_KERNEL_GUI
     __declspec(allocate(".data"))
     #endif
     static const uint8_t ridge[][21]={
-        {120,188,150,97,180,161,102,34,126,155,217,165,201,230,239,190,149,177,95,61,130},
-        {124,68,42,124,165,130,175,154,133,171,200,222,195,236,211,203,164,144,155,105,88},
-        {45,100,120,139,120,174,160,172,203,181,194,209,216,212,206,187,174,161,133,92,80}
+        {125,162,140,110,152,144,104,78,96,124,158,136,142,166,184,152,128,144,114,90,126},
+        {90,68,54,84,110,96,118,104,88,112,134,148,132,156,140,130,108,100,104,76,66},
+        {34,62,74,86,68,98,92,86,112,98,108,120,116,124,112,100,88,80,66,50,42}
     };
-    static const unsigned colors[]={0x956e89,0x5b527b,0x373f69};
+    static const unsigned ridgeColors[]={0x6b567a,0x454167,0x293052};
     for (int x=0;x<w;++x) {
         int u=x*20/w,v=x*20%w;
         int bottom=shore;
         for (int layer=2;layer>=0;--layer) {
             const auto* a=ridge[layer]+u;
-            int height=300+layer*50+a[0]+(a[1]-a[0])*v/w;
-            int stone=int(noise(x/3+117*layer)%7)-3;
-            int y=(height+stone+int(noise(x/9+47*layer)%13)-6)*h/1000;
+            int height=390+layer*48+a[0]+(a[1]-a[0])*v/w;
+            int bump=int(noise(unsigned(x/4+117*layer))%7)-3;
+            int y=(height+bump)*h/1000;
             if (y<bottom) {
-                fill(x,y,1,bottom-y,colors[layer]);
+                fill(x,y,1,bottom-y,ridgeColors[layer]);
                 bottom=y;
             }
         }
     }
+
+    // 6. Mirror lake with smooth feathered central peach reflection & horizontal ripples
+    const int depth=h-shore;
     for (int y=shore;y<h;++y) {
-        int depth=h-shore,t=y-shore;
-        unsigned water=t<=depth*3/4 ? blend(0xc18291,0x162e55,t,depth*3/4) :
-                                        blend(0x162e55,0x0a1b37,t-depth*3/4,depth-depth*3/4);
-        fill(0,y,w,1,water);
-        unsigned seed=noise(y);
-        for (int j=0;j<4;++j) {
-            seed=noise(seed);
-            fill(seed%w,y,1+int((seed>>16)%(w/12)),1,blend(water,0xa1a7cf,1,5));
+        int t=y-shore;
+        unsigned edge=t<depth/2 ? blend(0x4b426b,0x283156,t,depth/2)
+                                : blend(0x283156,0x141d38,t-depth/2,depth-depth/2);
+        unsigned center=t<depth*2/3 ? blend(0xf0b89d,0xad748d,t,depth*2/3)
+                                    : blend(0xad748d,0x3f3e66,t-depth*2/3,depth-depth*2/3);
+        fill(0,y,w,1,edge);
+        // 12 soft feathered reflection bands -> smooth natural glow across the water
+        int maxSpan=w*52/100-t*w*10/100/(depth>0?depth:1);
+        if (maxSpan<w/4) maxSpan=w/4;
+        for (int band=1;band<=12;++band) {
+            int half=maxSpan*(13-band)/12;
+            fill(glowX-half,y,half*2,1,blend(edge,center,band,12));
         }
-        if (seed%5 && t<depth*4/5) {
-            int half=r*(depth-t)/depth;
-            int offset=int(seed%(2*r))-r;
-            fill(light+offset-half,y,half*2,1,blend(0xffdc9a,water,t,depth*4/5));
+        // Subtle horizontal lake ripples
+        unsigned seed=noise(unsigned(y*13+7));
+        const int ripples=l.compact?3:5;
+        for (int j=0;j<ripples;++j) {
+            seed=noise(seed);
+            int rx=int(seed%unsigned(w));
+            int rw=w/35+int((seed>>16)%unsigned(w/12>1?w/12:1));
+            int dist=rx+rw/2-glowX;if(dist<0)dist=-dist;
+            unsigned base=dist<maxSpan/3 ? center : dist<maxSpan ? blend(edge,center,1,2) : edge;
+            unsigned rip=(j&1)?blend(base,0xf8d8be,1,3):blend(base,0x1d2544,1,3);
+            fill(rx,y,rw,1,rip);
         }
     }
-    // Near slopes and a fringe of spruce trees.
+
+    // 7. Continuous shore silhouettes smoothly sloping off the bottom edge (no vertical cliff!)
     for (int side=0;side<2;++side) {
-        int reach=side ? w*32/100 : w*57/100;
+        const int reach=side ? w*42/100 : w*46/100;
         for (int x=0;x<reach;++x) {
-            int dx=side ? w-1-x : x;
-            int t=x*1000/reach;
-            int slope=(side ? 540 : 586)+t/3+t*t/7000;
+            const int dx=side ? w-1-x : x;
+            const int t=x*1000/(reach>0?reach:1);
+            // Smooth curve from ~0.58*h at the screen edge down to 1.04*h at reach.
+            const int slope=(side ? 595 : 575)+t*45/100+t*t/45000;
             int y=h*slope/1000;
-            y-=int(noise(x/7)%unsigned(h/60));
-            fill(dx,y,1,h-y,0x0b1b35);
-            if (x%4) continue;
-            int size=(4+int(noise(x+12)%16))*h/100*(reach-x)/reach;
-            if (!l.compact) size+=int(noise(x+9)%9);
-            for (int j=0;j<size;++j) {
-                int branches=j/8+(j%(size/4+1))/4;
-                fill(dx-branches,y-size+j,branches*2+1,1,0x0b1b35);
+            y-=int(noise(unsigned(x/7+side*99))%unsigned(h/65>1?h/65:1));
+            if (y<h) fill(dx,y,1,h-y,0x10182d);
+            if (y>=h-4 || x%(l.compact?6:9)!=0) continue;
+            // Upright layered spruce silhouettes
+            int treeH=(10+int(noise(unsigned(x+17+side*51))%16))*h/100*(reach-x+reach/5)/reach;
+            if (!l.compact && x<reach/2) treeH+=int(noise(unsigned(x+9))%12);
+            if (treeH<10) continue;
+            const unsigned treeCol=(x%2==0)?0x15203b:0x0e162b;
+            const int tiers=4;
+            for (int j=0;j<treeH;++j) {
+                int seg=j*tiers/treeH;
+                int local=j-(seg*treeH/tiers);
+                int maxSeg=treeH/tiers+1;
+                int baseSpread=seg*(treeH/12+1);
+                int spread=baseSpread/3+local*(treeH/7+4)/(maxSeg*2)+1;
+                int top=y-treeH+j;
+                if (top>=0 && top<h) fill(dx-spread,top,spread*2+1,1,treeCol);
             }
         }
     }

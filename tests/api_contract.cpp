@@ -4,6 +4,7 @@
 #include "core/user_gdi.h"
 #include "core/user_gui.hpp"
 #include "core/api_error.hpp"
+#include "core/system_api.hpp"
 #include "core/memory_api.h"
 #include "core/device_inventory.hpp"
 #include <cstddef>
@@ -30,10 +31,13 @@ uint32_t word(uint32_t h,uint32_t v){for(unsigned i=0;i<4;++i)h=byte(h,v>>(8*i))
 // Independent historical ABI 18 baseline. A changed identifier, number or
 // access requirement must be reviewed explicitly rather than silently drifting.
 void numbers(){
-    CHECK(Abi==33 && os::module::Abi==38 && unsigned(Call::Capabilities)==10);
+    CHECK(Abi==36 && os::module::Abi==38 && unsigned(Call::Capabilities)==10);
     uint32_t hash=2166136261u;
     for(auto e:entries){
         if(e.call==Call::FileRemovableMask){CHECK(uint32_t(e.call)==0x0119u&&e.capability==ReadFiles);continue;}
+        if(e.call==Call::SmpInfo||e.call==Call::SmpCompute){CHECK(uint32_t(e.call)==(e.call==Call::SmpInfo?0x30du:0x30eu)&&e.capability==Basic);continue;}
+        if(e.call==Call::SmpCpuStats){CHECK(uint32_t(e.call)==0x30fu&&e.capability==Basic);continue;}
+        if(e.call==Call::CurrentCpu){CHECK(uint32_t(e.call)==0x310u&&e.capability==Basic);continue;}
         if(e.call==Call::PowerStatus||e.call==Call::PowerRequest){CHECK(uint32_t(e.call)==(e.call==Call::PowerStatus?0x30bu:0x30cu)&&e.capability==(e.call==Call::PowerStatus?Basic:SystemUI));continue;}
         if(e.call==Call::PnpStatus){CHECK(uint32_t(e.call)==0x308u&&e.capability==Basic);continue;}
         if(e.call==Call::ResourceCatalog||e.call==Call::ResourceRecord){
@@ -71,7 +75,7 @@ void numbers(){
         CHECK(requiredCapability(e.call)==e.capability);
         CHECK(e.capability && !(e.capability&(e.capability-1)));
     }
-    CHECK(sizeof(entries)/sizeof(entries[0])==145 && hash==0x467275cfu);
+    CHECK(sizeof(entries)/sizeof(entries[0])==149 && hash==0x467275cfu);
     for(uint32_t n=0;n<=0x1300;++n){
         uint32_t mask=0;unsigned matches=0;
         for(auto e:entries)if(uint32_t(e.call)==n){++matches;mask=e.capability;}
@@ -116,6 +120,15 @@ void policy(){
 }
 int main(){
     numbers();policy();
+    namespace system=os::system;
+    static_assert(system::compatible(system::ApiVersion,sizeof(system::Api)));
+    static_assert(!system::compatible(system::ApiVersion+1,sizeof(system::Api)));
+    static_assert(!system::compatible(system::ApiVersion,sizeof(system::Api)-1));
+    static_assert(!system::statusWord(0xc0040000u) && system::statusWord(Denied));
+    CHECK(system::valueResult(Denied).status==Denied && system::valueResult(Denied).value==0);
+    CHECK(system::valueResult(0,NoPeer).status==NoPeer && system::valueResult(8).value==8);
+    CHECK(system::flagResult(1,Interrupted)==Ok && system::flagResult(0,Interrupted)==Interrupted);
+    CHECK(system::flagResult(Denied,Interrupted)==Denied && !(system::Features&system::Threads));
     CHECK(failed(OutOfMemory) && failed(WindowLimit) && failed(TaskLimit) && failed(InvalidImage) && !failed(Ok));
     CHECK(fileError(OutOfMemory)==os::Error::outOfMemory && fileError(BadAddress)==os::Error::invalid);
     CHECK(fileError(WindowLimit)==os::Error::busy && fileError(NoPeer)==os::Error::notFound);

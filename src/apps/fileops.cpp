@@ -23,7 +23,7 @@ struct Job {
     tree::Plan* plan{};
     Job* next{};
     Batch* batch{};
-    uint32_t ended{},sampleTick{},watch{},entryFlags{},historyEpoch{},historyIndex{};
+    uint32_t ended{},sampleTick{},watch{},entryFlags{},historyEpoch{},historyIndex{},busySince{};
     Path recycleSlot;
     uint64_t sampleDone{},rate{};
 };
@@ -70,16 +70,24 @@ uint32_t historyCheck(){
 }
 uint32_t guardedCall(Call op,uint32_t arg,bool cleanup=false){
     if(!historyInitialized){auto rc=historyCheck();if(rc!=Ok)return rc;}
-    for(unsigned attempt=0;attempt<2;++attempt){
+    unsigned revisionRetries=0;
+    for(unsigned waits=0;;){
         GuardedFileRequest r{uint32_t(op),arg,historyRevision,historyRevision,historyRevision};
         const auto rc=invoke(Call::FileGuarded,address(&r));
         if(r.before!=r.expected){historyBarrier();historyRevision=r.actual;
             if((activeHistory || op==Call::FileCreate || op==Call::FileMutation) && !cleanup)return uint32_t(Error::conflict);
+            if(++revisionRetries>=2)return uint32_t(Error::conflict);
             continue;
         }
-        historyRevision=r.actual;return rc;
+        historyRevision=r.actual;
+        if(rc==uint32_t(Error::busy)||rc==Busy){
+            if(op==Call::FileTransfer&&!cleanup)return uint32_t(Error::busy);
+            // The guarded syscall has already released storage. No progress
+            // or history revision is advanced for a rejected WAL claim.
+            if(++waits<128&&sleep(1))continue;
+        }
+        return rc;
     }
-    return uint32_t(Error::conflict);
 }
 uint32_t historyKind(const Job& j){
     const auto f=j.status.flags;
@@ -140,6 +148,15 @@ bool currentPaths(Job& j,Path& a,Path& b){
     if(!j.plan){a=j.source;b=j.destination;return true;}
     return j.plan->work && tree::path(j.source,j.plan->work,a) && tree::path(j.destination,j.plan->work,b);
 }
+bool transferBusy(uint32_t rc){return rc==uint32_t(Error::busy)||rc==Busy;}
+uint32_t transferResult(Job& j,uint32_t rc){
+    if(!transferBusy(rc)){j.busySince=0;return rc;}
+    const auto now=ticks();
+    if(!j.busySince)j.busySince=now+1;
+    // Bound persistent contention in wall-clock ticks, not a busy loop in
+    // the IPC handler. Every retry gives other jobs and queries a turn.
+    return uint32_t(now-(j.busySince-1))>=3000?Timeout:rc;
+}
 uint32_t transfer(Job& j,TransferPhase phase){
     Path a,b;if(!currentPaths(j,a,b))return BadArgument;
     const FileTransferRequest r{address(a.text()),address(b.text()),uint32_t(phase),
@@ -148,7 +165,7 @@ uint32_t transfer(Job& j,TransferPhase phase){
     if(!j.plan)j.status.total=j.transfer.total;
     j.status.done=(j.plan?j.plan->finished:0)+j.transfer.done;
     if(j.transfer.committed)j.status.flags|=Committed;
-    return rc;
+    return phase==TransferPhase::Abort?rc:transferResult(j,rc);
 }
 void finish(Job& j,uint32_t state,uint32_t result){
     if(terminal(j.status.state))return;
@@ -541,8 +558,8 @@ uint32_t command(const Request& r,uint32_t sender,Status& out){
     if(r.command==QueuePage)return queuePage(r,sender);
     if(r.command==PauseAll || r.command==ResumeAll){
         for(auto* j=head;j;j=j->next){auto& s=j->status;
-            if(r.command==PauseAll && runnable(s.state))s.state=Paused;
-            if(r.command==ResumeAll && s.state==Paused)s.state=j->transfer.temporary[0]?Running:Queued;
+            if(r.command==PauseAll && runnable(s.state)){s.state=Paused;j->busySince=0;}
+            if(r.command==ResumeAll && s.state==Paused){s.state=j->transfer.temporary[0]?Running:Queued;j->busySince=0;}
             sample(*j,ticks());
         }return Ok;
     }
@@ -556,8 +573,8 @@ uint32_t command(const Request& r,uint32_t sender,Status& out){
     switch(r.command){
     case Query:break;
     case Describe:{const auto rc=describe(r,sender,*j);if(rc!=Ok)return rc;break;}
-    case Pause:if(!runnable(s.state))return Busy;s.state=Paused;sample(*j,ticks());break;
-    case Resume:if(s.state!=Paused)return Busy;s.state=j->transfer.temporary[0]?Running:Queued;j->sampleTick=ticks();j->sampleDone=s.done;j->rate=0;break;
+    case Pause:if(!runnable(s.state))return Busy;s.state=Paused;j->busySince=0;sample(*j,ticks());break;
+    case Resume:if(s.state!=Paused)return Busy;s.state=j->transfer.temporary[0]?Running:Queued;j->busySince=0;j->sampleTick=ticks();j->sampleDone=s.done;j->rate=0;break;
     case Cancel:if(terminal(s.state))return Busy;finish(*j,Canceled,Interrupted);break;
     case os::fileops::Replace:case KeepBoth:case Skip:{const auto rc=resolve(*j,r.command);if(rc!=Ok)return rc;break;}
     case ResolveAll:{
@@ -609,7 +626,7 @@ void advanceTree(Job& j){
         Path src,dst;if(!tree::path(j.source,p.cleanup,src) || !tree::path(j.destination,p.cleanup,dst)){finish(j,Failed,BadArgument);return;}
         TransferState empty{};
         const FileTransferRequest r{address(src.text()),address(dst.text()),uint32_t(TransferPhase::RemoveEmptyDir),1,0,address(&empty)};
-        const auto rc=guardedCall(Call::FileTransfer,address(&r));if(rc!=Ok){finish(j,Failed,rc);return;}
+        const auto rc=transferResult(j,guardedCall(Call::FileTransfer,address(&r)));if(transferBusy(rc))return;if(rc!=Ok){finish(j,Failed,rc);return;}
         p.cleanup=p.cleanup->prev;return;
     }
     if(p.work->flags&Directory){
@@ -625,14 +642,15 @@ void advanceTree(Job& j){
         auto rc=tree::stat(src,f);
         if(rc!=Ok || (f.flags&Directory) || f.size!=p.work->size){finish(j,Failed,rc==Ok?uint32_t(Error::conflict):rc);return;}
         rc=transfer(j,TransferPhase::Begin);
+        if(transferBusy(rc))return;
         if(rc!=Ok){finish(j,Failed,rc);return;}
         if(j.transfer.total!=p.work->size){finish(j,Failed,uint32_t(Error::conflict));return;}
         j.status.state=Running;sample(j,ticks());return;
     }
     if(j.transfer.done<j.transfer.total){
-        const auto rc=transfer(j,TransferPhase::Step);if(rc!=Ok){finish(j,Failed,rc);return;}recordOverlap(j);sample(j,ticks());return;
+        const auto rc=transfer(j,TransferPhase::Step);if(transferBusy(rc))return;if(rc!=Ok){finish(j,Failed,rc);return;}recordOverlap(j);sample(j,ticks());return;
     }
-    const auto rc=transfer(j,TransferPhase::Commit);if(rc!=Ok){finish(j,Failed,rc);return;}
+    const auto rc=transfer(j,TransferPhase::Commit);if(transferBusy(rc))return;if(rc!=Ok){finish(j,Failed,rc);return;}
     p.finished+=j.transfer.total;j.status.done=p.finished;j.transfer={};p.work=p.work->next;
 }
 uint32_t checkMutationWatch(Job& j){
@@ -645,7 +663,7 @@ void changedMutation(Job& j){
     for(auto* p=head;p;p=p->next)if(p->source.drive()==j.source.drive() && p->watch==old && (p->status.flags&MutationFlags))p->watch=w.revision;
 }
 uint32_t mutatePath(const Path& p,const Path* target,uint32_t flags,uint64_t size){
-    const FileMutationRequest r{address(p.text()),target?address(target->text()):0u,flags&Directory,uint32_t(size),uint32_t(size>>32)};
+    const FileMutationRequest r{address(p.text()),target?address(target->text()):0u,flags&uint32_t(Directory|MutationTrash|MutationRestore|MutationPurge),uint32_t(size),uint32_t(size>>32)};
     return guardedCall(Call::FileMutation,address(&r));
 }
 void advanceMutation(Job& j){
@@ -666,23 +684,24 @@ void advanceMutation(Job& j){
     if(s.flags&(TrashJob|RenameJob|RestoreJob)){
         if(s.flags&TrashJob){
             Path meta;rc=recycle::reserve(j.source.drive(),j.recycleSlot,j.destination,meta,ticks()+s.id);
-            if(rc==Ok)rc=recycle::create(meta,j.source.text(),unsigned(strlen(j.source.text()))+1);
-            if(rc!=Ok){if(j.recycleSlot.drive())recycle::cleanup(j.recycleSlot);finish(j,Failed,rc);return;}
+            if(rc!=Ok){finish(j,Failed,rc);return;}
         }
-        rc=mutatePath(j.source,&j.destination,j.entryFlags,s.total);
-        if(rc==Ok){s.done=s.total;s.flags|=Committed;if(s.flags&RestoreJob)recycle::cleanup(j.recycleSlot);
+        const auto intent=s.flags&TrashJob?uint32_t(MutationTrash):s.flags&RestoreJob?uint32_t(MutationRestore):0u;
+        rc=mutatePath(j.source,&j.destination,j.entryFlags|intent,s.total);
+        if(rc==Ok){s.done=s.total;s.flags|=Committed;
             changedMutation(j);finish(j,Complete,Ok);log(s.flags&TrashJob?"FILEOPS RECYCLED\r\n":s.flags&RestoreJob?"FILEOPS RESTORED\r\n":"FILEOPS RENAMED\r\n");}
-        else {if((s.flags&TrashJob) && rc!=uint32_t(Error::recovery))recycle::cleanup(j.recycleSlot);finish(j,Failed,rc);}
+        else finish(j,Failed,rc);
         return;
     }
     Path p=j.source;uint32_t flags=j.entryFlags;uint64_t size=s.total;
     if(j.plan){auto* n=j.plan->cleanup;if(!n){finish(j,Failed,Invalid);return;}
         if(!tree::path(j.source,n,p)){finish(j,Failed,BadArgument);return;}flags=n->flags;size=n->size;}
+    if((s.flags&PurgeJob)&&app::file_open::same(p.text(),j.source.text()))flags|=MutationPurge;
     rc=mutatePath(p,nullptr,flags,size);
     if(rc!=Ok){finish(j,Failed,rc);return;}
     s.flags|=Committed;if(!(flags&Directory))s.done+=size;
     if(j.plan)j.plan->cleanup=j.plan->cleanup->prev;
-    if(!j.plan || !j.plan->cleanup){if(s.flags&PurgeJob)recycle::cleanup(j.recycleSlot);
+    if(!j.plan || !j.plan->cleanup){
         changedMutation(j);finish(j,Complete,Ok);log("FILEOPS ERASED\r\n");}
     else {changedMutation(j);s.state=Running;sample(j,ticks());}
 }
@@ -709,13 +728,14 @@ void advance(Job& j){
             if(exists==Ok && ((f.flags&(Directory|ReadOnly|Hidden|System)) || tree::contains(j.source,j.destination))){conflict(j,false);return;}
         }
         const auto rc=transfer(j,TransferPhase::Begin);
+        if(transferBusy(rc))return;
         if(rc==uint32_t(Error::exists) && !(s.flags&Overwrite)){conflict(j,true);return;}
         if(rc!=Ok){finish(j,Failed,rc);return;}s.state=Running;sample(j,ticks());return;
     }
     if(j.transfer.done<j.transfer.total){
-        const auto rc=transfer(j,TransferPhase::Step);if(rc!=Ok){finish(j,Failed,rc);return;}recordOverlap(j);sample(j,ticks());return;
+        const auto rc=transfer(j,TransferPhase::Step);if(transferBusy(rc))return;if(rc!=Ok){finish(j,Failed,rc);return;}recordOverlap(j);sample(j,ticks());return;
     }
-    const auto rc=transfer(j,TransferPhase::Commit);if(rc==Ok)complete(j);else finish(j,Failed,rc);
+    const auto rc=transfer(j,TransferPhase::Commit);if(transferBusy(rc))return;if(rc==Ok)complete(j);else finish(j,Failed,rc);
 }
 Job* nextJob(){
     unsigned active=0;for(auto* j=head;j;j=j->next)if(j->transfer.temporary[0] && !terminal(j->status.state))++active;
@@ -740,7 +760,13 @@ void serve(){
     log("FILEOPS SERVICE READY\r\n");
     while(!stopRequested()){
         for(unsigned n=0;n<IpcDepth;++n){IpcMessage m{};const auto rc=ipcReceive(m,0);if(rc!=Ok)break;reply(m);reconcile();}
-        if(auto* j=nextJob()){advance(*j);reconcile();if(!yield())break;}
+        if(auto* j=nextJob()){
+            advance(*j);const bool backoff=j->busySince&&!terminal(j->status.state);reconcile();
+            // A one-tick backoff gives the owning task its commit turn and
+            // avoids spinning while a bank is prepared. IPC is serviced on
+            // every following iteration rather than after a whole retry loop.
+            if(!(backoff?sleep(1):yield()))break;
+        }
         else {IpcMessage m{};const auto rc=ipcReceive(m);if(rc==Interrupted)break;if(rc==Ok){reply(m);reconcile();}else break;}
     }
     while(head){auto* j=head;head=j->next;if(!terminal(j->status.state))finish(*j,Canceled,Interrupted);destroy(j);}

@@ -1,3 +1,5 @@
+#include "core/smp.hpp"
+#include "core/smp_syscall.hpp"
 #include "core/tasks.hpp"
 #include "core/user_calls.hpp"
 #include "core/memory.hpp"
@@ -72,7 +74,9 @@ void userForeground() {
     CHECK(table.wake(slot) && table.dispatch()==slot);
     finish(table,slot);
     CHECK(!table.size());
-    CHECK(user::Abi==33 && uint32_t(user::Call::StopRequested)==8 && uint32_t(user::Call::FileRead)==0x104 &&
+    CHECK(!smp::valid(0)&&smp::valid(smp::MaxRounds)&&!smp::valid(smp::MaxRounds+1)&&smp::work(0,1)==0x9e3779b9u);
+    CHECK(user::requiredCapability(user::Call::SmpInfo)==user::Basic&&user::requiredCapability(user::Call::SmpCompute)==user::Basic);
+    CHECK(user::Abi==36 && uint32_t(user::Call::StopRequested)==8 && uint32_t(user::Call::FileRead)==0x104 &&
           uint32_t(user::Call::IpcOpen)==0x500 && uint32_t(user::Call::SharedCreate)==0x600 &&
           uint32_t(user::Call::SyncCreate)==0x700 && uint32_t(user::Call::SyncInfo)==0x706 &&
           uint32_t(user::Call::AppLaunch)==0x800 && uint32_t(user::Call::AppDetach)==0x804 &&
@@ -185,6 +189,27 @@ void ownership() {
     CHECK(pool.release(buffer,parent) && pool.release(a,Owner::Stack));
     CHECK(pool.stats().freeKiB==pool.stats().totalKiB);
 }
+void remotePolicy(){
+    using namespace user;
+    const smp::LocalContext c{19,Basic,1234,7};
+    uint32_t r=0;
+    CHECK(smp::localScalar(Call::Current,c,r)&&r==19);
+    CHECK(smp::localScalar(Call::CurrentCpu,c,r)&&r==7);
+    CHECK(smp::localScalar(Call::Ticks,c,r)&&r==1234);
+    CHECK(smp::localScalar(Call::Version,c,r)&&r==Abi);
+    CHECK(smp::localScalar(Call::Capabilities,c,r)&&r==Basic);
+    CHECK(smp::localScalar(Call::FileRead,c,r)&&r==Denied);
+    CHECK(smp::localScalar(Call(0xffffffffu),c,r)&&r==Invalid);
+    CHECK(!smp::localScalar(Call::Allocate,c,r));
+    CHECK(!smp::localScalar(Call::SmpCompute,c,r));
+    CHECK(!smp::localScalar(Call::Sleep,c,r));
+    CHECK(!smp::localScalar(Call::Current,{1,Basic|PanelService,0,0},r));
+    task::Table t{};auto a=t.create(Id::Worker,stack,true,0,3);
+    CHECK(a!=task::None&&t.dispatch()==a&&t.suspend(TaskState::RunningRemote));
+    CHECK(t.dispatch()==task::None&&t.wake(a)&&t.dispatch()==a);
+    CHECK(t.noteRemotePreempt(a)&&t.at(a)->preemptions==1);
+    finish(t,a);
+}
 }
 int main() {
     lifecycle();
@@ -192,5 +217,6 @@ int main() {
     userForeground();
     scheduler();
     ownership();
+    remotePolicy();
     std::puts("PASS task transitions, parent resume, bounds and memory ownership");
 }

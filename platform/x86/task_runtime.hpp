@@ -2,10 +2,12 @@
 #include "core/session.hpp"
 #include "core/user_calls.hpp"
 #include "core/modal.hpp"
+#include "user_frame.hpp"
 
 namespace os::x86 {
 extern const TaskRuntime runtime;
 uint32_t currentTask();
+unsigned currentTaskSlot();
 bool canRequestPower();
 bool initTasks();
 uint32_t createTask(module::Id id,uint8_t* image,uint32_t bytes,Code entry,app::Session* windowSession=nullptr);
@@ -35,6 +37,8 @@ uint32_t embedSettingsProvider(module::Id,unsigned);
 uint32_t selectSettingsPage(unsigned);
 bool projectedConsole();
 void timerPreempt(uint32_t eip,uint32_t ticks,uint32_t cs);
+bool remoteUserSlice(UserFrame&,uint32_t& faultAddress);
+void schedulerCpuTicks(uint32_t& wall,uint32_t& busy);
 struct UserContext {
     const app::Services* services;
     app::Session* session;
@@ -45,15 +49,21 @@ bool userContext(UserContext&);
 __declspec(noreturn) void userExit(uint32_t status);
 bool userSleep(uint32_t ticks);
 bool userStopping();
+bool storageCancellationRequested();
+// Yield a storage continuation without retaining a physical reservation.
+bool storageTransactionYield();
 void observePnp(uint32_t revision);
 void storageCall(bool enter);
 bool acquireStorageGuard();
+void storageLoaderCritical(bool enter);
 void releaseStorageGuard();
+bool runStorageWork(char drive,void(*run)(void*),void* context);
+bool runCacheWork(void(*run)(void*),void* context);
 bool waitIpc(uint32_t deadline,bool forever);
 bool waitFileChange(uint32_t since,uint32_t mask,uint32_t deadline,bool forever);
 void wakeIpc(uint32_t owner);
 uint32_t waitSync();
-void wakeSync(uint32_t owner,uint32_t result);
+void wakeSync(unsigned slot,uint32_t owner,uint32_t result);
 bool userTarget(uint32_t owner,uint32_t capability);
 bool userFault(uint32_t vector,uint32_t error,uint32_t address);
 Code resumeEntry(module::Id program);

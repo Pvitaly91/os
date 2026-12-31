@@ -1,3 +1,4 @@
+#include "core/apic_topology.hpp"
 #include "x86/pic.hpp"
 #include "x86/ps2_queue.h"
 #include "x86/ps2_keyboard.h"
@@ -79,6 +80,30 @@ void routes() {
     expect({0xa1ff,0x21ff});
 }
 
+// Synthetic firmware: two CPUs, two IOAPICs, PIT override and level-low SCI.
+void apicRoutes(){
+    using namespace os::apic;
+    std::vector<uint8_t> m(44,0);m[0]='A';m[1]='P';m[2]='I';m[3]='C';m[39]=0xfe;m[38]=0xe0;m[40]=1;
+    auto add=[&](std::initializer_list<uint8_t> e){m.insert(m.end(),e);};
+    add({0,8,0,0,1,0,0,0});add({0,8,1,3,1,0,0,0});
+    add({1,12,2,0,0,0,0xc0,0xfe,0,0,0,0});
+    add({1,12,4,0,0,0x10,0xc0,0xfe,24,0,0,0});
+    add({2,10,0,0,2,0,0,0,0,0});add({2,10,0,9,25,0,0,0,15,0});
+    add({4,6,255,0,0,1});
+    auto fix=[&](){unsigned n=unsigned(m.size());for(unsigned i=0;i<4;++i)m[4+i]=uint8_t(n>>(8*i));m[9]=0;uint8_t sum=0;for(auto b:m)sum+=b;m[9]=uint8_t(-sum);};
+    fix();Topology t{};CHECK(parse(m.data(),unsigned(m.size()),t));
+    CHECK(t.valid&&t.cpuCount==2&&t.cpuPresent[3]&&t.ioCount==2&&t.allNmi[1]);
+    Range r[]={{0,24},{24,24}};Route out[IsaLines]{};
+    CHECK(os::apic::routes(t,r,out));CHECK(out[0].gsi==2&&!out[2].valid&&out[9].io==1&&out[9].pin==1);
+    CHECK(out[9].low==(Mask|0x29|(1u<<13)|(1u<<15)));CHECK(out[12].gsi==12);
+    r[0].count=25;CHECK(!os::apic::routes(t,r,out));r[0].count=24;
+    t.iso[9].gsi=1;CHECK(!os::apic::routes(t,r,out));t.iso[9].gsi=100;CHECK(!os::apic::routes(t,r,out));
+    m[9]++;CHECK(!parse(m.data(),unsigned(m.size()),t)&&!t.valid);m[9]--;
+    CHECK(!parse(m.data(),unsigned(m.size()-1),t));
+    add({2,10,0,0,3,0,0,0,0,0});fix();CHECK(!parse(m.data(),unsigned(m.size()),t));m.resize(m.size()-10);
+    add({9,16,0,0,1,0,0,0,1,0,0,0,0,0,0,0});fix();CHECK(!parse(m.data(),unsigned(m.size()),t));m.resize(m.size()-16);
+    add({1,0});fix();CHECK(!parse(m.data(),unsigned(m.size()),t));
+}
 void keyboard() {
     Ps2Keyboard k{};
     CHECK(ps2_key(&k,0x2e)=='c' && !ps2_key(&k,0x1d));
@@ -119,7 +144,8 @@ void stream() {
 }
 int main() {
     routes();
+    apicRoutes();
     stream();
     keyboard();
-    std::puts("PASS PIC remap, mask, cascade, spurious, EOI, timer and PS/2 stream");
+    std::puts("PASS MADT, IOAPIC routing, PIC remap, mask, cascade, spurious, EOI, timer and PS/2 stream");
 }

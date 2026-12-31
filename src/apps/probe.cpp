@@ -1,5 +1,7 @@
 #include "apps/library_demo.hpp"
 #include "apps/memory_demo.hpp"
+#include "apps/vmm_demo.hpp"
+#include "core/smp.hpp"
 
 // Diagnostic program, not a privileged helper. Each instance takes one
 // of four deliberate fault paths; the scheduler must reap just this task.
@@ -8,6 +10,7 @@ extern "C" void app_main(unsigned fpMode) {
     (void)fpMode;
     os::library_demo::Args lib{};
     if(appArguments(&lib,sizeof lib)==sizeof lib){
+        if(lib.magic==os::vmm_demo::Magic)os::vmm_demo::worker(lib.fault);
         if(lib.magic==os::library_demo::Magic)os::library_demo::probe(lib);
         if(lib.magic==os::memory_demo::Magic && lib.fault==os::memory_demo::Bytes){
             MemoryDetails d{};
@@ -57,21 +60,41 @@ extern "C" void app_main(unsigned fpMode) {
         log("USER PROBE ERROR\r\n"); invoke(Call::Exit); for (;;) {}
     }
     log("USER PROBE ABI PASS\r\n");
+    // On SMP, give the scheduler a chance to execute the deliberate fault
+    // on an AP; the executing CPU is queried by a locally handled syscall.
+    os::smp::Info topology{};
+    (void)invoke(Call::SmpInfo,address(&topology));
+    const auto awaitRemote=[&](){
+        if(topology.online<2)return;
+        const auto start=invoke(Call::Ticks);
+        do{
+            if(invoke(Call::CurrentCpu)!=topology.bspId){
+                os::smp::Compute c{current(),10000,0,0};
+                if(invoke(Call::Stats,address(&statsBuffer))==1&&statsBuffer.freeKiB<=statsBuffer.totalKiB&&
+                    invoke(Call::SmpCompute,address(&c))==Ok&&c.result==os::smp::work(c.seed,c.rounds)&&
+                    invoke(Call::CurrentCpu)!=topology.bspId)return;
+            }
+        }while(uint32_t(invoke(Call::Ticks)-start)<40);
+    };
     switch (current()&3) {
     case 0:
         // Leave one owned page intentionally; fault teardown must reclaim it.
         if (!allocate(4096)) { log("USER PROBE ERROR\r\n"); invoke(Call::Exit); for (;;) {} }
         log("USER PROBE kernel read\r\n");
+        awaitRemote();
         (void)*reinterpret_cast<volatile uint32_t*>(0x10000); break;
     case 1:
         log("USER PROBE read-only write\r\n");
+        awaitRemote();
         *reinterpret_cast<volatile uint32_t*>(0xc0000000u)=0; break;
     case 2:
         log("USER PROBE CLI\r\n");
+        awaitRemote();
         __asm cli
         break;
     case 3:
         log("USER PROBE port output\r\n");
+        awaitRemote();
         __asm {
             mov dx,80h
             xor eax,eax

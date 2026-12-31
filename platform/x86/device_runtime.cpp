@@ -3,6 +3,7 @@
 #include "power_runtime.hpp"
 #include "device_runtime.hpp"
 #include "ahci.hpp"
+#include "nvme.hpp"
 #include "core/device_registry.hpp"
 #include "core/usb_controller.hpp"
 #include "core/usb_hub.hpp"
@@ -19,6 +20,9 @@ inline void* operator new(size_t,void* p) noexcept{return p;}
 #include "storage/partition.hpp"
 #include "core/session.hpp"
 #include "interrupts.hpp"
+#include "apic_runtime.hpp"
+#include "smp_runtime.hpp"
+
 #include "application_runtime.hpp"
 
 namespace os::x86 {
@@ -72,6 +76,8 @@ void observe(uint32_t owner,uint32_t kind,uint64_t base,uint64_t size,uint32_t f
 void reserveLegacy(){
     using namespace resource;
     observe(Pic,Io,0x20,2,Fixed);observe(Pic,Io,0xa0,2,Fixed,1);
+    if(apicActive()){observe(LocalApic,Mmio,apicLocalAddress(),4096,Fixed);
+        for(unsigned i=0;i<apicIoCount();++i){uint32_t a,g,p;if(apicIoInfo(i,a,g,p))observe(IoApicBase+i,Mmio,a,4096,Fixed);}}
     observe(Pit,Io,0x40,4,Fixed);observe(Pit,Irq,0,1,Fixed);
     observe(Pic,Irq,2,1,Fixed);
     observe(Ps2Keyboard,Io,0x60,1,Fixed);observe(Ps2Keyboard,Io,0x64,1,Fixed,1);
@@ -287,33 +293,59 @@ Record legacy(uint32_t id,Kind kind,Bus bus,uint32_t state,uint32_t driver=0,
     r.port=port;r.auxPort=aux;r.flags=flags;return r;
 }
 }
-bool disableAhci(uint32_t owner){
+bool disableBootStorage(uint32_t owner){
     auto* r=records.find(owner);if(!r)return false;
     const auto prev=readPort(0xcf8);
     if(pciRead(r->bdf,0)!=r->pciId){writePort(0xcf8,prev);return false;}
     pciCommand(r->bdf,uint16_t(pciRead(r->bdf,4)&~4u));
     const bool ok=!(pciRead(r->bdf,4)&4);writePort(0xcf8,prev);return ok;
 }
-bool ahciDma(uint32_t owner,unsigned port,uint32_t base,uint32_t bytes){
+bool enableNvmeDma(uint32_t owner){
+    auto* r=records.find(owner);if(!r)return false;
+    const auto prev=readPort(0xcf8);
+    if(pciRead(r->bdf,0)!=r->pciId){writePort(0xcf8,prev);return false;}
+    // Polling-only NVMe: disable any MSI/MSI-X enable left by firmware.
+    if(pciRead(r->bdf,4)&(1u<<20)){
+        uint32_t seen[8]{};unsigned off=pciRead(r->bdf,0x34)&255;
+        while(off){
+            if(off<0x40||off>0xfc||(off&3)||(seen[off/32]&(1u<<(off%32)))){writePort(0xcf8,prev);return false;}
+            seen[off/32]|=1u<<(off%32);const auto cap=pciRead(r->bdf,off);const unsigned id=cap&255;
+            const uint32_t mask=id==5?1u<<16:id==0x11?1u<<31:0u;
+            if(mask&&(cap&mask)){
+                writePort(0xcf8,0x80000000u|(r->bdf<<8)|off);out16(0xcfe,uint16_t((cap&~mask)>>16));
+                if(pciRead(r->bdf,off)&mask){writePort(0xcf8,prev);return false;}
+            }
+            off=(cap>>8)&255;
+        }
+    }
+    pciCommand(r->bdf,uint16_t(pciRead(r->bdf,4)|6u|0x400u));
+    const bool ok=(pciRead(r->bdf,4)&6)==6;writePort(0xcf8,prev);return ok;
+}
+bool bootStorageDma(uint32_t owner,unsigned port,uint32_t base,uint32_t bytes){
     return physicalOwnedPages(base,memory::Owner::Kernel)>=bytes/4096 &&
         resources.claim({owner,resource::DmaBuffer,resource::Assigned,port,base,bytes},alloc,free);
 }
-void discoverAhci(){
+void discoverBootStorage(){
     using namespace resource;
     const auto n=records.catalog().count;
     for(unsigned i=0;i<n;++i){
-        const auto* entry=records.at(i);if(!entry)continue;const auto r=*entry;if(r.bus!=Pci||(r.pciClass>>8)!=0x010601||r.barCount!=6)continue;
-        const auto raw=r.bars[5],base=raw&~15u;
-        if(!base||(raw&7)||(base&4095))continue;
+        const auto* entry=records.at(i);if(!entry)continue;const auto r=*entry;if(r.bus!=Pci||r.barCount!=6)continue;
+        const bool nv=(r.pciClass>>8)==0x010802;if(!nv&&(r.pciClass>>8)!=0x010601)continue;
+        const unsigned slot=nv?0:5,offset=16+4*slot;
+        const auto raw=r.bars[slot],base=raw&~15u;const bool wide=(raw&6)==4;
+        if(nv&&wide&&r.bars[1]){serial("NVME BAR ABOVE 4G UNSUPPORTED BY IA32 MMIO\r\n");continue;}
+        if(!base||(raw&1)||((raw&6)!=0&&!wide)||(wide&&(slot==5||r.bars[slot+1]))||(base&4095))continue;
         // Firmware has finished all disk I/O. Disable decode and bus mastering
         // during BAR sizing; never relocate a boot controller.
         const auto saved=readPort(0xcf8);const auto cmd=uint16_t(pciRead(r.bdf,4));
         pciCommand(r.bdf,uint16_t(cmd&~6u));
         if(pciRead(r.bdf,4)&6){writePort(0xcf8,saved);continue;}
-        pciWrite(r.bdf,0x24,UINT32_MAX);const auto mask=pciRead(r.bdf,0x24);pciWrite(r.bdf,0x24,raw);
+        pciWrite(r.bdf,offset,UINT32_MAX);if(wide)pciWrite(r.bdf,offset+4,UINT32_MAX);
+        const auto mask=pciRead(r.bdf,offset),maskHigh=wide?pciRead(r.bdf,offset+4):UINT32_MAX;
+        pciWrite(r.bdf,offset,raw);if(wide)pciWrite(r.bdf,offset+4,0);
         const uint32_t bytes=~(mask&~15u)+1;
-        const bool valid=(mask&15)==(raw&15)&&bytes>=4096&&!(bytes&(bytes-1))&&!(base&(bytes-1))&&
-            uint64_t(base)+bytes<=0x100000000ull&&pciRead(r.bdf,0x24)==raw;
+        const bool valid=(mask&15)==(raw&15)&&maskHigh==UINT32_MAX&&bytes>=(nv?8192u:4096u)&&!(bytes&(bytes-1))&&!(base&(bytes-1))&&
+            uint64_t(base)+bytes<=0x100000000ull&&pciRead(r.bdf,offset)==raw&&(!wide||!pciRead(r.bdf,offset+4));
                 // Resolve conservative BAR estimates of inactive neighboring functions.
         // Only probe 32-bit memory BARs with bus mastering already disabled.
         if(valid)for(unsigned j=0;j<resources.catalog().count;++j){
@@ -335,30 +367,45 @@ void discoverAhci(){
             if(restored&&(m&15)==(bar&15)&&size&&!(size&(size-1))&&!(x.base&(size-1))&&size<=x.size)
                 resources.refine({x.owner,Mmio,Firmware,x.slot,x.base,size});
         }
-        logNumber("AHCI BAR base=",base);logNumber(" bytes=",bytes);serial("\r\n");
-        if(!valid||!resources.refine({r.id,Mmio,Firmware,5,base,bytes})||!resources.usable(r.id,Mmio,5)){
-            pciCommand(r.bdf,uint16_t(cmd&~6u));writePort(0xcf8,saved);serial("AHCI BAR RESOURCE REJECTED\r\n");
+        logNumber(nv?"NVME BAR base=":"AHCI BAR base=",base);logNumber(" bytes=",bytes);serial("\r\n");
+        if(!valid||!resources.refine({r.id,Mmio,Firmware,slot,base,bytes})||!resources.usable(r.id,Mmio,slot)){
+            pciCommand(r.bdf,uint16_t(cmd&~6u));writePort(0xcf8,saved);serial(nv?"NVME BAR RESOURCE REJECTED\r\n":"AHCI BAR RESOURCE REJECTED\r\n");
             for(unsigned j=0;j<resources.catalog().count;++j){resource::Record x{};if(resources.read(j,x)&&x.kind==Mmio){logNumber("MMIO owner=",x.owner);logNumber(" slot=",x.slot);logNumber(" base=",uint32_t(x.base));logNumber(" size=",uint32_t(x.size));logNumber(" flags=",x.flags);serial("\r\n");}} continue;
         }
         // Only map the register aperture, not an arbitrary firmware BAR.
-        const uint32_t mapped=bytes>=8192?8192:4096;
-        bool ok=true;for(unsigned off=0;off<mapped;off+=4096)if(!vm::mapMmio(base+off,4096)){ok=false;break;}
-        if(ok){pciCommand(r.bdf,uint16_t(cmd|6u|0x400u));ok=(pciRead(r.bdf,4)&6)==6;}
+        uint32_t mapped=bytes>=8192?8192:4096;
+        bool ok=true;
+        // NVMe doorbell stride is controller-specific. Map register page first
+        // with MMIO decode enabled, then only the two queue-pair doorbells.
+        if(nv){
+            ok=vm::mapMmio(base,4096);
+            if(ok){pciCommand(r.bdf,uint16_t((cmd&~4u)|2u|0x400u));ok=(pciRead(r.bdf,4)&6)==2;}
+            if(ok){
+                const auto high=reinterpret_cast<volatile uint32_t*>(base)[1];
+                const uint32_t need=0x1000+3*(4u<<(high&15))+4;
+                mapped=(need+4095)&~4095u;ok=mapped<=bytes;
+            }
+            if(ok)for(unsigned off=4096;off<mapped;off+=4096)if(!vm::mapMmio(base+off,4096)){ok=false;break;}
+        }else for(unsigned off=0;off<mapped;off+=4096)if(!vm::mapMmio(base+off,4096)){ok=false;break;}
+        if(ok&&!nv){pciCommand(r.bdf,uint16_t(cmd|6u|0x400u));ok=(pciRead(r.bdf,4)&6)==6;}
         writePort(0xcf8,saved);
-        if(!ok){disableAhci(r.id);continue;}
-        const bool loaded=ahci::start(r.id,base,mapped,ahciDma);
-        auto* rec=records.find(r.id);rec->driver=uint32_t(module::Id::BootAhci);rec->state=loaded?Ready:DriverFailed;
+        if(!ok){disableBootStorage(r.id);continue;}
+        const bool loaded=nv?nvme::start(r.id,base,mapped,bootStorageDma,enableNvmeDma):ahci::start(r.id,base,mapped,bootStorageDma);
+        auto* rec=records.find(r.id);rec->driver=uint32_t(nv?module::Id::BootNvme:module::Id::BootAhci);rec->state=loaded?Ready:DriverFailed;
         rec->flags|=Polled|PciMemoryDecode;
-        if(!loaded)disableAhci(r.id);
-        serial(loaded?"AHCI CONTROLLER READY\r\n":"AHCI CONTROLLER FAILED\r\n");
+        if(!loaded)disableBootStorage(r.id);
+        serial(nv?(loaded?"NVME CONTROLLER READY\r\n":"NVME CONTROLLER FAILED\r\n"):(loaded?"AHCI CONTROLLER READY\r\n":"AHCI CONTROLLER FAILED\r\n"));
     }
 }
 void discoverDevices(){
     usbHosts.init(alloc,free);reserveLegacy();
-    add(legacy(BootCpu,Processor,device::Platform,Ready));
+    auto cpu=legacy(BootCpu,Processor,device::Platform,Ready);auto smp=smpInfo();cpu.capacityLow=smp.detected;cpu.capacityHigh=smp.online;cpu.auxPort=smp.bspId;add(cpu);
+    if(apicActive()){const auto& topology=firmwareApic();for(unsigned id=0;id<256;++id)if(topology.cpuPresent[id]&&id!=smp.bspId){auto ap=legacy(ApCpuBase+id,Processor,device::Platform,smpOnline(id)?Ready:Offline);ap.auxPort=id;add(ap);}}
     auto ram=legacy(ManagedMemory,Memory,device::Platform,Ready,0,NoIrq,0,0,CapacityKiB);
     MemoryStats stats{};appMemory.stats(&stats);ram.capacityLow=stats.totalKiB;add(ram);
-    add(legacy(Pic,InterruptController,Legacy,Ready,0,NoIrq,0x20,0xa0,Interface));
+    add(legacy(Pic,InterruptController,Legacy,apicActive()?Offline:Ready,0,NoIrq,0x20,0xa0,Interface));
+    if(apicActive()){auto lapic=legacy(LocalApic,InterruptController,device::Platform,Ready,0,NoIrq,0,0,Interface);lapic.mmioLow=apicLocalAddress();lapic.capacityLow=apicCpuCount();lapic.capacityHigh=apicBspId();add(lapic);
+        for(unsigned i=0;i<apicIoCount();++i){uint32_t a,g,p;if(!apicIoInfo(i,a,g,p))continue;auto io=legacy(IoApicBase+i,InterruptController,device::Platform,Ready,0,NoIrq,0,0,Interface);io.mmioLow=a;io.capacityLow=g;io.capacityHigh=p;add(io);}}
     add(legacy(Pit,Timer,Legacy,Ready,0,0,0x40,0x43,Interface));
     if(firmwareHpet()){
         auto hpet=legacy(Hpet,Timer,device::Platform,hpetActive()?Ready:Offline,0,NoIrq,0,0,Polled|Interface);
@@ -376,10 +423,13 @@ void discoverDevices(){
         plugAndPlay.noteBus(r.bdf>>8);plugAndPlay.noteBridge(r,pciRead);observePci(r);describeUsb(r);return add(r);
     });
     writePort(0xcf8,previous);
-    discoverAhci();
+    discoverBootStorage();
     logNumber("RESOURCE INVENTORY count=",resources.catalog().count);serial("\r\n");
 }
 uint32_t matchDriver(const driver::Spec& spec){
+    if(spec.flags&driver::BootBuiltin){uint32_t best=0;for(unsigned i=0;i<records.catalog().count;++i){
+        const auto* r=records.at(i);if(r&&driver::matches(spec,*r)&&(spec.id==module::Id::BootNvme?nvme::ready(r->id):ahci::ready(r->id))&&(!best||r->id<best))best=r->id;
+    }if(best)return best;}
     return driver::select(spec,records.catalog().count,[](unsigned i,Record& out){
         const auto* r=records.at(i);if(!r)return false;out=*r;return true;
     });
@@ -412,6 +462,12 @@ void reportMountedDevices(){
         uint32_t owner;unsigned port;if(!ahci::identity(i,owner,port))continue;
         auto* d=ahci::device(i);auto disk=legacy(0x10000000u|((owner-device::PciIdBase)<<5)|port,Disk,Sata,
             d->status(d->context)?Offline:Ready,uint32_t(module::Id::BootAhci),NoIrq,port,0,Polled|CapacitySectors);
+        disk.bdf=owner;disk.capacityLow=uint32_t(d->sectors);disk.capacityHigh=uint32_t(d->sectors>>32);add(disk);
+    }
+    for(unsigned i=0;i<nvme::count();++i){
+        uint32_t owner,nsid;if(!nvme::identity(i,owner,nsid))continue;
+        auto* d=nvme::device(i);auto disk=legacy(0x20000000u+i,Disk,Nvme,
+            d->status(d->context)&BLOCK_OFFLINE?Offline:Ready,uint32_t(module::Id::BootNvme),NoIrq,nsid,0,Polled|CapacitySectors);
         disk.bdf=owner;disk.capacityLow=uint32_t(d->sectors);disk.capacityHigh=uint32_t(d->sectors>>32);add(disk);
     }
     logNumber("DEVICE INVENTORY count=",records.catalog().count);serial("\r\n");
@@ -451,9 +507,9 @@ void pollPlugAndPlay(uint32_t ticks,bool allowStart){
     const bool scanned=plugAndPlay.tick(ticks,records,pciRead,alloc,free,[](pnp::Event e,const Record& r){
         if(e!=pnp::Arrival){
             // Boot storage cannot be dynamically rebound. Revoke access and retain DMA on an unexpected PCI change.
-            if(ahci::quarantine(r.id)){
-                if(e==pnp::Change)disableAhci(r.id);
-                resources.markIncomplete();serial("AHCI PCI CHANGE QUARANTINED\r\n");return;
+            if(ahci::quarantine(r.id)||nvme::quarantine(r.id)){
+                if(e==pnp::Change)disableBootStorage(r.id);
+                resources.markIncomplete();serial("BOOT STORAGE PCI CHANGE QUARANTINED\r\n");return;
             }
             if(suspendedNetwork==r.id)suspendedNetwork=suspendedBar=0;
             // A changed BAR is no longer safe to touch. Disabling bus
@@ -564,7 +620,8 @@ const UsbHostApi usbHostApi{
 };
 bool releaseDevices(){
     live=false;plugAndPlay.stop();
-    if(!ahci::stopAll(disableAhci))return false;
+    const bool sataStopped=ahci::stopAll(disableBootStorage),nvmeStopped=nvme::stopAll(disableBootStorage);
+    if(!sataStopped||!nvmeStopped)return false;
     if(usbHidInput.dropped)serial("USB HID INPUT queue overflow or data loss\r\n");
     if(!usbHosts.clear()){serial("USB HCD SHUTDOWN FAILED\r\n");return false;}
     while(rootProbes){auto* n=rootProbes;rootProbes=n->next;n->probe.detached();free(n);} resources.clear(free);records.clear(free);return true;

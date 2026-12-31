@@ -209,9 +209,12 @@ static bool fixture(bool missing,bool noManager,bool noEditor,bool noConio,bool 
 }
 
 // Format only a newly created file in a newly created directory. No reformat path.
-static bool make(host::Disk disk, BYTE fmt, BYTE expected, DWORD cluster, const SystemFiles* os=nullptr,const SystemFiles* demos=nullptr) {
+static bool make(host::Disk disk, BYTE fmt, BYTE expected, DWORD cluster, const SystemFiles* os=nullptr,const SystemFiles* demos=nullptr,unsigned wal=0) {
     host::Image img;
-    if (!img.open(disk, true) || block_bind(0, &img.device)) return false;
+    if (!img.open(disk, true)) return false;
+    const unsigned tail=wal==3?BLOCK_WAL3_TAIL:wal==2?BLOCK_WAL2_TAIL:BLOCK_WAL_TAIL;
+    if(wal)img.device.sectors-=tail;
+    if(block_bind(0,&img.device))return false;
     MKFS_PARM options{(BYTE)(FM_SFD | fmt), 1, 1, 512, cluster};
     BYTE work[8192];
     FRESULT r = f_mkfs("0:", &options, work, sizeof(work));
@@ -231,6 +234,7 @@ static bool make(host::Disk disk, BYTE fmt, BYTE expected, DWORD cluster, const 
         return false;
     if (os && !os->install()) return false;
     block_detach(0);
+    if(wal){img.device.sectors+=tail;if(wal==3?block_wal3_provision(&img.device):wal==2?block_wal2_provision(&img.device):block_wal_provision(&img.device))return false;}
     return img.close();
 }
 
@@ -367,7 +371,7 @@ int main(int argc, char** argv) try {
     const auto source=failing?fs::absolute(argv[3]):fs::path{};
     const bool testDisk=failing || missing || pages || noManager || noEditor || noConio || noTui || noDisplay || noWm;
     if ((!systemDisk && !testDisk &&
-         (argc!=3 || (std::strcmp(argv[1],"pair") && std::strcmp(argv[1],"legacy")))) ||
+         (argc!=3 || (std::strcmp(argv[1],"pair") && std::strcmp(argv[1],"pair-wal") && std::strcmp(argv[1],"pair-wal2") && std::strcmp(argv[1],"pair-wal3") && std::strcmp(argv[1],"legacy")))) ||
         !*argv[2] || std::strspn(argv[2], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
         != std::strlen(argv[2])) {
         std::fprintf(stderr, "mkimages pair|legacy|missing|pages|no-manager|no-editor|no-conio|no-tui|no-display|no-wm NEW_DIR or system NEW_DIR GUEST_DIR\n");
@@ -420,12 +424,13 @@ int main(int argc, char** argv) try {
         return fixture(missing,noManager,noEditor,noConio,noTui,noDisplay,noWm,service,source) ? 0 : 1;
     }
     fs::current_path(argv[2]);
-    if(gpt)return esp::make(os)&&make(host::Disk::exfat,FM_EXFAT,FS_EXFAT,4096,nullptr,testSettings?nullptr:&os)?0:1;
+    const unsigned walPair=!std::strcmp(argv[1],"pair-wal3")?3u:!std::strcmp(argv[1],"pair-wal2")?2u:!std::strcmp(argv[1],"pair-wal")?1u:0u;
+    if(gpt)return esp::make(os)&&make(host::Disk::exfat,FM_EXFAT,FS_EXFAT,4096,nullptr,testSettings?nullptr:&os,testSettings?0u:3u)?0:1;
     if (!std::strcmp(argv[1], "legacy"))
         return make(host::Disk::fat12, FM_FAT, FS_FAT12, 512) &&
                make(host::Disk::fat16, FM_FAT, FS_FAT16, 1024) ? 0 : 1;
-    return make(host::Disk::fat32, FM_FAT32, FS_FAT32, 512, systemDisk?&os:nullptr) &&
-           make(host::Disk::exfat, FM_EXFAT, FS_EXFAT, 4096,nullptr,systemDisk && (!testSettings || photoTest)?&os:nullptr) ? 0 : 1;
+    return make(host::Disk::fat32, FM_FAT32, FS_FAT32, 512, systemDisk?&os:nullptr,nullptr,walPair) &&
+           make(host::Disk::exfat, FM_EXFAT, FS_EXFAT, 4096,nullptr,systemDisk && (!testSettings || photoTest)?&os:nullptr,walPair?walPair:(systemDisk&&!testSettings?3u:0u)) ? 0 : 1;
 } catch(const std::exception& ex) {
     std::fprintf(stderr,"mkimages: %s\n",ex.what());
     return 1;

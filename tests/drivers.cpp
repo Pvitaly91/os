@@ -77,5 +77,11 @@ int main(){
     CHECK(!matches(specs[ahci],sata));
     CHECK(!p.set(ahci,false)&&!parseText("Version=1\nAHCI.BOOT=0\n"));
     CHECK(!strcmp(module::filename(module::Id::BootAhci),"AHCI.BOOT"));
+    constexpr auto nvme=index(module::Id::BootNvme);
+    CHECK(nvme<Count&&(specs[nvme].flags&BootBuiltin)&&!(specs[nvme].flags&(Required|Hotplug)));
+    sata.pciClass=0x01080201;CHECK(matches(specs[nvme],sata)&&!matches(specs[ahci],sata));
+    sata.pciClass=0x01080100;CHECK(!matches(specs[nvme],sata));
+    CHECK(!p.set(nvme,false)&&!parseText("Version=1\nNVME.BOOT=0\n"));
+    CHECK(!strcmp(module::filename(module::Id::BootNvme),"NVME.BOOT"));
     std::puts("PASS driver registry, boot matching, protected policy, failed write and restart");
 }

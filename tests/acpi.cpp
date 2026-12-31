@@ -10,10 +10,11 @@ static void fix(unsigned a,unsigned n,unsigned k){mem[a+k]=0;uint8_t sum=0;for(u
 static void table(unsigned a,const char* s,unsigned n){memcpy(mem+a,s,4);put(a+4,n);mem[a+8]=3;fix(a,n,9);}
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 int main(){
-    constexpr unsigned r=0xe0000,root=0xe1000,f=0xe2000,d=0xe3000,h=0xe4000;
+    constexpr unsigned r=0xe0000,root=0xe1000,f=0xe2000,d=0xe3000,h=0xe4000,m=0xe5000;
     auto c=acpi::discover({read},0);CHECK(!c.status.flags);
     memcpy(mem+r,"RSD PTR ",8);mem[r+15]=2;put(r+16,root);put(r+20,36);fix(r,20,8);fix(r,36,32);
-    table(root,"RSDT",44);put(root+36,f);put(root+40,h);fix(root,44,9);
+    table(root,"RSDT",48);put(root+36,f);put(root+40,h);put(root+44,m);fix(root,48,9);
+    table(m,"APIC",64);put(m+36,0xfee00000);put(m+40,1);mem[m+44]=0;mem[m+45]=8;put(m+48,1);mem[m+52]=1;mem[m+53]=12;mem[m+54]=2;put(m+56,0xfec00000);fix(m,64,9);
     table(h,"HPET",56);mem[h+41]=64;put(h+44,0xfed00000u);fix(h,56,9);
     table(f,"FACP",196);put(f+40,d);put(f+48,0xb2);mem[f+52]=0xf1;put(f+64,0x604);mem[f+89]=2;put(f+109,2,2);put(f+112,1u<<10);
     mem[f+116]=1;mem[f+117]=8;mem[f+119]=1;put(f+120,0xcf9);mem[f+128]=6;fix(f,196,9);
@@ -30,6 +31,8 @@ int main(){
     CHECK(c.status.flags&power::Shutdown);CHECK(c.status.flags&power::Reset);CHECK(c.pm1a.address==0x604&&c.s5a==5&&c.s5b==5);CHECK(c.reset.address==0xcf9);
     CHECK(acpi::sleepValue(0xffffffffu,5,false)==0xffffd7ffu);CHECK(acpi::sleepValue(1,5,true)==0x3401u);
     CHECK(c.hpetAddress==0xfed00000u);
+    CHECK(c.interrupts.valid&&c.interrupts.cpuCount==1&&c.interrupts.ioCount==1);
+    mem[m+9]++;CHECK(!acpi::discover({read},0).interrupts.valid);mem[m+9]--;
     mem[h+9]++;CHECK(!acpi::discover({read},0).hpetAddress);mem[h+9]--;
     CHECK(c.status.batteries==1);
     CHECK(c.status.batteryState==1&&c.status.remaining==1000&&c.status.voltage==15000&&c.status.rate==2);

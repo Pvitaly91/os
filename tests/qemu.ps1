@@ -145,20 +145,20 @@ function Check-Memory([string]$name,[string]$seen,[int]$ramMiB) {
     Record-Result "PASS memory $name / $ramMiB MiB / managed=$total KiB / peak=$peak KiB / all blocks released"
 }
 function Check-Libraries([string]$name,[string]$seen) {
-    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0}; $opened=@{}
+    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0;5=0}; $opened=@{}
     foreach($event in ($seen -split '\r?\n')) {
         if($event -match '^LIB MAP pid=(\d+) slot=(\d+) code=(\d+) data=(\d+) ro=(\d+) rw=(\d+) users=(\d+)$') {
             $tid=[long]$Matches[1]; $slot=[int]$Matches[2];$code=[long]$Matches[3];$data=[long]$Matches[4]
             $ro=[long]$Matches[5];$rw=[long]$Matches[6];$users=[int]$Matches[7]
             $key="$slot/$tid"
-            if($slot -notin 0,1,2,3,4 -or $active.ContainsKey($key) -or
-               $code -lt 1MB -or $data -lt 1MB -or $code%4096 -or $data%4096 -or $ro%4096 -or $rw%4096 -or
-               !$ro -or !$rw -or ($data -ge $code -and $data -lt $code+$ro)) {throw "Bad library map / $event"}
+            if($slot -notin 0,1,2,3,4,5 -or $active.ContainsKey($key) -or
+               $code -lt 1MB -or ($rw -and $data -lt 1MB) -or $code%4096 -or $data%4096 -or $ro%4096 -or $rw%4096 -or
+               !$ro -or (!$rw -and ($slot -ne 5 -or $data)) -or ($rw -and $data -ge $code -and $data -lt $code+$ro)) {throw "Bad library map / $event"}
             if($loaded.ContainsKey($slot)) {
                 if($loaded[$slot].code -ne $code -or $loaded[$slot].ro -ne $ro) {throw "Library code is not shared / $event"}
             } else {$loaded[$slot]=@{code=$code;ro=$ro;users=0}}
             foreach($m in $active.Values) {
-                if($data -lt $m.data+$m.rw -and $m.data -lt $data+$rw) {throw "Shared writable library data / $event"}
+                if($rw -and $m.rw -and $data -lt $m.data+$m.rw -and $m.data -lt $data+$rw) {throw "Shared writable library data / $event"}
             }
             $loaded[$slot].users++
             if($users -ne $loaded[$slot].users) {throw "Wrong reference count / $event"}
@@ -189,7 +189,7 @@ function Check-Libraries([string]$name,[string]$seen) {
     if($name -eq 'windows' -and ($peak[0] -lt 3 -or $peak[1] -lt 3 -or $peak[2] -lt 3 -or $peak[3] -lt 3)){throw 'No simultaneous shared document libraries'}
     if($name -eq 'libraries' -and ($peak[0] -lt 2 -or $peak[1] -lt 2 -or $peak[2] -lt 2 -or $peak[3] -lt 2)){throw 'No shared library probe'}
     if($name -eq 'clipboard-library' -and $peak[4] -lt 2){throw 'No simultaneous Clipboard library users'}
-    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|CLIPBRD)\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
+    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|CLIPBRD|SYSTEM)\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
     foreach($m in [regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:SHELL|WINDOW)\.APP\r?$')) {
         $tid=$m.Groups[1].Value
         if(!$opened.ContainsKey("2/$tid")){throw "Graphics client $tid did not load GDI"}
@@ -609,6 +609,36 @@ function Check-Tasks([string]$name,[string]$seen) {
         $faults=[regex]::Matches($seen,'(?m)^USER FAULT id=(\d+) vector=6 error=0 address=0\r?$')
         $expectedPid=if($name -eq 'panel-fault'){$panelStarts[0].Groups[1].Value}else{$wmStarts[0].Groups[1].Value}
         if($faults.Count -ne 1 -or $faults[0].Groups[1].Value -ne $expectedPid -or [regex]::Matches($seen,'(?m)^USER FAULT ').Count -ne 1){throw 'Unexpected service exception'}
+    } elseif ($name -in 'smp-vmm-one','smp-vmm-two','smp-vmm-four','smp-vmm-eight') {
+        $rounds=3
+        $probeIds=@([regex]::Matches($seen,'(?m)^TASK START id=(\d+) PROBE\.APP\r?$') | ForEach-Object {[int]$_.Groups[1].Value})
+        $faults=[regex]::Matches($seen,'(?m)^USER FAULT id=(\d+) vector=(\d+) error=(\d+) address=(\d+)\r?$')
+        if($probeIds.Count -ne 8*$rounds -or $faults.Count -ne 4*$rounds -or $seen -match 'VMM (?:WORKER|CONCURRENT CHECK|ERROR) ERROR|VMM ERROR|CPU ERROR|PANIC' -or [regex]::Matches($seen,'(?m)^VMM WORKER PASS\r?$').Count -ne 4*$rounds -or [regex]::Matches($seen,'(?m)^VMM CONCURRENT CHECK PASS\r?$').Count -ne $rounds){throw "VMM workload failure: $name"}
+        $stale=0;$retained=0
+        foreach($f in $faults){
+            $id=[int]$f.Groups[1].Value
+            if($id -notin $probeIds -or [int]$f.Groups[2].Value -ne 14){throw "Unexpected VMM fault: $f"}
+            $probeIds=@($probeIds | Where-Object {$_ -ne $id})
+            $e=[int]$f.Groups[3].Value;$a=[long]$f.Groups[4].Value
+            if($e -eq 4 -and $a -eq 3221487616){++$stale}
+            elseif($e -eq 5 -and $a -eq 65536){++$retained}
+            else{throw "Unexpected VMM fault address/error: $f"}
+        }
+        if($stale -ne 2*$rounds -or $retained -ne 2*$rounds -or [regex]::Matches($seen,'(?m)^USER RECLAIM PROBE\.APP\r?$').Count -ne $retained){throw "VMM fault cleanup mismatch: $name"}
+        Record-Result "PASS VMM isolation, stale translations and fault reclamation $name"
+    } elseif ($name -in 'smp-kernel-two','smp-kernel-four') {
+        $expected=if($name -eq 'smp-kernel-two'){32}else{16}
+        $probeIds=@([regex]::Matches($seen,'(?m)^TASK START id=(\d+) PROBE\.APP\r?$') | ForEach-Object {[int]$_.Groups[1].Value})
+        $faults=[regex]::Matches($seen,'(?m)^USER FAULT id=(\d+) vector=(\d+) error=(\d+) address=(\d+)\r?$')
+        if($probeIds.Count -ne $expected -or $faults.Count -ne $expected -or $seen -match 'USER PROBE ERROR|CPU ERROR' -or [regex]::Matches($seen,'(?m)^USER PROBE ABI PASS\r?$').Count -ne $expected){throw 'SMP deliberate fault count or probe validation mismatch'}
+        foreach($fault in $faults){
+            $id=[int]$fault.Groups[1].Value
+            if($id -notin $probeIds){throw "Unexpected fault of non-probe PID $id"}
+            $probeIds=@($probeIds | Where-Object {$_ -ne $id})
+            $v=[int]$fault.Groups[2].Value;$e=[int]$fault.Groups[3].Value;$a=[long]$fault.Groups[4].Value
+            if(!(($v -eq 13 -and $e -eq 0 -and $a -eq 0) -or ($v -eq 14 -and (($e -eq 5 -and $a -eq 65536) -or ($e -eq 7 -and $a -eq 3221225472))))){throw 'Unexpected fault vector/error/address'}
+        }
+        Record-Result "PASS deliberate SMP user faults $name / $expected independently reaped probes"
     } elseif ($seen -match 'USER FAULT|USER PROBE ERROR') { throw "Unexpected user exception in $name" }
     if($name -eq 'windows') {
         if($windowIds.Count -ne 2 -or [regex]::Matches($seen,'(?m)^WM OPEN\r?$').Count -ne 3 -or $seen -match 'PANIC|MEM RECLAIM') {throw 'Window task creation/reclamation failed'}
@@ -652,6 +682,10 @@ function Check-Tasks([string]$name,[string]$seen) {
             $seen -notmatch "(?m)^WORKER END id=$third step=([0-9]|1[01])\r?$") {
             throw 'No overlapping work, foreground progress, or cooperative stop'
         }
+        if($seen -match 'SMP READY detected=\d+ online=([2-9]|\d{2,}) '){
+            if($seen -notmatch 'SMP RING3 DISPATCH pid=\d+ apic=\d+' -or $seen -notmatch 'SMP CPU id=\d+ slices=[1-9]\d* timers=\d+ calls=[1-9]\d*'){throw 'No actual AP user execution / forwarded syscall'}
+            Record-Result 'PASS remote Ring 3 slices and BSP syscall forwarding'
+        }
         Record-Result 'PASS scheduler / 2 independent workers interleave, Editor responds, third worker stops on shutdown'
     }
     if ($name -in 'preempt','preempt-legacy','preempt-pit') {
@@ -678,6 +712,10 @@ function Check-Tasks([string]$name,[string]$seen) {
             $discard -gt [Math]::Min($endA,$endB) -or $seen -notmatch "(?m)^CPU END id=$c step=[0-7]\r?$") {
             throw 'No independent progress of CPU tasks and foreground input, or shutdown failed'
         }
+        if($seen -match 'SMP READY detected=\d+ online=([2-9]|\d{2,}) '){
+            if($seen -notmatch 'SMP CPU id=\d+ slices=[1-9]\d* timers=[1-9]\d*'){throw 'AP timer did not preempt user mode'}
+            Record-Result 'PASS local APIC user quantum, register and FPU preservation'
+        }
         Record-Result "PASS preemption $name / CPU tasks $a,$b got $($preempt[$a]),$($preempt[$b]) involuntary switches / FP mode $mode / keyboard and Editor responsive"
     }
     Record-Result "PASS tasks $name / created=$last resumed=$resumes unwound=$unwinds live=0"
@@ -697,7 +735,7 @@ function Check-Interrupts([string]$name,[string]$seen) {
 }
 function Invoke-Guest([string]$name, [scriptblock]$actions, [bool]$single=$false,
                       [bool]$missing=$false, [bool]$noManager=$false, [bool]$noConio=$false,
-                      [bool]$noTui=$false,[int]$ramMiB=64,[switch]$cdBoot,[switch]$smallVideo,[switch]$nmi,[switch]$legacyCpu,[switch]$temporary,[string]$rtcBase,[string]$autoGui,[switch]$rtl8139,[switch]$disabledDrivers,[switch]$usbControllers,[switch]$uhciDevices,[switch]$uhciHub,[switch]$ohciDevices,[switch]$ehciDevices,[switch]$ehciDiagnostics,[switch]$ehci64,[switch]$xhciDevices,[switch]$xhciDiagnostics,[string]$hubProfile,[string]$hidProfile,[string]$storageProfile,[switch]$powerTransition,[switch]$noAcpi,[switch]$noHpet) {
+                      [bool]$noTui=$false,[int]$ramMiB=64,[switch]$cdBoot,[switch]$smallVideo,[switch]$nmi,[switch]$legacyCpu,[switch]$temporary,[string]$rtcBase,[string]$autoGui,[switch]$rtl8139,[switch]$disabledDrivers,[switch]$usbControllers,[switch]$uhciDevices,[switch]$uhciHub,[switch]$ohciDevices,[switch]$ehciDevices,[switch]$ehciDiagnostics,[switch]$ehci64,[switch]$xhciDevices,[switch]$xhciDiagnostics,[string]$hubProfile,[string]$hidProfile,[string]$storageProfile,[switch]$powerTransition,[switch]$noAcpi,[switch]$noHpet,[switch]$noApicCpu,[int]$cpuCount=0) {
     $log = "$name.log"
     $script:offset = 0
     $info = [Diagnostics.ProcessStartInfo]::new()
@@ -710,7 +748,7 @@ function Invoke-Guest([string]$name, [scriptblock]$actions, [bool]$single=$false
     $info.RedirectStandardError = $true
     $options = (Get-VMOptions $single $log $ramMiB ([bool]$cdBoot)) + @('-display','none','-qmp','stdio')
     if (!$cdBoot -and ($options -notcontains 'order=c' -or ($options -join ' ') -match 'cdrom|\.iso|cache=' -or
-        ($options -contains $(if($Ahci){'file=D.img,format=raw,if=none,id=os-d'}else{'file=D.img,format=raw,if=ide,index=1'})) -eq $single)) {
+        ($options -contains $(if($Ahci -or $Nvme){'file=D.img,format=raw,if=none,id=os-d'}else{'file=D.img,format=raw,if=ide,index=1'})) -eq $single)) {
         throw 'Expected a plain HDD boot with the requested disks'
     }
     if ($usbControllers) {$options+=@('-device','piix3-usb-uhci','-device','pci-ohci','-device','usb-ehci','-device','qemu-xhci')}
@@ -745,6 +783,8 @@ function Invoke-Guest([string]$name, [scriptblock]$actions, [bool]$single=$false
         $cpuIndex=[Array]::IndexOf($options,'-cpu')
         $options[$cpuIndex+1]='pentium2'
     }
+    if ($cpuCount) { $options[[Array]::IndexOf($options,'-smp')+1]="$cpuCount" }
+    if ($noApicCpu) { $options[[Array]::IndexOf($options,'-cpu')+1]+=',-apic' }
     if ($cdBoot -or $smallVideo -or $nmi -or $temporary) { $options+=@('-snapshot') }
     if($rtcBase){$options[[Array]::IndexOf($options,'-rtc')+1]="base=$rtcBase"}
     if ($noAcpi) { $options[$options.IndexOf('-machine')+1]+=',acpi=off' }
@@ -1059,6 +1099,7 @@ if($preClipboard -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard'){throw 'Selected 
 if($preClipboardLib -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard-library'){throw 'Selected image predates clipboard library support'}
 foreach ($f in (@('kernel.bin','version.txt','diskboot.bin') + @((Get-ModuleSpecs).Name))) {
     if($preClipboard -and $f -ceq 'CLIPBRD.APP'){continue}
+    if($f -ceq 'SYSTEM.LIB' -and (Test-PreSystemLibBuild $guest)){continue}
     if($preClipboardLib -and $f -ceq 'CLIPBRD.LIB'){continue}
     if($preFileOps -and $f -ceq 'FILEOPS.APP'){continue}
     if($f -ceq 'DEVICES.APP' -and (Test-PreDeviceBuild $guest)){continue}
@@ -1138,11 +1179,11 @@ function Assert-TaskSlots([string]$name,[int]$expected) {
     try {
         $count=0
         $inside=$false
-        for($x=50;$x -lt $b.Width-156;$x++){
+        for($x=50;$x -lt $b.Width-164;$x++){
             $rgb=$b.GetPixel($x,$b.Height-29).ToArgb() -band 0xffffff
-            $task=$rgb -in 0x1e334b,0x263c54
+            $task=$rgb -in 0x84c2d7,0x122836
             if($task -and !$inside){$count++}
-            if(!$task -and $rgb -ne 0x0c1929){throw "Taskbar changed theme: $name x=$x / $rgb"}
+            if(!$task -and $rgb -notin 0x1f4054,0x1b3849){throw "Taskbar changed theme: $name x=$x / $rgb"}
             $inside=$task
         }
         if($count -ne $expected){throw "Taskbar $name shows $count tasks, expected $expected"}
@@ -1153,7 +1194,7 @@ function Assert-TaskIcons([string]$name,[int[]]$colors) {
     $b=[Drawing.Bitmap]::new("$directory\$name.png")
     try {
         $count=$colors.Length
-        $span=[Math]::Min($b.Width-206,220*$count)
+        $span=[Math]::Min($b.Width-214,220*$count)
         for($i=0;$i -lt $count;$i++) {
             $left=50+[int][Math]::Floor($i*$span/$count)
             $right=50+[int][Math]::Floor(($i+1)*$span/$count)-2
@@ -1172,8 +1213,8 @@ function Assert-DesktopSelection([string]$name,[int]$row) {
     $b=[Drawing.Bitmap]::new("$directory\$name.png")
     try {
         for($i=0;$i -lt 3;$i++){
-            $want=if($i -eq $row){0x53ead3}else{0x11213b}
-            if(($b.GetPixel(18,63+78*$i).ToArgb() -band 0xffffff) -ne $want){
+            $selected=($b.GetPixel(18,63+78*$i).ToArgb() -band 0xffffff) -eq 0x397691
+            if($selected -ne ($i -eq $row)){
                 throw "Wrong desktop selection in $name / row $i"
             }
         }
@@ -1191,7 +1232,7 @@ function Assert-SettingsSidebarIcons([string]$name) {
         $navX=-1;$navY=-1
         for($y=0;$y -lt $b.Height-240 -and $navX -lt 0;$y++){
             for($x=0;$x -lt $b.Width-150;$x++){
-                if(($b.GetPixel($x,$y).ToArgb() -band 0xffffff) -eq 0xe0e9f1){$navX=$x;$navY=$y;break}
+                if(($b.GetPixel($x,$y).ToArgb() -band 0xffffff) -eq 0xdbe7ee){$navX=$x;$navY=$y;break}
             }
         }
         if($navX -lt 0){throw "Missing sidebar: $name"}
@@ -1606,7 +1647,7 @@ if($env:OS_QEMU_SETTINGS_MODULAR -eq '1') {
         try {
             for($y=0;$y -lt $bmp.Height-240 -and $navX -lt 0;$y++){
                 for($x=0;$x -lt $bmp.Width-150;$x++){
-                    if(($bmp.GetPixel($x,$y).ToArgb() -band 0xffffff) -eq 0xe0e9f1){$navX=$x;$navY=$y;break}
+                    if(($bmp.GetPixel($x,$y).ToArgb() -band 0xffffff) -eq 0xdbe7ee){$navX=$x;$navY=$y;break}
                 }
             }
         } finally {$bmp.Dispose()}
@@ -1674,7 +1715,7 @@ if($env:OS_QEMU_SETTINGS_MODULAR -eq '1') {
 
 
 # A selected group runs on a new private fixture; no skipped group reports PASS.
-if($env:OS_QEMU_STOCK_GROUP -and $env:OS_QEMU_STOCK_GROUP -notin @('preferences','defaults','desktop','many-windows','compact-windows','display','clock','icons','associations','services','window-api','low-ram','scheduler','ring3','task-manager','syscalls','memory','ipc','clipboard','clipboard-library','fileops','recursive-fileops','transfer-manager','recycle-manager','recycle-desktop','history-manager','drag-drop','file-properties','file-search','app-registry','launcher-grid','device-manager','acpi-power','hal','uefi','ahci','driver-manager','dynamic-loader','plug-and-play','usb-controller','uhci-driver','ohci-driver','ehci-driver','ehci-transfers','xhci-driver','xhci-transfers','usb-hub','usb-hid','usb-storage','usb-iso','usb-storage-multi','usb-storage-gui','partitions','context-menu','files-context','multi-selection','desktop-selection','selection-pages','applications','editor','editor-clipboard','editor-clipboard-large','clipboard-history','double-click','windows','cache','storage','desktop-folder','negative','pages')){throw "Unknown stock acceptance group"}
+if($env:OS_QEMU_STOCK_GROUP -and $env:OS_QEMU_STOCK_GROUP -notin @('preferences','defaults','desktop','many-windows','compact-windows','display','clock','icons','associations','services','window-api','low-ram','scheduler','ring3','task-manager','syscalls','memory','ipc','clipboard','clipboard-library','fileops','recursive-fileops','transfer-manager','recycle-manager','recycle-desktop','history-manager','drag-drop','file-properties','file-search','app-registry','launcher-grid','device-manager','acpi-power','hal','apic','smp','smp-kernel','smp-subsystems','smp-shared','smp-shared-lifetime','smp-ipc','smp-sync','smp-sync-lifetime','smp-vmm','smp-files','smp-cache','system-api','smp-budget','uefi','ahci','nvme','driver-manager','dynamic-loader','plug-and-play','usb-controller','uhci-driver','ohci-driver','ehci-driver','ehci-transfers','xhci-driver','xhci-transfers','usb-hub','usb-hid','usb-storage','usb-iso','usb-storage-multi','usb-storage-gui','partitions','context-menu','files-context','multi-selection','desktop-selection','selection-pages','applications','editor','editor-clipboard','editor-clipboard-large','clipboard-history','double-click','windows','cache','storage','desktop-folder','negative','pages')){throw "Unknown stock acceptance group"}
 function Test-StockGroup([string]$name){ return (!$env:OS_QEMU_STOCK_GROUP -or $env:OS_QEMU_STOCK_GROUP -eq $name) }
 
 function Test-SettingsPersistence {
@@ -1787,7 +1828,7 @@ Invoke-Guest 'desktop-multi' {
     Assert-TaskSlots 'projected-original' 1
     $console=[Drawing.Bitmap]::new("$directory\projected-original.png")
     try {
-        foreach($point in @(@(65,110,0xe0e9f1),@(85,90,0xe0e9f1),@(735,110,0xf4f7fa),@(85,505,0xe0e9f1))){
+        foreach($point in @(@(65,110,0xdbe7ee),@(85,90,0xdbe7ee),@(735,110,0xf4f7fa),@(85,505,0xdbe7ee))){
             if(($console.GetPixel($point[0],$point[1]).ToArgb() -band 0xffffff) -ne $point[2]){
                 throw "Native Settings client has a mismatched background at $point"
             }
@@ -2012,13 +2053,27 @@ function Assert-Pixel([string]$name,[int]$x,[int]$y,[int]$rgb,[bool]$equal=$true
         if(($actual -eq $rgb) -ne $equal){throw "Unexpected pixel in $name at ${x},${y}: $actual, expected $rgb (equal=$equal)"}
     } finally {$b.Dispose()}
 }
+# Filesystem events and compositor publication are asynchronous. Wait for the
+# actual icon pixel, then take the named screenshot; retain the same assertion.
+function Wait-IconPixel([string]$name,[int]$x,[int]$y,[int]$rgb,[bool]$equal=$true) {
+    Add-Type -AssemblyName System.Drawing
+    $end=[DateTime]::UtcNow.AddSeconds(6)
+    do {
+        Screenshot $name
+        $b=[Drawing.Bitmap]::new("$directory\$name.png")
+        try { $actual=$b.GetPixel($x,$y).ToArgb() -band 0xffffff } finally {$b.Dispose()}
+        if(($actual -eq $rgb) -eq $equal){return}
+        Start-Sleep -Milliseconds 100
+    } while([DateTime]::UtcNow -lt $end)
+    throw "Desktop icon did not refresh: $name at ${x},${y}, actual=$actual expected=$rgb equal=$equal"
+}
 function Assert-FileIconColors([string]$name,[int[]]$colors) {
     Add-Type -AssemblyName System.Drawing
     $b=[Drawing.Bitmap]::new("$directory\$name.png")
     try {
         $found=@{}
-        # The maximized Files list starts at x=125, with 16-pixel icons at x=132.
-        for($y=119;$y -lt 532;++$y){for($x=132;$x -lt 154;++$x){$found[($b.GetPixel($x,$y).ToArgb() -band 0xffffff)]=$true}}
+        # The maximized Files list starts at x=139, with 22-pixel icons at x=146.
+        for($y=119;$y -lt 532;++$y){for($x=146;$x -lt 168;++$x){$found[($b.GetPixel($x,$y).ToArgb() -band 0xffffff)]=$true}}
         foreach($rgb in $colors){if(!$found.ContainsKey($rgb)){throw "Missing file icon color $rgb in $name"}}
     } finally {$b.Dispose()}
 }
@@ -2031,15 +2086,15 @@ function Assert-ShortcutPair([string]$program,[int]$programRow,[string]$shortcut
         $ay=121+26*$programRow;$by=121+26*$shortcutRow;$matched=0
         for($y=0;$y -lt 22;++$y){for($x=0;$x -lt 22;++$x){
             if($x -lt 9 -and $y -ge 12){continue} # arrow overlay
-            $rgb=$a.GetPixel(132+$x,$ay+$y).ToArgb() -band 0xffffff
-            if($rgb -in 0xc1e1f2,0xf1f5f8,0xffffff){continue}
-            if(($b.GetPixel(132+$x,$by+$y).ToArgb() -band 0xffffff) -ne $rgb){throw "Shortcut target icon differs: $shortcut row $shortcutRow"}
+            $rgb=$a.GetPixel(146+$x,$ay+$y).ToArgb() -band 0xffffff
+            if($rgb -in 0xc5e1ec,0xe9f1f6,0xf4f8fb,0xffffff){continue}
+            if(($b.GetPixel(146+$x,$by+$y).ToArgb() -band 0xffffff) -ne $rgb){throw "Shortcut target icon differs: $shortcut row $shortcutRow"}
             ++$matched
         }}
         if($matched -lt 10){throw "Missing target art on $shortcut row $shortcutRow"}
-        if(($a.GetPixel(132,$ay+12).ToArgb() -band 0xffffff) -eq 0x274d76 -or
-           ($b.GetPixel(132,$by+12).ToArgb() -band 0xffffff) -ne 0x274d76 -or
-           ($b.GetPixel(133,$by+13).ToArgb() -band 0xffffff) -ne 0xe5f3ff){throw "Missing or unexpected shortcut arrow: $shortcut row $shortcutRow"}
+        if(($a.GetPixel(146,$ay+12).ToArgb() -band 0xffffff) -eq 0x274d76 -or
+           ($b.GetPixel(146,$by+12).ToArgb() -band 0xffffff) -ne 0x274d76 -or
+           ($b.GetPixel(147,$by+13).ToArgb() -band 0xffffff) -ne 0xe5f3ff){throw "Missing or unexpected shortcut arrow: $shortcut row $shortcutRow"}
     } finally {$a.Dispose();$b.Dispose()}
 }
 if(Test-StockGroup 'icons'){
@@ -2058,8 +2113,7 @@ Invoke-Guest 'desktop-live-icons' {
     Send-Keys 'f7' 'F7 input'
     Send-Keys 'l i v e ret' 'MKDIR C:\DESKTOP\live'
     Start-Sleep -Milliseconds 300
-    Screenshot 'desktop-live-folder'
-    Assert-Pixel 'desktop-live-folder' 42 272 0xffe39a
+    Wait-IconPixel 'desktop-live-folder' 42 272 0xffe39a
     Assert-TaskSlots 'desktop-live-folder' 1
     # The new icon is interactive before the originating Files is closed.
     Move-To 45 276
@@ -2080,16 +2134,14 @@ Invoke-Guest 'desktop-live-icons' {
         Send-Keys 'y' 'REMOVED C:\DESKTOP\live'
     }
     Start-Sleep -Milliseconds 300
-    Screenshot 'desktop-live-deleted'
-    Assert-Pixel 'desktop-live-deleted' 42 272 0xffe39a $false
+    Wait-IconPixel 'desktop-live-deleted' 42 272 0xffe39a $false
     Assert-TaskSlots 'desktop-live-deleted' 1
     Send-Keys 'backspace' 'OPEN C:\'
     Send-Keys 'home f5' 'CLIPBOARD C:\HELLO.TXT'
     Send-Keys 'd' 'OPEN C:\DESKTOP'
     Send-Keys 'f6' 'COPY C:\HELLO.TXT -> C:\DESKTOP\HELLO.TXT'
     Start-Sleep -Milliseconds 300
-    Screenshot 'desktop-live-copied'
-    Assert-Pixel 'desktop-live-copied' 45 265 0xf5faff
+    Wait-IconPixel 'desktop-live-copied' 45 265 0xf5faff
     Assert-TaskSlots 'desktop-live-copied' 1
     if(Test-Path -LiteralPath "$guest\RECYCLE.APP"){
         Send-Keys 'delete' 'DELETE CONFIRM'
@@ -2099,13 +2151,15 @@ Invoke-Guest 'desktop-live-icons' {
         Send-Keys 'y' 'REMOVED C:\DESKTOP\HELLO.TXT'
     }
     Start-Sleep -Milliseconds 300
-    Screenshot 'desktop-live-copy-removed'
-    Assert-Pixel 'desktop-live-copy-removed' 45 265 0xf5faff $false
+    Wait-IconPixel 'desktop-live-copy-removed' 45 265 0xf5faff $false
     Send-Keys 'f11' 'FILES GUI MAXIMIZED'
     Screenshot 'file-icons-shortcuts'
     Assert-FileIconColors 'file-icons-shortcuts' @(0x274d76,0xffe39a,0xf6b64e,0x2791a3)
     Send-Keys 'backspace' 'OPEN C:\'
-    Send-Keys 'home down down ret' 'OPEN C:\OS'
+    Send-Keys 'home down down'
+    $selected=[regex]::Matches((Read-Serial),'(?im)^SELECT ([^\r\n]+)') | Select-Object -Last 1
+    if(!$selected -or $selected.Groups[1].Value -ine 'OS'){Send-Keys 'down' 'SELECT OS'}
+    Send-Keys 'ret' 'OPEN C:\OS'
     Start-Sleep -Milliseconds 250
     Screenshot 'file-icons-system'
     Assert-FileIconColors 'file-icons-system' @(0x2e4658,0xf5faff,0xffce6a)
@@ -2113,7 +2167,8 @@ Invoke-Guest 'desktop-live-icons' {
     Start-Sleep -Milliseconds 250
     Screenshot 'file-icons-drivers'
     Assert-FileIconColors 'file-icons-drivers' @(0x245a55)
-    Send-Keys 'backspace down ret' 'OPEN C:\OS\APPS'
+    Send-Keys 'backspace' 'OPEN C:\OS'
+    Send-Keys 'home down down down ret' 'OPEN C:\OS\APPS'
     Start-Sleep -Milliseconds 250
     Screenshot 'file-icons-applications'
     Assert-FileIconColors 'file-icons-applications' @(0xffe39a,0xf6b64e,0x2791a3)
@@ -2136,7 +2191,10 @@ Invoke-Guest 'desktop-live-icons' {
     Send-Keys 'esc' 'WM CLOSE'
     Wait-Serial 'READY'
     Send-Keys 'backspace' 'OPEN C:\'
-    Send-Keys 'home down down ret' 'OPEN C:\OS'
+    Send-Keys 'home down down'
+    $selected=[regex]::Matches((Read-Serial),'(?im)^SELECT ([^\r\n]+)') | Select-Object -Last 1
+    if(!$selected -or $selected.Groups[1].Value -ine 'OS'){Send-Keys 'down' 'SELECT OS'}
+    Send-Keys 'ret' 'OPEN C:\OS'
     Send-Keys 'end up ret' 'OPEN C:\OS\LIBS'
     Start-Sleep -Milliseconds 250
     Screenshot 'file-icons-libraries'
@@ -2427,8 +2485,8 @@ Invoke-Guest 'task-manager-text' {
     Send-Keys 'esc' 'APPLICATIONS READY'
     Send-Keys 'end ret' 'SETTINGS READY'
     Send-Keys 'f1' 'TASK LIST READY'
-    Wait-Serial 'TASK STATS REFRESH'
-    Start-Sleep -Milliseconds 100
+    # CPU.APP is intentionally finite (four seconds). Do not spend a second
+    # waiting for a periodic refresh before selecting the termination target.
     Screenshot 'task-manager-cpu-live'
     Send-Keys 'home delete'
     Screenshot 'task-manager-cpu-confirm'
@@ -2513,7 +2571,10 @@ if((Test-StockGroup 'device-manager') -and !(Test-PreDeviceBuild $guest)){
         Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
         Send-Keys 'home ret' 'FILES GUI READY'
         Send-Keys 'ret' 'OPEN C:\'
-        Send-Keys 'home down down ret' 'OPEN C:\OS'
+        Send-Keys 'home down down'
+        $selected=[regex]::Matches((Read-Serial),'(?im)^SELECT ([^\r\n]+)') | Select-Object -Last 1
+        if(!$selected -or $selected.Groups[1].Value -ine 'OS'){Send-Keys 'down' 'SELECT OS'}
+        Send-Keys 'ret' 'OPEN C:\OS'
         Send-Keys 'home down down down ret' 'OPEN C:\OS\Apps'
         if(Test-PreSearchBuild $guest){Send-Keys 'end ret' 'OPEN C:\OS\Apps\Settings'}else{Send-Keys 'end up ret' 'OPEN C:\OS\Apps\Settings'}
         Send-Keys $(if(Test-PreModuleBuild $guest 'POWER.APP' 33){'end ret'}else{'end up ret'}) 'LOAD C:\OS\APPS\SETTINGS\DEVICES.APP'
@@ -2724,6 +2785,44 @@ if($env:OS_QEMU_STOCK_GROUP -eq 'ahci'){
     & "$root\tests\verify-usb-image.ps1" "$directory\D.img" -Name "files.app" -Reference "$guest\FILES.APP" | ForEach-Object {Record-Result $_}
     Record-Result 'PASS AHCI boot, two SATA disks, C to D copy, clean DMA shutdown'
 }
+if($env:OS_QEMU_STOCK_GROUP -eq 'nvme'){
+    if(!$Nvme){throw 'NVME test requires vm.ps1 -Nvme'}
+    Invoke-Guest 'nvme-copy' {
+        $seen=Read-Serial
+        if($seen -notmatch 'NVME CONTROLLER READY' -or ([regex]::Matches($seen,'NVME NAMESPACE id=')).Count -ne 2 -or $seen -notmatch 'DRIVER NVME.BOOT'){throw 'NVME controller or disk missing'}
+        if($gptBoot -and $seen -notmatch 'UEFI GPT SYSTEM PARTITION MATCH C'){throw 'GPT boot target was not selected by GUID'}
+        Send-Keys 'home ret' 'OPEN C:\'
+        Send-Keys 'home f5' 'CLIPBOARD C:\HELLO.TXT'
+        Send-Keys 'backspace down ret' 'OPEN D:\'
+        Send-Keys 'f6' 'COPY C:\HELLO.TXT -> D:\HELLO.TXT'
+        Send-Keys 'backspace up ret' 'OPEN C:\'
+        Send-Keys 'home down down'
+        $selected=[regex]::Matches((Read-Serial),'(?im)^SELECT ([^\r\n]+)') | Select-Object -Last 1
+        if(!$selected -or $selected.Groups[1].Value -ine 'OS'){Send-Keys 'down' 'SELECT OS'}
+        Send-Keys 'ret' 'OPEN C:\OS'
+        Send-Keys 'home down down down ret' 'OPEN C:\OS\APPS'
+        Send-Keys 'home f5' 'CLIPBOARD C:\OS\APPS\FILES.APP'
+        Send-Keys 'backspace backspace backspace down ret' 'OPEN D:\'
+        Send-Keys 'f6' 'COPY C:\OS\APPS\FILES.APP -> D:\FILES.APP'
+        Send-Keys 'esc' 'DESKTOP READY'
+    } -ramMiB $(if($Uefi){128}else{64})
+    $seen=[IO.File]::ReadAllText("$directory\nvme-copy.log")
+    if($seen -notmatch 'NVME SHUTDOWN OK' -or $seen -notmatch 'HAL EXIT clean' -or $seen -match 'NVME (QUEUE TIMEOUT|COMMAND ERROR)'){throw 'NVME transfer or cleanup failure'}
+    & "$root\tests\verify-usb-image.ps1" "$directory\D.img" | ForEach-Object {Record-Result $_}
+    & "$root\tests\verify-usb-image.ps1" "$directory\D.img" -Name "files.app" -Reference "$guest\FILES.APP" | ForEach-Object {Record-Result $_}
+    Record-Result 'PASS NVME boot, two NVMe namespaces, C to D copy, clean DMA shutdown'
+    Invoke-Guest 'nvme-single' {
+        $seen=Read-Serial
+        if(([regex]::Matches($seen,'NVME NAMESPACE id=')).Count -ne 1){throw 'Expected one namespace'}
+        if($seen -notmatch 'NVME NAMESPACE id=1 '){throw 'Expected namespace 1'}
+        Send-Keys 'home ret' 'OPEN C:\'
+        Send-Keys 'home f3' 'VIEW C:\HELLO.TXT'
+        Send-Keys 'esc esc' 'DESKTOP READY'
+    } $true -ramMiB $(if($Uefi){128}else{64})
+    $seen=[IO.File]::ReadAllText("$directory\nvme-single.log")
+    if($seen -notmatch 'NVME SHUTDOWN OK' -or $seen -notmatch 'HAL EXIT clean'){throw 'Single namespace cleanup failed'}
+    Record-Result 'PASS NVME single namespace, offline D, clean shutdown'
+}
 if($env:OS_QEMU_STOCK_GROUP -eq 'uefi'){
     if(!$Uefi){throw 'UEFI test requires vm.ps1 -Uefi'}
     Invoke-Guest 'uefi-hdd' {
@@ -2747,6 +2846,337 @@ if($env:OS_QEMU_STOCK_GROUP -eq 'uefi'){
     $seen=[IO.File]::ReadAllText("$directory\uefi-hdd.log")
     if($seen -notmatch '(?m)^HAL EXIT clean\r?$' -or $seen -notmatch '(?m)^ACPI S5\r?$'){throw 'UEFI cleanup or ACPI shutdown failed'}
     Record-Result 'PASS UEFI HDD, shared IA-32 HAL, C/D copy, GOP GUI, Task Manager, clean ACPI shutdown'
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'smp-budget'){
+    Invoke-Guest 'smp-budget' {
+        $seen=Read-Serial
+        $m=[regex]::Match($seen,'SMP READY detected=24 online=(\d+) ')
+        if(!$m.Success -or [int]$m.Groups[1].Value -ge 24 -or [int]$m.Groups[1].Value -lt 2 -or $seen -notmatch 'SMP AP DEFERRED: RAM budget'){throw 'Low-RAM AP budget did not limit startup'}
+        Send-Keys 'esc' 'DESKTOP READY'
+    } -cpuCount 24 -ramMiB 3 -temporary
+    $seen=[IO.File]::ReadAllText("$directory\smp-budget.log")
+    if($seen -notmatch 'SMP EXIT online=1 ' -or $seen -notmatch 'MEM EXIT blocks=0'){throw 'Low-RAM AP cleanup failed'}
+    Record-Result 'PASS SMP RAM budget, single BSP fallback for remaining APs, clean shutdown'
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'system-api'){
+    if(Test-PreSystemLibBuild $guest){throw 'Selected build predates SYSTEM.LIB'}
+    function Exercise-SystemApi {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        for($i=0;$i -lt 3;++$i){Send-Keys 'q';Wait-Serial 'SYSTEM API CHECK PASS' 15}
+        Send-Keys 'esc' 'DESKTOP READY'
+    }
+    foreach($cpu in 1,2,4){
+        $name="system-api-$cpu"
+        Invoke-Guest $name {Exercise-SystemApi} -cpuCount $cpu -ramMiB 64 -temporary
+        $seen=[IO.File]::ReadAllText("$directory\$name.log")
+        if($seen -match 'SYSTEM API CHECK ERROR|SYSTEM WORKER ERROR|USER FAULT|PANIC' -or
+            [regex]::Matches($seen,'(?m)^SYSTEM API CHECK PASS\r?$').Count -ne 3 -or
+            [regex]::Matches($seen,'(?m)^SYSTEM WORKER READY\r?$').Count -ne 3 -or
+            $seen -notmatch '(?m)^LIB MAP .* slot=5 .* users=2\r?$'){
+            throw "SYSTEM.LIB compatibility/sharing failed: $name"
+        }
+        Record-Result "PASS Unified System API $name / version negotiation, status, memory, IPC, SHM, sync, process and shared library"
+    }
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'smp-cache'){
+    function Exercise-Cache {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'e';Wait-Serial 'FS CACHE CHECK PASS' 120
+        Send-Keys 'esc' 'DESKTOP READY'
+    }
+    $profile=if($Ahci){'ahci'}else{'ide'}
+    foreach($config in @(@(1,64),@(4,64),@(1,8))){
+        $cores=$config[0];$ram=$config[1];$name="smp-cache-$profile-$cores-$ram"
+        Invoke-Guest $name {Exercise-Cache} -cpuCount $cores -ramMiB $ram -temporary
+        $seen=[IO.File]::ReadAllText("$directory\$name.log")
+        $metric=[regex]::Match($seen,'(?m)^CACHE EXIT pages=(\d+) pins=(\d+) hits=(\d+) misses=(\d+) snapshots=(\d+) evictions=(\d+) invalidations=(\d+) peak=(\d+)\r?$')
+        $ap=[regex]::Match($seen,'(?m)^FS CACHE remote=(\d+) active=(\d+)\r?$')
+        $workers=[regex]::Match($seen,'(?m)^SMP CACHE ACTIVE peak=(\d+) active=(\d+)\r?$')
+        if(!$metric.Success -or !$ap.Success -or !$workers.Success -or $metric.Groups[1].Value -ne '0' -or $metric.Groups[2].Value -ne '0' -or $ap.Groups[2].Value -ne '0' -or $workers.Groups[2].Value -ne '0' -or $seen -notmatch 'MEM EXIT blocks=0' -or [regex]::Matches($seen,'(?m)^FILEINFO VERIFY PASS\r?$').Count -ne 4){throw "Cache lifetime failure $name"}
+        $wb=[regex]::Match($seen,'(?m)^WRITEBACK EXIT queued=(\d+) flushes=(\d+) failed=(\d+) active=(\d+)\r?$')
+        if(!$wb.Success -or $wb.Groups[3].Value -ne '0' -or $wb.Groups[4].Value -ne '0'){throw "Write-back lifetime failure $name"}
+        if($cores -eq 4 -and $ram -eq 64 -and ([int]$wb.Groups[1].Value -eq 0 -or [int]$wb.Groups[2].Value -eq 0)){throw "No staged write-back work $name"}
+        if(($cores -eq 1 -or $ram -eq 8) -and $wb.Groups[1].Value -ne '0'){throw "Unexpected scoped write-back $name"}
+        $snapshots=[int]$metric.Groups[5].Value;$remote=[int]$ap.Groups[1].Value;$peak=[int]$workers.Groups[1].Value
+        if($ram -eq 64 -and ($snapshots -lt 100 -or [int]$metric.Groups[7].Value -eq 0)){throw "Cache hit/invalidation missing $name"}
+        if($ram -eq 8 -and ([int]$metric.Groups[8].Value -ne 0 -or $snapshots -ne 0)){throw "Cache must yield to low RAM $name"}
+        if($cores -eq 4 -and ($remote -eq 0 -or $peak -eq 0)){throw "Cache AP work missing $name"}
+        if($cores -eq 1 -and $remote -ne 0){throw "Cache AP work on UP $name"}
+        Record-Result "PASS cache $name snapshots=$snapshots remote=$remote apPeak=$peak peakPages=$($metric.Groups[8].Value) invalidations=$($metric.Groups[7].Value)"
+    }
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'smp-files'){
+    function Exercise-ConcurrentFiles {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'p';Wait-Serial 'FS CONCURRENT CHECK PASS' 120
+        Send-Keys 'esc' 'DESKTOP READY'
+    }
+    $profile=if($Ahci){'ahci'}else{'ide'}
+    foreach($cores in @(1,4)){
+        $name="smp-files-$profile-$cores"
+        # Physical-controller overlap must be tested with cold I/O, not
+        # short cached copies. 16 MiB exercises the automatic no-cache policy.
+        Invoke-Guest $name {Exercise-ConcurrentFiles} -cpuCount $cores -ramMiB 16 -temporary
+        $seen=[IO.File]::ReadAllText("$directory\$name.log")
+        $metric=[regex]::Match($seen,'(?m)^FS CONCURRENT peak=(\d+) remote=(\d+) fallback=(\d+) active=(\d+)\r?$')
+        if($seen -notmatch '(?m)^CACHE EXIT pages=0 pins=0 hits=0 misses=\d+ snapshots=0 evictions=0 invalidations=0 peak=0\r?$'){throw "Physical I/O test unexpectedly used the cache: $name"}
+        if(!$metric.Success -or $metric.Groups[4].Value -ne '0' -or $seen -notmatch 'MEM EXIT blocks=0' -or [regex]::Matches($seen,'(?m)^FILEINFO VERIFY PASS\r?$').Count -ne 2 -or $seen -match 'FILEINFO VERIFY ERROR|FS CONCURRENT CHECK ERROR|PANIC'){throw "Concurrent file lifetime failure: $name"}
+        $peak=[int]$metric.Groups[1].Value;$remote=[int]$metric.Groups[2].Value
+        if($cores -eq 1 -and $remote -ne 0){throw "UP used an AP: $name"}
+        if($cores -gt 1 -and $remote -eq 0){throw "No AP storage execution: $name"}
+        if($profile -eq 'ide' -and $peak -ne 1){throw "Shared IDE channel was not serialized: $name"}
+        if($profile -eq 'ahci' -and $cores -gt 1 -and $peak -lt 2){throw "No overlap on independent AHCI ports: $name"}
+        $active=[regex]::Match($seen,'(?m)^SMP STORAGE ACTIVE peak=(\d+) active=(\d+)\r?$')
+        $jobs=0;foreach($m in [regex]::Matches($seen,'(?m)^SMP STORAGE id=\d+ jobs=(\d+)\r?$')){$jobs+=[int]$m.Groups[1].Value}
+        if(!$active.Success -or $active.Groups[2].Value -ne '0' -or $jobs -ne $remote){throw "AP storage accounting mismatch: $name"}
+        $apPeak=[int]$active.Groups[1].Value
+        if(($cores -eq 1 -and $apPeak -ne 0) -or ($cores -gt 1 -and $apPeak -lt 1) -or ($profile -eq 'ide' -and $apPeak -gt 1)){throw "Invalid AP overlap: $name"}
+        if($profile -eq 'ahci' -and $cores -gt 1 -and $apPeak -lt 2){throw "No simultaneous AP work: $name"}
+        Record-Result "PASS Concurrent files $name peak=$peak remote=$remote apPeak=$apPeak"
+    }
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'smp-vmm'){
+    function Exercise-Vmm {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'down' 'TOOL SELECT CPU.APP'
+        for($i=0;$i -lt 4;++$i){Send-Keys 'ret' 'TOOL START CPU.APP'}
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        for($i=0;$i -lt 3;++$i){Send-Keys 'x';Wait-Serial 'VMM CONCURRENT CHECK PASS' 120}
+        Send-Keys 'esc' 'DESKTOP READY'
+    }
+    Invoke-Guest 'smp-vmm-one' {Exercise-Vmm} -cpuCount 1 -ramMiB 64 -temporary
+    Invoke-Guest 'smp-vmm-two' {Exercise-Vmm} -cpuCount 2 -ramMiB 64 -temporary
+    Invoke-Guest 'smp-vmm-four' {Exercise-Vmm} -cpuCount 4 -ramMiB 64 -temporary
+    Invoke-Guest 'smp-vmm-eight' {Exercise-Vmm} -cpuCount 8 -ramMiB 64 -temporary
+    foreach($name in @('smp-vmm-one','smp-vmm-two','smp-vmm-four','smp-vmm-eight')){
+        $seen=[IO.File]::ReadAllText("$directory\$name.log")
+        $rows=[regex]::Matches($seen,'(?m)^SMP VMM id=(\d+) alloc=(\d+) free=(\d+) rejected=(\d+) deferred=(\d+) staleFaults=(\d+)\r?$')
+        $metric=[regex]::Match($seen,'(?m)^VMM CONCURRENT transactions=(\d+) maxActive=(\d+)\r?$')
+        $totals=@(0,0,0,0,0)
+        foreach($row in $rows){for($j=0;$j -lt 5;++$j){$totals[$j]+=[int]$row.Groups[$j+2].Value}}
+        if(!$metric.Success -or $seen -notmatch 'VMM EXIT live=0' -or $seen -notmatch 'MEM EXIT blocks=0'){throw "Missing VMM teardown evidence: $name"}
+        if($name -eq 'smp-vmm-one'){
+            if($rows.Count){throw 'Unexpected AP execution in UP scenario'}
+        }elseif($totals -contains 0 -or [int]$metric.Groups[2].Value -lt 2){throw "No concurrent VMM evidence: $name totals=$totals peak=$($metric.Groups[2].Value)"}
+        Record-Result "PASS Concurrent VMM $name AP alloc=$($totals[0]) free=$($totals[1]) rejected=$($totals[2]) deferred=$($totals[3]) staleFaults=$($totals[4]) peak=$($metric.Groups[2].Value)"
+    }
+}
+if($env:OS_QEMU_STOCK_GROUP -in @('smp-subsystems','smp-shared','smp-ipc','smp-sync')){
+    $rounds=if($env:OS_SMP_SUBSYSTEM_ROUNDS){[int]$env:OS_SMP_SUBSYSTEM_ROUNDS}else{3}
+    if($rounds -lt 1 -or $rounds -gt 100){throw 'OS_SMP_SUBSYSTEM_ROUNDS must be between 1 and 100'}
+    function Exercise-Subsystems {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'down' 'TOOL SELECT CPU.APP'
+        for($i=0;$i -lt 4;++$i){Send-Keys 'ret' 'TOOL START CPU.APP'}
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        for($i=0;$i -lt $rounds;++$i){Send-Keys 't';Wait-Serial 'CONCURRENT CHECK PASS' 45}
+        Send-Keys 'esc' 'DESKTOP READY'
+    }
+    Invoke-Guest 'smp-subsystems-two' {Exercise-Subsystems} -cpuCount 2 -ramMiB 64 -temporary
+    Invoke-Guest 'smp-subsystems-four' {Exercise-Subsystems} -cpuCount 4 -ramMiB 64 -temporary
+    Invoke-Guest 'smp-subsystems-one' {Exercise-Subsystems} -cpuCount 1 -ramMiB 64 -temporary
+    $cases=@('smp-subsystems-two','smp-subsystems-four','smp-subsystems-one')
+    if($env:OS_QEMU_STOCK_GROUP -in @('smp-shared','smp-ipc','smp-sync')){
+        Invoke-Guest 'smp-subsystems-eight' {Exercise-Subsystems} -cpuCount 8 -ramMiB 64 -temporary
+        $cases+='smp-subsystems-eight'
+    }
+    foreach($name in $cases){
+        $seen=[IO.File]::ReadAllText("$directory\$name.log")
+        if($seen -match 'CONCURRENT (?:CHECK|PEER) ERROR|SMP FATAL|PANIC' -or
+           [regex]::Matches($seen,'(?m)^CONCURRENT CHECK PASS\r?$').Count -ne $rounds -or
+           [regex]::Matches($seen,'(?m)^CONCURRENT PEER PASS\r?$').Count -ne $rounds){throw "Concurrent workload failed: $name"}
+        $rows=[regex]::Matches($seen,'(?m)^SMP SUBSYSTEMS id=(\d+) ipc=(\d+) shared=(\d+) sync=(\d+) memory=(\d+) fileWatch=(\d+)\r?$')
+        $totals=@(0,0,0,0,0)
+        foreach($row in $rows){for($j=0;$j -lt 5;++$j){$totals[$j]+=[int]$row.Groups[$j+2].Value}}
+        if($name -ne 'smp-subsystems-one' -and $totals -contains 0){throw "No AP evidence for one or more subsystems: $name $totals"}
+        if($name -eq 'smp-subsystems-one' -and $rows.Count){throw 'Unexpected AP execution in UP scenario'}
+        if($env:OS_QEMU_STOCK_GROUP -in @('smp-shared','smp-ipc','smp-sync')){
+            if([regex]::Matches($seen,'(?m)^SHARED CONCURRENT PASS\r?$').Count -ne 2*$rounds -or
+               $seen -notmatch 'SHM EXIT objects=0 mappings=0 pages=0' -or
+               $seen -notmatch 'MEM EXIT blocks=0'){throw "Shared lifecycle failure: $name"}
+            $shmRows=[regex]::Matches($seen,'(?m)^SMP SHARED id=(\d+) create=(\d+) map=(\d+) unmap=(\d+) close=(\d+) revoke=(\d+) deferred=(\d+)\r?$')
+            $shm=@(0,0,0,0,0,0)
+            foreach($row in $shmRows){for($j=0;$j -lt 6;++$j){$shm[$j]+=[int]$row.Groups[$j+2].Value}}
+            if($name -eq 'smp-subsystems-one'){if($shmRows.Count){throw 'Unexpected AP shared operations on UP'}}
+            elseif(!$shm[0] -or !$shm[1] -or !$shm[2] -or !$shm[3] -or !$shm[4] -or !$shm[5]){
+                throw "Missing AP successful shared operations or fallback: $name $shm"
+            }
+            Record-Result "PASS Concurrent SHM $name AP create=$($shm[0]) map=$($shm[1]) unmap=$($shm[2]) close=$($shm[3]) revoke=$($shm[4]) deferred=$($shm[5])"
+        }
+        if($env:OS_QEMU_STOCK_GROUP -eq 'smp-ipc'){
+            if([regex]::Matches($seen,'(?m)^IPC CONCURRENT PASS\r?$').Count -ne 2*$rounds -or
+               [regex]::Matches($seen,'(?m)^IPC REOPEN PASS\r?$').Count -ne $rounds -or
+               $seen -notmatch 'IPC EXIT endpoints=0 queued=0' -or
+               $seen -notmatch 'MEM EXIT blocks=0'){throw "IPC lifecycle failure: $name"}
+            $ipcRows=[regex]::Matches($seen,'(?m)^SMP IPC id=(\d+) send=(\d+) receive=(\d+) reply=(\d+) readyWait=(\d+) deferred=(\d+)\r?$')
+            $counts=@(0,0,0,0,0)
+            foreach($row in $ipcRows){for($j=0;$j -lt 5;++$j){$counts[$j]+=[int]$row.Groups[$j+2].Value}}
+            $parallel=[regex]::Match($seen,'(?m)^IPC CONCURRENT leases=(\d+) peak=(\d+) active=(\d+)\r?$')
+            if(!$parallel.Success -or [int]$parallel.Groups[3].Value){throw "Leaked IPC queue lease: $name"}
+            if($name -eq 'smp-subsystems-one'){
+                if($ipcRows.Count -or [int]$parallel.Groups[1].Value){throw 'Unexpected SMP IPC operations on UP'}
+            }elseif($counts -contains 0 -or [int]$parallel.Groups[1].Value -eq 0 -or [int]$parallel.Groups[2].Value -lt 2){
+                throw "Missing successful AP send/receive/reply/ready wait or broker fallback: $name $counts"
+            }
+            Record-Result "PASS Concurrent IPC $name AP send=$($counts[0]) receive=$($counts[1]) reply=$($counts[2]) readyWait=$($counts[3]) deferred=$($counts[4]) peak=$($parallel.Groups[2].Value)"
+        }
+        if($env:OS_QEMU_STOCK_GROUP -eq 'smp-sync'){
+            if([regex]::Matches($seen,'(?m)^SYNC CONCURRENT PASS\r?$').Count -ne 2*$rounds -or
+               $seen -notmatch 'SYNC EXIT objects=0 waiters=0 held=0' -or
+               $seen -notmatch 'MEM EXIT blocks=0'){throw "Sync lifecycle failure: $name"}
+            $syncRows=[regex]::Matches($seen,'(?m)^SMP SYNC id=(\d+) wait=(\d+) signal=(\d+) readyWait=(\d+) wake=(\d+) deferred=(\d+)\r?$')
+            $syncCounts=@(0,0,0,0,0)
+            foreach($row in $syncRows){for($j=0;$j -lt 5;++$j){$syncCounts[$j]+=[int]$row.Groups[$j+2].Value}}
+            $syncParallel=[regex]::Match($seen,'(?m)^SYNC CONCURRENT leases=(\d+) peak=(\d+) active=(\d+) pending=(\d+)\r?$')
+            $syncIpi=[regex]::Match($seen,'(?m)^SMP SYNC IPI sent=(\d+) received=(\d+)\r?$')
+            if(!$syncParallel.Success -or [int]$syncParallel.Groups[3].Value -or [int]$syncParallel.Groups[4].Value -or !$syncIpi.Success){throw "Leaked synchronization lease or wait record: $name"}
+            if($name -eq 'smp-subsystems-one'){
+                if($syncRows.Count -or [int]$syncParallel.Groups[1].Value -or [int]$syncIpi.Groups[1].Value){throw 'Unexpected AP sync operations on UP'}
+            }elseif($syncCounts -contains 0 -or [int]$syncParallel.Groups[2].Value -lt 2 -or ![int]$syncIpi.Groups[1].Value -or ![int]$syncIpi.Groups[2].Value){
+                throw "Missing AP concurrent wait/signal/handoff/fallback or wake IPI: $name $syncCounts"
+            }
+            Record-Result "PASS Concurrent Sync $name AP wait=$($syncCounts[0]) signal=$($syncCounts[1]) timedReady=$($syncCounts[2]) completions=$($syncCounts[3]) deferred=$($syncCounts[4]) peak=$($syncParallel.Groups[2].Value) IPI=$($syncIpi.Groups[2].Value)"
+        }
+        Record-Result "PASS Concurrent subsystems $name AP ipc=$($totals[0]) shared=$($totals[1]) sync=$($totals[2]) memory=$($totals[3]) fileWatch=$($totals[4])"
+    }
+}
+if($env:OS_QEMU_STOCK_GROUP -in @('smp-shared','smp-shared-lifetime')){
+    # The existing shared scenario checks the precise read-only #PF, ACL,
+    # delayed collection and owner exit, now with a real AP scheduler.
+    Invoke-Guest 'shared' {
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'f7' 'SHM CHECK PASS'
+        Send-Keys 'f8' 'SHM FAULT PASS'
+        Send-Keys 'f9' 'SHM OWNER EXIT ARMED'
+        Wait-Serial 'SHM OWNER EXIT PASS'
+        Start-Sleep -Milliseconds 250
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'f4' 'SYSCALL GUI READY'
+        Send-Keys 'f7' 'SHM CHECK PASS'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+    } -cpuCount 4 -ramMiB 64 -temporary
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'smp-kernel'){
+    function Exercise-SmpKernel([int]$batches){
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'down' 'TOOL SELECT CPU.APP'
+        for($batch=0;$batch -lt $batches;++$batch){
+            for($i=0;$i -lt 6;++$i){Send-Keys 'ret' 'TOOL START CPU.APP'}
+            Send-Keys 'down' 'TOOL SELECT PROBE.APP'
+            for($i=0;$i -lt 4;++$i){Send-Keys 'ret' 'TOOL START PROBE.APP'}
+            $cpuTarget=6*($batch+1);$probeTarget=4*($batch+1)
+            $watch=[Diagnostics.Stopwatch]::StartNew()
+            do {
+                $seen=Read-Serial
+                if($seen -match 'CPU ERROR|USER PROBE ERROR|SMP FATAL|PANIC'){throw 'SMP kernel stress failure'}
+                $cpuDone=[regex]::Matches($seen,'(?m)^CPU END id=\d+ step=8\r?$').Count
+                $probeDone=[regex]::Matches($seen,'(?m)^TASK EXIT id=\d+ PROBE\.APP\r?$').Count
+                if($cpuDone -eq $cpuTarget -and $probeDone -eq $probeTarget){break}
+                Start-Sleep -Milliseconds 50
+            }while($watch.Elapsed.TotalSeconds -lt 25)
+            if($cpuDone -ne $cpuTarget -or $probeDone -ne $probeTarget){throw "SMP stress progress batch $batch CPU=$cpuDone/$cpuTarget probe=$probeDone/$probeTarget"}
+            Send-Keys 'up' 'TOOL SELECT CPU.APP'
+        }
+        Send-Keys 'esc' 'APPLICATIONS READY'
+    }
+    Invoke-Guest 'smp-kernel-two' {Exercise-SmpKernel 8} -cpuCount 2 -ramMiB 64 -temporary
+    Invoke-Guest 'smp-kernel-four' {Exercise-SmpKernel 4} -cpuCount 4 -ramMiB 64 -temporary
+    foreach($name in @('smp-kernel-two','smp-kernel-four')){
+        $seen=[IO.File]::ReadAllText("$directory\$name.log")
+        $rows=[regex]::Matches($seen,'(?m)^SMP KERNEL id=(\d+) local=(\d+) compute=(\d+) maxQueue=(\d+) stats=(\d+)\r?$')
+        $local=0;$compute=0;$depth=0;$active=0;$stats=0
+        foreach($r in $rows){$local+=[int]$r.Groups[2].Value;$compute+=[int]$r.Groups[3].Value;$stats+=[int]$r.Groups[5].Value;$depth=[Math]::Max($depth,[int]$r.Groups[4].Value);if([int]$r.Groups[2].Value -gt 0){++$active}}
+        $faults=0;foreach($r in [regex]::Matches($seen,'(?m)^SMP CPU id=\d+ slices=\d+ timers=\d+ calls=\d+ faults=(\d+)')){$faults+=[int]$r.Groups[1].Value}
+        if($local -lt 100 -or !$compute -or !$stats -or !$faults -or !$active -or ($name -eq 'smp-kernel-two' -and $depth -lt 2)) {throw "SMP kernel evidence missing: $name local=$local compute=$compute stats=$stats faults=$faults depth=$depth"}
+        if($seen -notmatch 'MEM EXIT blocks=0' -or $seen -notmatch 'SMP EXIT online=1 '){throw 'SMP kernel teardown leak'}
+        Record-Result "PASS SMP kernel $name local=$local compute=$compute stats=$stats AP faults=$faults maxQueue=$depth activeAP=$active"
+    }
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'smp'){
+    function Check-Smp([int]$count){
+        $seen=Read-Serial
+        if($seen -notmatch "SMP READY detected=$count online=$count(?: |\r|\n)"){throw "SMP expected $count online processors"}
+        if($count -gt 1 -and $seen -notmatch "SMP PARALLEL PASS workers=$($count-1) lock=$($count*512)(?:\r|\n)"){throw 'AP parallel barrier failed'}
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'u' 'SMP API PASS'
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' $(if($Uefi){'SHELL 1600x900x32 TASKBAR'}else{'SHELL 800x600x32 TASKBAR'})
+        Move-Pointer 25 15
+        Send-Keys 'f8' 'SETTINGS GUI READY'
+        Wait-Serial 'SETTINGS PROVIDER GUI READY'
+        Send-Keys 'f1' 'TASK LIST READY';Wait-Serial 'TASK STATS REFRESH'
+        Send-Keys 'esc' $(if($Uefi){'SHELL 1600x900x32 TASKBAR'}else{'SHELL 800x600x32 TASKBAR'})
+    }
+    if($Uefi){Invoke-Guest 'smp-uefi4' {Check-Smp 4} -cpuCount 4 -ramMiB 128 -temporary;$names=@('smp-uefi4')}
+    else {
+        Invoke-Guest 'smp-one' {Check-Smp 1} -cpuCount 1 -temporary
+        Invoke-Guest 'smp-two' {Check-Smp 2} -cpuCount 2 -temporary
+        Invoke-Guest 'smp-four' {Check-Smp 4} -cpuCount 4 -temporary
+        Invoke-Guest 'smp-eight' {Check-Smp 8} -cpuCount 8 -temporary
+        Invoke-Guest 'smp-pic' {Check-Smp 1} -cpuCount 1 -noApicCpu -temporary
+        $names=@('smp-one','smp-two','smp-four','smp-eight','smp-pic')
+    }
+    foreach($name in $names){$seen=[IO.File]::ReadAllText("$directory\$name.log");if($seen -notmatch 'SMP EXIT online=1 ' -or $seen -notmatch 'MEM EXIT blocks=0'){throw "AP shutdown or RAM leak $name"}}
+    Record-Result 'PASS SMP topology, AP work barrier, Ring 3 compute offload, IPI, GUI and clean AP teardown'
+}
+if($env:OS_QEMU_STOCK_GROUP -eq 'apic'){
+    function Check-Apic([bool]$enabled){
+        $seen=Read-Serial
+        $expected=if($enabled){'IRQ CONTROLLER APIC/IOAPIC'}else{'IRQ CONTROLLER PIC8259'}
+        if(!$seen.Contains($expected)){throw "Wrong interrupt backend: expected $expected"}
+        if($enabled -and $seen -notmatch 'IOAPIC ROUTE irq=0 gsi=2'){throw 'PIT source override missing'}
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f4' 'TOOLS READY'
+        Send-Keys 'end' 'TOOL SELECT IPC.APP'
+        Send-Keys 'up' 'TOOL SELECT SYSCALL.APP'
+        Send-Keys 'ret' 'SYSCALL TEXT READY'
+        Send-Keys 'd' 'DEVICE API PASS'
+        $expectedDevice=if($enabled){'DEVICE API APIC READY'}else{'DEVICE API PIC READY'}
+        if(!(Read-Serial).Contains($expectedDevice)){throw 'Incorrect interrupt controller inventory'}
+        Send-Keys 'esc' 'DESKTOP READY'
+        Send-Keys 'f9' 'SHELL 800x600x32 TASKBAR'
+        Move-Pointer 26 15;Start-Sleep -Milliseconds 200
+        Send-Keys 'f8' 'SETTINGS GUI READY';Wait-Serial 'SETTINGS PROVIDER GUI READY'
+        Send-Keys 'f1' 'TASK LIST READY';Wait-Serial 'TASK STATS REFRESH' 10
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+    }
+    Invoke-Guest 'apic-bios' {Check-Apic $true} -temporary
+    Invoke-Guest 'apic-pentium2' {Check-Apic $true} -legacyCpu -noHpet -ramMiB 16 -temporary
+    Invoke-Guest 'pic-cpu' {Check-Apic $false} -noApicCpu -temporary
+    Invoke-Guest 'pic-no-acpi' {Check-Apic $false} -noAcpi -noHpet -temporary
+    foreach($name in 'apic-bios','apic-pentium2','pic-cpu','pic-no-acpi'){
+        $seen=[IO.File]::ReadAllText("$directory\$name.log")
+        if($seen -notmatch '(?m)^IRQ EXIT ticks=\d+ keyboard=\d+ mouse=[1-9]\d* .* unhandled=0\r?$'){throw "Mouse IRQ or clean shutdown missing: $name"}
+    }
+    Record-Result 'PASS APIC and PIC timer, PS/2 input, GUI and task statistics on four profiles'
 }
 if($env:OS_QEMU_STOCK_GROUP -eq 'hal'){
     Invoke-Guest 'hal-hpet' {
@@ -3544,6 +3974,8 @@ Invoke-Guest 'shared' {
     Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
     Send-Keys 'esc' 'DESKTOP READY'
 } -ramMiB 3
+}
+if((Test-StockGroup 'ipc') -or $env:OS_QEMU_STOCK_GROUP -eq 'smp-sync-lifetime'){
 Invoke-Guest 'sync' {
     Send-Keys 'esc' 'DESKTOP READY'
     Send-Keys 'f4' 'TOOLS READY'
@@ -3560,7 +3992,7 @@ Invoke-Guest 'sync' {
     Send-Keys 'w' 'SYNC WAITING SERVER PASS'
     Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
     Send-Keys 'esc' 'DESKTOP READY'
-} -ramMiB 3
+} -ramMiB $(if($env:OS_QEMU_STOCK_GROUP -eq 'smp-sync-lifetime'){64}else{3}) -cpuCount $(if($env:OS_QEMU_STOCK_GROUP -eq 'smp-sync-lifetime'){4}else{0})
 }
 if((Test-StockGroup 'clipboard') -and !$preClipboard){
 Invoke-Guest 'clipboard' {

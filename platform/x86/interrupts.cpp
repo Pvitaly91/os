@@ -1,5 +1,6 @@
 #include "interrupts.hpp"
 #include "pic.hpp"
+#include "apic_runtime.hpp"
 #include "physical.hpp"
 #include "machine.h"
 #include "io.h"
@@ -8,6 +9,7 @@
 #include "task_runtime.hpp"
 #include "syscalls.hpp"
 #include "virtual.hpp"
+#include "smp_runtime.hpp"
 
 extern "C" {
 extern const uint32_t interrupt_entries[256];
@@ -63,11 +65,11 @@ public:
 };
 int attach(unsigned line,IrqHandler handler) {
     MaskInterrupts lock;
-    return pic.attach(line,handler);
+    return apicActive()?apicAttach(line,handler):pic.attach(line,handler);
 }
 int detach(unsigned line,IrqHandler handler) {
     MaskInterrupts lock;
-    return pic.detach(line,handler);
+    return apicActive()?apicDetach(line,handler):pic.detach(line,handler);
 }
 void snapshot(InterruptStats* s) {
     if (!s) return;
@@ -128,12 +130,27 @@ __declspec(noreturn) void fault(const Frame& f) {
 extern "C" void interrupt_dispatch(Frame* frame) {
     const unsigned v=frame->vector;
     if (v>=Pic::First && v<Pic::First+16) {
-        pic.dispatch(v-Pic::First,counters);
+        const bool timer=apicActive()?apicDispatch(v-Pic::First,counters):(pic.dispatch(v-Pic::First,counters),v==Pic::First);
         // The PIC EOI has completed. A PIT handoff may suspend this frame
         // on the task stack; no device handler is left in service.
-        if (v==Pic::First) {pitClockInterrupt();timerPreempt(frame->eip,counters.ticks,frame->cs);}
+        if (timer) {pitClockInterrupt();timerPreempt(frame->eip,counters.ticks,frame->cs);}
+        if(timer&&(frame->cs&3)==3){
+            uint32_t address=0;
+            auto& userFrame=*reinterpret_cast<UserFrame*>(frame);
+            if(remoteUserSlice(userFrame,address)){
+                if(frame->vector==0x80){__asm sti
+                    frame->eax=userCall(frame->eax,frame->ebx);
+                    __asm cli}
+                else if(frame->vector!=SmpTimerVector&&frame->vector!=SmpWakeVector)
+                    userFault(frame->vector,frame->error,address);
+            }
+        }
         return;
     }
+    if(v==SmpStorageWakeVector&&apicActive()){smpStorageWake();return;}
+    if(v==SmpSyncWakeVector&&apicActive()){smpSyncWake();return;}
+    if(apicActive()&&v==apic::SpuriousVector){++counters.spurious;return;}
+    if(apicActive()&&v==apic::ErrorVector){apicError(counters);return;}
     if (v==0x80 && probing && frame->cs==8 && !frame->error && (frame->flags&0x400)) {
         returned=true;
         return;
@@ -144,6 +161,17 @@ extern "C" void interrupt_dispatch(Frame* frame) {
         __asm sti
         frame->eax=userCall(frame->eax,frame->ebx);
         __asm cli
+        uint32_t address=0;
+        auto& userFrame=*reinterpret_cast<UserFrame*>(frame);
+        // At most one remote slice per syscall return; AP syscall/fault is
+        // forwarded to the existing validated BSP dispatcher.
+        if(remoteUserSlice(userFrame,address)){
+            if(frame->vector==0x80){__asm sti
+                frame->eax=userCall(frame->eax,frame->ebx);
+                __asm cli}
+            else if(frame->vector!=SmpTimerVector&&frame->vector!=SmpWakeVector)
+                userFault(frame->vector,frame->error,address);
+        }
         return;
     }
     uint32_t address=0;
@@ -178,24 +206,34 @@ bool prepareInterrupts(void* storage) {
     serial("IDT READY 256 IRET OK\r\n");
     return true;
 }
+static bool proveTimer(){
+        const uint32_t before=counters.ticks,start=hal_clock_now();
+        __asm sti
+        for(unsigned n=0;uint32_t(counters.ticks-before)<2;++n)
+            if(n>=10000000||hal_clock_now()-start>=100000000u){__asm cli
+                return false;}
+        __asm cli
+        return true;
+}
+
 bool startTimer() {
     // PIT ch0, low then high, periodic rate generator. Channel 2 (audio)
     // and the free-running HPET used for ATA timeouts remain independent.
     out8(0x43,0x34);
     out8(0x40,uint8_t(divisor)); out8(0x40,uint8_t(divisor>>8));
     pitClockStarted();
-    pic.clock();
-    __asm sti
-    // Do not HLT until periodic delivery and PIC acknowledgment are proven.
-    const uint32_t start=hal_clock_now();
-    for (unsigned n=0;counters.ticks<2;++n) {
-        if (n>=10000000 || hal_clock_now()-start>=100000000u) {
-            __asm cli
-            pic.stop();
-            serial("IRQ ERROR PIT timeout\r\n");
-            return false;
-        }
+    // Legacy PIC stays fully masked in APIC mode. Probe real PIT delivery
+    // before trusting either controller; fallback happens before tasks/drivers.
+    const bool firstApic=startApic();
+    if(firstApic)apicClock();else pic.clock();
+    bool ok=proveTimer();
+    if(!ok&&firstApic){
+        serial("APIC PIT PROBE FAILED; reverting to PIC\r\n");
+        stopApic(true);pic.clock();ok=proveTimer();
     }
+    if(!ok){pic.stop();serial("IRQ ERROR PIT timeout\r\n");return false;}
+    serial(apicActive()?"IRQ CONTROLLER APIC/IOAPIC\r\n":"IRQ CONTROLLER PIC8259\r\n");
+    __asm sti
     logNumber("IRQ READY PIT Hz=",rate);
     serial("\r\n");
     return true;
@@ -210,7 +248,7 @@ void idleInterrupt() {
 }
 void stopInterrupts() {
     __asm cli
-    pic.stop();
+    stopApic(false);pic.stop();
     logNumber("IRQ EXIT ticks=",counters.ticks);
     logNumber(" keyboard=",counters.keyboard);
     logNumber(" mouse=",counters.mouse);

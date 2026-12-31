@@ -4,7 +4,7 @@
 
 namespace os::app {
 enum class Action : uint32_t { Files, Edit, Shell, Settings, Shutdown, Rejected, Text, Home, Launch };
-enum class TaskState : uint8_t { Ready, Running, WaitingChild, WaitingInput, Exited, Sleeping, WaitingIpc, WaitingSync, WaitingApp, WaitingWindow, WaitingPanel, WaitingDisplay, WaitingWm, WaitingStorage, WaitingDisk, WaitingFiles };
+enum class TaskState : uint8_t { Ready, Running, WaitingChild, WaitingInput, Exited, Sleeping, WaitingIpc, WaitingSync, WaitingApp, WaitingWindow, WaitingPanel, WaitingDisplay, WaitingWm, WaitingStorage, WaitingDisk, WaitingFiles, RunningRemote };
 constexpr unsigned MaxTasks=64;
 struct TaskInfo {
     uint32_t id, parent;

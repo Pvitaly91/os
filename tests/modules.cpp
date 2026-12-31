@@ -163,7 +163,7 @@ void moduleTests() {
         const char* names[]={"","DRIVERS","LIBS","APPS","SYSTEM","TOOLS","APPS\\SETTINGS"};
         REQUIRE(std::string(spec.path)==std::string("C:\\OS\\")+names[unsigned(folder)]+"\\"+spec.name);
     }
-    REQUIRE(folders[1]==8 && folders[2]==5 && folders[3]==4 && folders[4]==11 && folders[5]==7 && folders[6]==9);
+    REQUIRE(folders[1]==8 && folders[2]==6 && folders[3]==4 && folders[4]==11 && folders[5]==7 && folders[6]==9);
     {
         using namespace os::user;
         PanelRequest q{1,800,600,PIXEL_XRGB8888,0,0,uint32_t(Action::Shell),-1,-1};
@@ -565,6 +565,7 @@ Code load(Files&,Id id) {
     case Id::Gdi: return nullptr; // user library is not loaded as a resident module
     case Id::Gui: return nullptr; // user library is not loaded as a resident module
     case Id::ClipboardLib: return nullptr;
+    case Id::SystemLib: return nullptr;
     case Id::Home: return reinterpret_cast<Code>(desktop_main);
     case Id::Manager: return reinterpret_cast<Code>(manager_main);
     case Id::Editor: return reinterpret_cast<Code>(editor_main);

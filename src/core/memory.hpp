@@ -8,7 +8,7 @@ struct Range {
     uint32_t type,attributes;
 };
 static_assert(sizeof(Range)==24,"BIOS descriptor size");
-enum class Owner : uint32_t { Image, Application, Display, Kernel, Stack, PageTable, Shared, Library };
+enum class Owner : uint32_t { Image, Application, Display, Kernel, Stack, PageTable, Shared, Library, FileCache };
 constexpr Owner taskOwner(uint32_t id) { return Owner(0x80000000u|id); }
 
 // Physical extents, serialized by the caller. Eight bytes per usable physical

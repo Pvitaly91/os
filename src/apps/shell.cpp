@@ -26,7 +26,7 @@ uint32_t clickTicks(){
 bool controls(const Services& api,VideoMode mode,unsigned accent,const Items& list){
     Layout l(mode);
     const Display& d=*api.display;
-    itemLabels(d,l,accent,list);
+    refreshLabels(d,l,accent,list);
     Bar bar{mode,list.cursor,accent,-1,-1};
     return api.panel(&api,bar)>=-1;
 }

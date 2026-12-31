@@ -5,6 +5,8 @@
 #include "boot_info.hpp"
 #include "core/user_calls.hpp"
 #include "core/task_api.hpp"
+#include "smp_runtime.hpp"
+#include "smp_lock.hpp"
 #include <string.h>
 
 extern "C" void vm_enable_paging();
@@ -16,7 +18,18 @@ namespace os::x86::vm {
 namespace {
 using memory::Owner;
 Directory kernelDir;
-Directory spaces[app::MaxTasks+2];
+// BSP is the sole directory registry writer. A scheduled AP pins its own
+// directory until CR3 eviction; it cannot observe its record being recycled.
+struct Space {
+    Directory volatile dir;
+    SpinLock heapLock;
+    uint32_t resident; // writer-owned working count, in pages
+    volatile uint32_t published; // atomic committed snapshot for Task Manager
+};
+Space spaces[app::MaxTasks+2]{};
+SpinLock heapMetricsLock{};
+uint32_t heapActive,heapPeak,heapTransactions;
+enum class Change { Broker, ExclusiveCurrent };
 uint32_t* slab;
 unsigned slabPages,live;
 bool enabled,probing;
@@ -49,6 +62,16 @@ void enable() {
     enabled=true;
 }
 uint32_t phys(const void* p) { return reinterpret_cast<uint32_t>(p); }
+Space* space(Directory d){if(d)for(auto& s:spaces)if(s.dir==d)return &s;return nullptr;}
+void publish(Directory d){if(auto* s=space(d))atomicExchange(s->published,s->resident);}
+bool residentPte(uint32_t va,uint32_t pte){
+    return va>=PrivateBase&&va<SharedBase&&(pte&(Present|User))==(Present|User)&&
+        (va<LibraryBase||(pte&Write));
+}
+void accountData(Directory d,int32_t delta){if(delta)if(auto* s=space(d))s->resident+=delta;}
+// A remotely executing task is the sole execution owner of its own CR3.
+// Neither this path nor any of its rollback helpers may call smpQuiesce.
+void beforeChange(Directory d,Change change){if(change==Change::Broker)smpQuiesce(d==kernelDir?0:phys(d));}
 uint32_t* table(uint32_t pde) { return reinterpret_cast<uint32_t*>(pde&AddressMask); }
 uint32_t* entry(Directory d,uint32_t va) {
     const auto pde=d[directoryIndex(va)];
@@ -63,60 +86,73 @@ void refresh(Directory dir) {
     if(enabled && (dir==kernelDir || active()==dir))activate(active());
 }
 void setPde(Directory dir,unsigned i,uint32_t pde){
+    const auto old=dir[i];
+    if(i>=directoryIndex(PrivateBase)&&i<directoryIndex(PrivateEnd)&&((old^pde)&Present))
+        accountData(dir,pde&Present?1:-1);
     dir[i]=pde;
     // Supervisor aliases are shared, including PDEs created after a process.
     if(dir==kernelDir && i>=directoryIndex(KernelAliasBase))
-        for(auto d:spaces)if(d)d[i]=pde;
+        for(auto& s:spaces)if(auto d=s.dir)d[i]=pde;
 }
-bool freeTable(Directory dir,unsigned i) {
+bool freeTable(Directory dir,unsigned i,Change change=Change::Broker) {
+    beforeChange(dir,change);
     auto* p=table(dir[i]);
     setPde(dir,i,0);
+    // Invalidate local paging-structure caches before reusing a table frame.
+    refresh(dir);
     return inSlab(p) || release(p,Owner::PageTable);
 }
-bool prune(Directory dir,unsigned first,unsigned last) {
+bool prune(Directory dir,unsigned first,unsigned last,Change change=Change::Broker) {
     bool ok=true;
     for (unsigned i=first;i<=last;++i) if (dir[i]&Present) {
         auto* p=table(dir[i]);
         unsigned n=0;
         while (n<Entries && !p[n]) ++n;
-        if (n==Entries && !freeTable(dir,i)) ok=false;
+        if (n==Entries && !freeTable(dir,i,change)) ok=false;
     }
     return ok;
 }
-bool unmap(Directory dir,uint32_t va,uint32_t pages) {
+bool unmap(Directory dir,uint32_t va,uint32_t pages,Change change=Change::Broker) {
     if (!pages) return true;
+    beforeChange(dir,change);
     const auto first=directoryIndex(va),last=directoryIndex(va+(pages-1)*Page);
+    int32_t removed=0;
     for (uint32_t i=0;i<pages;++i,va+=Page) {
-        if (auto* p=entry(dir,va)) *p=0;
+        if (auto* p=entry(dir,va)){if(residentPte(va,*p))++removed;*p=0;}
     }
-    const bool ok=prune(dir,first,last);
+    if(dir!=kernelDir)accountData(dir,-removed);
+    const bool ok=prune(dir,first,last,change);
     refresh(dir);
     return ok;
 }
-bool map(Directory dir,uint32_t va,uint32_t pa,uint32_t pages,uint32_t flags,bool flush=true) {
+bool map(Directory dir,uint32_t va,uint32_t pa,uint32_t pages,uint32_t flags,bool flush=true,Change change=Change::Broker) {
     if (!pages || (va&(Page-1)) || (pa&(Page-1)) ||
         pages-1>(UINT32_MAX-va)/Page || pages-1>(UINT32_MAX-pa)/Page) return false;
     for (uint32_t i=0;i<pages;++i) if (value(dir,va+i*Page)) return false;
+    beforeChange(dir,change);
+    int32_t added=0;
     for (uint32_t i=0;i<pages;++i) {
         const uint32_t addr=va+i*Page;
         const auto di=directoryIndex(addr);
         if (!(dir[di]&Present)) {
             auto* p=dir==kernelDir && di<slabPages ? slab+di*Entries :
                      static_cast<uint32_t*>(allocate(Page,Owner::PageTable));
-            if (!p) { unmap(dir,va,i); return false; }
+            if (!p) { if(dir!=kernelDir)accountData(dir,added);unmap(dir,va,i,change); return false; }
             setPde(dir,di,phys(p)|Present|Write|(flags&User));
         }
         table(dir[di])[pageIndex(addr)]=(pa+i*Page)|Present|flags;
+        if(residentPte(addr,Present|flags))++added;
     }
+    if(dir!=kernelDir)accountData(dir,added);
     if(flush)refresh(dir);
     return true;
 }
 Directory emptySpace() {
-    Directory* slot=nullptr;
-    for(auto& d:spaces)if(!d){slot=&d;break;}
+    Space* slot=nullptr;
+    for(auto& s:spaces)if(!s.dir){slot=&s;break;}
     if(!slot)return nullptr;
     auto* d=static_cast<Directory>(allocate(Page,Owner::PageTable));
-    if (d) { memcpy(d,kernelDir,Page); *slot=d; ++live; }
+    if (d) { memcpy(d,kernelDir,Page);slot->resident=slot->published=1;slot->dir=d;++live; }
     return d;
 }
 uint32_t gap(Directory dir,uint32_t pages,uint32_t low,uint32_t high) {
@@ -136,8 +172,9 @@ uint32_t gap(Directory dir,uint32_t pages,uint32_t low,uint32_t high) {
     return 0;
 }
 // Validate every extent before modifying mappings or physical ownership.
-bool freeMappedRuns(Directory dir,uint32_t va,uint32_t pages,Owner owner){
+bool freeMappedRuns(Directory dir,uint32_t va,uint32_t pages,Owner owner,Change change=Change::Broker){
     if(!pages)return true;
+    beforeChange(dir,change);
     for(uint32_t i=0;i<pages;){
         const auto pte=value(dir,va+i*Page),pa=pte&AddressMask;
         const auto n=physicalOwnedPages(pa,owner);
@@ -152,35 +189,42 @@ bool freeMappedRuns(Directory dir,uint32_t va,uint32_t pages,Owner owner){
         const auto pa=value(dir,va+i*Page)&AddressMask;
         const auto n=physicalOwnedPages(pa,owner);
         for(uint32_t j=0;j<n;++j)*entry(dir,va+(i+j)*Page)=0;
+        // No CPU can still execute in this space. Flush this CPU's stale
+        // translations before another allocator caller may reuse the run.
+        refresh(dir);
+        if(dir!=kernelDir)accountData(dir,-int32_t(n));
         if(!release(reinterpret_cast<void*>(pa),owner))return false;
         i+=n;
     }
-    const bool ok=prune(dir,directoryIndex(va),directoryIndex(va+(pages-1)*Page));
+    const bool ok=prune(dir,directoryIndex(va),directoryIndex(va+(pages-1)*Page),change);
     refresh(dir);return ok;
 }
-void* allocateVirtual(Directory dir,uint32_t bytes,Owner owner,uint32_t low,uint32_t high,uint32_t flags){
+void* allocateVirtual(Directory dir,uint32_t bytes,Owner owner,uint32_t low,uint32_t high,uint32_t flags,Change change=Change::Broker){
     const auto pages=pageCount(bytes);
     if(!dir || !pages || pages>(high-low)/Page)return nullptr;
+    beforeChange(dir,change);
     const uint32_t va=gap(dir,pages,low,high);
     if(!va)return nullptr;
     const auto first=directoryIndex(va),last=directoryIndex(va+(pages-1)*Page);
     uint32_t missing=0;
     for(unsigned i=first;i<=last;++i)if(!(dir[i]&Present))++missing;
-    if(pages+missing>physicalFreePages())return nullptr;
+    if(pages+missing>physicalFreePages()){
+        block_cache_trim(0);if(pages+missing>physicalFreePages())return nullptr;
+    }
     // Reserve page tables before consuming data frames. The reservation
     // prevents a large backing extent from starving its own page tables.
     for(unsigned i=first;i<=last;++i)if(!(dir[i]&Present)){
         auto* p=allocate(Page,Owner::PageTable);
-        if(!p){prune(dir,first,last);refresh(dir);return nullptr;}
+        if(!p){prune(dir,first,last,change);refresh(dir);return nullptr;}
         setPde(dir,i,phys(p)|Present|Write|(flags&User));
     }
     uint32_t mapped=0;
     while(mapped<pages){
         uint32_t n=0;
         auto* backing=allocatePagesUpTo(pages-mapped,owner,n);
-        if(!backing || !map(dir,va+mapped*Page,phys(backing),n,flags,false)){
+        if(!backing || !map(dir,va+mapped*Page,phys(backing),n,flags,false,change)){
             if(backing)release(backing,owner);
-            freeMappedRuns(dir,va,mapped,owner);prune(dir,first,last);refresh(dir);return nullptr;
+            freeMappedRuns(dir,va,mapped,owner,change);prune(dir,first,last,change);refresh(dir);return nullptr;
         }
         mapped+=n;
     }
@@ -189,25 +233,50 @@ void* allocateVirtual(Directory dir,uint32_t bytes,Owner owner,uint32_t low,uint
     refresh(dir);
     return reinterpret_cast<void*>(va);
 }
-bool releaseVirtual(Directory dir,void* pointer,Owner owner,uint32_t low,uint32_t high){
+uint32_t blockPages(Directory dir,void* pointer,uint32_t low,uint32_t high,uint32_t budget=UINT32_MAX){
     const auto va=phys(pointer);
-    if(!dir || !inside(va,1,low,high))return false;
+    if(!dir || !inside(va,1,low,high))return 0;
     uint32_t pte=value(dir,va);
-    if ((pte&(Present|BlockFirst))!=(Present|BlockFirst)) return false;
+    if ((pte&(Present|BlockFirst))!=(Present|BlockFirst)) return 0;
     uint32_t pages=1;
     while (!(pte&BlockLast)) {
-        if(pages>=(high-va)/Page)return false;
+        if(pages>=(high-va)/Page)return 0;
+        if(pages==budget)return UINT32_MAX; // not examined beyond local budget
         pte=value(dir,va+pages*Page);
-        if(!(pte&Present) || (pte&BlockFirst))return false;
+        if(!(pte&Present) || (pte&BlockFirst))return 0;
         ++pages;
     }
-    return freeMappedRuns(dir,va,pages,owner);
+    return pages;
 }
+bool releaseVirtual(Directory dir,void* pointer,Owner owner,uint32_t low,uint32_t high,Change change=Change::Broker){
+    const auto pages=blockPages(dir,pointer,low,high);
+    return pages&&freeMappedRuns(dir,phys(pointer),pages,owner,change);
+}
+// Only bounded telemetry is shared globally, never PTE updates. These guards
+// do not disable BSP interrupts for a potentially large allocation.
+class HeapTransaction {
+    Space& s;bool locked,measured;
+public:
+    explicit HeapTransaction(Space& record):s(record),locked(!smpCanSchedule()||s.heapLock.tryLock()),measured(locked&&smpCanSchedule()){
+        if(measured){IrqSpinGuard guard(heapMetricsLock,true);++heapTransactions;if(++heapActive>heapPeak)heapPeak=heapActive;}
+    }
+    ~HeapTransaction(){if(locked){atomicExchange(s.published,s.resident);if(measured){
+        {IrqSpinGuard guard(heapMetricsLock,true);--heapActive;}s.heapLock.unlock();}}}
+    explicit operator bool()const{return locked;}
+    HeapTransaction(const HeapTransaction&)=delete;
+    HeapTransaction& operator=(const HeapTransaction&)=delete;
+};
 void* allocateHeap(Directory dir,uint32_t bytes,uint32_t id){
-    return dir!=kernelDir?allocateVirtual(dir,bytes,memory::taskOwner(id),HeapBase,HeapEnd,Write|User):nullptr;
+    auto* s=space(dir);if(!s||!id)return nullptr;
+    HeapTransaction tx(*s);if(!tx)return nullptr;
+    return allocateVirtual(dir,bytes,memory::taskOwner(id),HeapBase,HeapEnd,Write|User,
+        active()==dir?Change::ExclusiveCurrent:Change::Broker);
 }
 bool releaseHeap(Directory dir,void* ptr,uint32_t id){
-    return dir!=kernelDir && releaseVirtual(dir,ptr,memory::taskOwner(id),HeapBase,HeapEnd);
+    auto* s=space(dir);if(!s||!id)return false;
+    HeapTransaction tx(*s);if(!tx)return false;
+    return releaseVirtual(dir,ptr,memory::taskOwner(id),HeapBase,HeapEnd,
+        active()==dir?Change::ExclusiveCurrent:Change::Broker);
 }
 uint32_t physicalAt(uint32_t source){
     if(!kernelAliasAddress(source))return source;
@@ -338,7 +407,7 @@ Directory create(void* image,uint32_t bytes,uint32_t writable,void* stack,uint32
         !mapBuffer(d,StackBase+reserved,phys(stack)+reserved,pageCount(stackBytes-reserved),Write|User)) {
         destroy(d); return nullptr;
     }
-    return d;
+    publish(d);return d;
 }
 bool userRange(uint32_t address,uint32_t bytes,bool write) {
     if (!bytes || !privateAddress(address) || bytes>PrivateEnd-address) return false;
@@ -350,15 +419,27 @@ bool userRange(uint32_t address,uint32_t bytes,bool write) {
         if (va==last) return true;
     }
 }
+// Reference walk only after the target is quiescent. Never used for live
+// Task Manager sampling, where an AP could free a private page table.
+static uint32_t residentWalk(Directory dir){
+    uint32_t pages=1;
+    for(unsigned i=directoryIndex(PrivateBase);i<directoryIndex(PrivateEnd);++i)if(dir[i]&Present){
+        ++pages;if(i>=directoryIndex(SharedBase))continue;
+        const auto* p=table(dir[i]);
+        for(unsigned j=0;j<Entries;++j)if(residentPte((i<<22)|(j<<12),p[j]))++pages;
+    }
+    return pages;
+}
 bool destroy(Directory d) {
     if (!d || d==kernelDir || (enabled && active()==d)) return false;
-    Directory* slot=nullptr;
-    for(auto& p:spaces)if(p==d){slot=&p;break;}
+    smpQuiesce(phys(d));
+    auto* slot=space(d);
     if(!slot)return false;
-    bool ok=true;
+    bool ok=slot->resident==residentWalk(d)&&!slot->heapLock.value;
+    if(!ok)serial("VMM ERROR resident accounting or heap ownership\r\n");
     for (unsigned i=directoryIndex(PrivateBase);i<directoryIndex(PrivateEnd);++i)
         if ((d[i]&Present) && !freeTable(d,i)) ok=false;
-    *slot=nullptr;--live;
+    slot->dir=nullptr;slot->resident=slot->published=0;--live;
     return release(d,Owner::PageTable) && ok;
 }
 int mapMmio(uint32_t physical,uint32_t bytes) {
@@ -374,6 +455,26 @@ int mapMmio(uint32_t physical,uint32_t bytes) {
 }
 void* allocateCurrent(uint32_t bytes,uint32_t id) { return allocateHeap(active(),bytes,id); }
 bool releaseCurrent(void* p,uint32_t id) { return releaseHeap(active(),p,id); }
+// This is a latency budget for the IRQ-off AP trap, not an API allocation
+// limit. Larger requests (including freeing an existing large block) use
+// the unchanged BSP path with all of the available address space and RAM.
+constexpr uint32_t RemoteHeapPages=256;
+bool tryAllocateRemote(Directory dir,uint32_t bytes,uint32_t id,uint32_t& result){
+    if(dir!=active()||!id||pageCount(bytes)>RemoteHeapPages)return false;
+    auto* s=space(dir);if(!s)return false;
+    HeapTransaction tx(*s);if(!tx)return false;
+    result=phys(allocateVirtual(dir,bytes,memory::taskOwner(id),HeapBase,HeapEnd,Write|User,Change::ExclusiveCurrent));
+    return true;
+}
+bool tryReleaseRemote(Directory dir,uint32_t address,uint32_t id,uint32_t& result){
+    if(dir!=active()||!id)return false;
+    auto* s=space(dir);if(!s)return false;
+    HeapTransaction tx(*s);if(!tx)return false;
+    const auto pages=blockPages(dir,reinterpret_cast<void*>(address),HeapBase,HeapEnd,RemoteHeapPages);
+    if(pages==UINT32_MAX)return false;
+    result=pages&&freeMappedRuns(dir,address,pages,memory::taskOwner(id),Change::ExclusiveCurrent);
+    return true;
+}
 void* allocateKernel(uint32_t bytes,Owner owner){
     return enabled?allocateVirtual(kernelDir,bytes,owner,KernelAliasBase,KernelAliasEnd,Write):nullptr;
 }
@@ -385,15 +486,7 @@ Directory current() { return active(); }
 // Shared backing is accounted once by the shared-memory owner, and shared
 // readonly library code is included only in the system-wide allocator total.
 uint32_t residentKiB(Directory dir) {
-    uint32_t pages=1;
-    for(unsigned i=directoryIndex(PrivateBase);i<directoryIndex(PrivateEnd);++i)
-        if(dir[i]&Present) {
-            ++pages;const auto* p=table(dir[i]);
-            if(i>=directoryIndex(SharedBase))continue;
-            for(unsigned j=0;j<Entries;++j)if((p[j]&(Present|User))==(Present|User) &&
-                (i<directoryIndex(LibraryBase) || (p[j]&Write)))++pages;
-        }
-    return pages*4;
+    auto* s=space(dir);return s?s->published*4:0;
 }
 namespace {
 bool libraryLayout(unsigned slot,uint32_t code,uint32_t data,uint32_t bytes,uint32_t ro) {
@@ -405,11 +498,11 @@ bool mapLibrary(unsigned slot,uint32_t code,uint32_t data,uint32_t bytes,uint32_
     auto dir=active();
     if(!dir || dir==kernelDir || !libraryLayout(slot,code,data,bytes,ro))return false;
     const auto va=LibraryBase+slot*LibraryStride;
-    if(!mapBuffer(dir,va,code,ro/Page,User))return false;
+    if(!mapBuffer(dir,va,code,ro/Page,User)){publish(dir);return false;}
     if(ro<bytes && !mapBuffer(dir,va+ro,data,(bytes-ro)/Page,Write|User)) {
-        unmap(dir,va,ro/Page);return false;
+        unmap(dir,va,ro/Page);publish(dir);return false;
     }
-    return true;
+    publish(dir);return true;
 }
 bool unmapLibrary(Directory dir,unsigned slot,uint32_t code,uint32_t data,uint32_t bytes,uint32_t ro) {
     if(!dir || dir==kernelDir || !libraryLayout(slot,code,data,bytes,ro))return false;
@@ -420,15 +513,16 @@ bool unmapLibrary(Directory dir,unsigned slot,uint32_t code,uint32_t data,uint32
         const auto flags=Present|User|(off<ro?0:Write);
         if((pte&(AddressMask|Present|User|Write|BlockFirst|BlockLast))!=(pa|flags))return false;
     }
-    return unmap(dir,va,bytes/Page);
+    const bool ok=unmap(dir,va,bytes/Page);publish(dir);return ok;
 }
 static_assert(SharedBase+user::SharedSlots*user::SharedStride==PrivateEnd,"shared range");
 bool mapShared(unsigned slot,uint32_t physical,uint32_t bytes,bool write) {
     auto d=active();
     if (!d || d==kernelDir || slot>=user::SharedSlots || !bytes || bytes>user::SharedMaxBytes) return false;
-    return mapBuffer(d,SharedBase+slot*user::SharedStride,physical,pageCount(bytes),User|(write?Write:0));
+    const bool ok=mapBuffer(d,SharedBase+slot*user::SharedStride,physical,pageCount(bytes),User|(write?Write:0));
+    publish(d);return ok;
 }
-bool unmapShared(Directory d,unsigned slot,uint32_t physical,uint32_t bytes) {
+static bool unmapSharedImpl(Directory d,unsigned slot,uint32_t physical,uint32_t bytes,Change change) {
     if (!d || d==kernelDir || slot>=user::SharedSlots || !bytes || bytes>user::SharedMaxBytes) return false;
     const auto va=SharedBase+slot*user::SharedStride,pages=pageCount(bytes);
     for (uint32_t i=0;i<pages;++i) {
@@ -436,11 +530,30 @@ bool unmapShared(Directory d,unsigned slot,uint32_t physical,uint32_t bytes) {
         if ((pte&(Present|User|BlockFirst|BlockLast))!=(Present|User) ||
             (pte&AddressMask)!=physicalAt(physical+i*Page)) return false;
     }
-    return unmap(d,va,pages);
+    const bool ok=unmap(d,va,pages,change);publish(d);return ok;
+}
+bool unmapShared(Directory d,unsigned slot,uint32_t physical,uint32_t bytes) {
+    return unmapSharedImpl(d,slot,physical,bytes,Change::Broker);
+}
+// The AP holds the exclusive CR3 lease. No kernel aliases are modified.
+bool tryMapSharedRemote(Directory d,unsigned slot,uint32_t physical,uint32_t bytes,bool write,bool& ok) {
+    if(d!=active()||!d||d==kernelDir||slot>=user::SharedSlots||!bytes||
+       pageCount(bytes)>RemoteHeapPages||kernelAliasAddress(physical))return false;
+    auto* s=space(d);if(!s)return false;
+    HeapTransaction tx(*s);if(!tx)return false;
+    ok=map(d,SharedBase+slot*user::SharedStride,physical,pageCount(bytes),User|(write?Write:0),true,Change::ExclusiveCurrent);
+    return true;
+}
+bool tryUnmapSharedRemote(Directory d,unsigned slot,uint32_t physical,uint32_t bytes,bool& ok) {
+    if(d!=active()||!d||d==kernelDir||slot>=user::SharedSlots||!bytes||
+       pageCount(bytes)>RemoteHeapPages||kernelAliasAddress(physical))return false;
+    auto* s=space(d);if(!s)return false;
+    HeapTransaction tx(*s);if(!tx)return false;
+    ok=unmapSharedImpl(d,slot,physical,bytes,Change::ExclusiveCurrent);return true;
 }
 bool shutdown() {
     if (!kernelDir) return true;
-    if (live) return false;
+    if (live||heapActive) return false;
     if (enabled) { activate(kernelDir); disable(); }
     bool ok=true;
     for (unsigned i=0;i<Entries;++i)
@@ -448,6 +561,7 @@ bool shutdown() {
     if (slab && !release(slab,Owner::PageTable)) ok=false;
     if (!release(kernelDir,Owner::PageTable)) ok=false;
     kernelDir=nullptr; slab=nullptr;
+    logNumber("VMM CONCURRENT transactions=",heapTransactions);logNumber(" maxActive=",heapPeak);serial("\r\n");
     serial("VMM EXIT live=0\r\n");
     return ok;
 }

@@ -12,4 +12,8 @@ uint32_t ipcClose();
 bool ipcDetach(uint32_t owner);
 bool ipcPending(uint32_t owner);
 bool ipcIdle();
+// AP operations: false means retry via the BSP broker, with no side effects.
+bool ipcTryFind(const char* name,uint32_t& result);
+bool ipcTrySend(uint32_t owner,const user::IpcSendRequest&,const void* data,bool reply,uint32_t& result);
+bool ipcTryReceive(uint32_t owner,user::IpcMessage&,uint32_t timeout,uint32_t& result);
 }

@@ -185,7 +185,7 @@ MemoryDetails PagePool::details() const {
     for(uint32_t i=0;i<frameCount;){
         const auto f=frames[i];const uint32_t n=f.length&CountMask;
         if(f.length&Free){++d.freeExtents;if(n>d.largestPages)d.largestPages=n;}
-        else if(n && !(f.length&Reserved))d.ownerPages[f.link<8?f.link:8]+=n;
+        else if(n && !(f.length&Reserved))d.ownerPages[f.link==uint32_t(Owner::FileCache)?uint32_t(Owner::Kernel):f.link<8?f.link:8]+=n;
         i+=n?n:1;
     }
     return d;

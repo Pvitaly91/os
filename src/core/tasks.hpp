@@ -81,11 +81,15 @@ public:
         ++rows[active].preemptions;
         return suspend(TaskState::Ready);
     }
+    bool noteRemotePreempt(unsigned slot){
+        if(active!=slot||!at(slot)||rows[slot].privilege!=3)return false;
+        ++rows[slot].preemptions;return true;
+    }
     bool suspend(TaskState state) {
         if (active==None || state==TaskState::Running ||
             (rows[active].background && (state==TaskState::WaitingChild || state==TaskState::WaitingInput)) ||
             (!rows[active].background && rows[active].privilege!=3 && state==TaskState::Sleeping) ||
-            ((state==TaskState::WaitingIpc || state==TaskState::WaitingSync || state==TaskState::WaitingApp || state==TaskState::WaitingPanel || state==TaskState::WaitingDisplay || state==TaskState::WaitingWm || state==TaskState::WaitingFiles) && rows[active].privilege!=3)) return false;
+            ((state==TaskState::WaitingIpc || state==TaskState::WaitingSync || state==TaskState::WaitingApp || state==TaskState::WaitingPanel || state==TaskState::WaitingDisplay || state==TaskState::WaitingWm || state==TaskState::WaitingFiles || state==TaskState::RunningRemote) && rows[active].privilege!=3)) return false;
         rows[active].state=state;
         active=None;
         return true;
@@ -94,7 +98,7 @@ public:
         const auto* r=at(slot);
         if (!r || (r->state!=TaskState::WaitingChild && r->state!=TaskState::WaitingInput &&
             r->state!=TaskState::Sleeping && r->state!=TaskState::WaitingIpc && r->state!=TaskState::WaitingSync &&
-            r->state!=TaskState::WaitingApp && r->state!=TaskState::WaitingWindow && r->state!=TaskState::WaitingPanel && r->state!=TaskState::WaitingDisplay && r->state!=TaskState::WaitingWm && r->state!=TaskState::WaitingStorage && r->state!=TaskState::WaitingDisk && r->state!=TaskState::WaitingFiles)) return false;
+            r->state!=TaskState::WaitingApp && r->state!=TaskState::WaitingWindow && r->state!=TaskState::WaitingPanel && r->state!=TaskState::WaitingDisplay && r->state!=TaskState::WaitingWm && r->state!=TaskState::WaitingStorage && r->state!=TaskState::WaitingDisk && r->state!=TaskState::WaitingFiles && r->state!=TaskState::RunningRemote)) return false;
         rows[slot].state=TaskState::Ready;
         return true;
     }

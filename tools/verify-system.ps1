@@ -214,6 +214,7 @@ try {
     $preFileOps=Test-PreFileOpsBuild $Guest
     $modules=@(Get-ModuleSpecs | Where-Object { ($_.Name -cne 'ASSOC.APP' -or (Test-Path -LiteralPath "$Guest\assoc.cfg")) -and
         ($_.Name -cne 'CLIPBRD.APP' -or !$preClipboard) -and
+        ($_.Name -cne 'SYSTEM.LIB' -or !(Test-PreSystemLibBuild $Guest)) -and
         ($_.Name -cne 'CLIPBRD.LIB' -or !$preClipboardLib) -and
         ($_.Name -cne 'FILEOPS.APP' -or !$preFileOps) -and ($_.Name -cne 'TRANSFER.APP' -or !(Test-PreTransferBuild $Guest)) -and ($_.Name -cne 'RECYCLE.APP' -or !(Test-PreRecycleBuild $Guest)) -and ($_.Name -cne 'SEARCH.APP' -or !(Test-PreSearchBuild $Guest)) -and ($_.Name -cne 'APPMGR.APP' -or !(Test-PreAppManagerBuild $Guest)) -and ($_.Name -cne 'DEVICES.APP' -or !(Test-PreDeviceBuild $Guest)) })
     foreach ($folder in 'DRIVERS','APPS','SYSTEM','TOOLS','LIBS') {

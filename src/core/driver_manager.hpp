@@ -18,7 +18,8 @@ inline constexpr Spec specs[]={
     {module::Id::Ohci,device::Usb,PciMatch|PciClassMatch|Polling|Hotplug,0x0c0310,0,0,0},
     {module::Id::Ehci,device::Usb,PciMatch|PciClassMatch|Polling|Hotplug,0x0c0320,0,0,0},
     {module::Id::Xhci,device::Usb,PciMatch|PciClassMatch|Polling|Hotplug,0x0c0330,0,0,0},
-    {module::Id::BootAhci,device::StorageController,PciMatch|PciClassMatch|Polling|BootBuiltin,0x010601,0,0,0}
+    {module::Id::BootAhci,device::StorageController,PciMatch|PciClassMatch|Polling|BootBuiltin,0x010601,0,0,0},
+    {module::Id::BootNvme,device::StorageController,PciMatch|PciClassMatch|Polling|BootBuiltin,0x010802,0,0,0}
 };
 constexpr unsigned Count=sizeof specs/sizeof specs[0];
 constexpr unsigned index(module::Id id){for(unsigned i=0;i<Count;++i)if(specs[i].id==id)return i;return Count;}

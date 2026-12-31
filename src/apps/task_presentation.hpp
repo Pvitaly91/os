@@ -38,17 +38,29 @@ inline const char* stateName(TaskState s) {
     case TaskState::WaitingStorage: return "Waiting FS";
     case TaskState::WaitingDisk: return "Waiting Disk";
     case TaskState::WaitingFiles: return "Waiting changes";
+    case TaskState::RunningRemote: return "Running (AP)";
     }
     return "Unknown";
 }
 inline const char* compactState(TaskState s) {
     if(s==TaskState::Running)return "Running";
+    if(s==TaskState::RunningRemote)return "Running AP";
     if(s==TaskState::Ready)return "Ready";
     if(s==TaskState::Sleeping)return "Sleep";
     if(s==TaskState::Exited)return "Exited";
     return "Waiting";
 }
 inline void percentText(char* out,unsigned value) {char* p=desktop::number(out,value);*p++='%';*p=0;}
+inline void cpuText(const settings::TaskMonitor& m,char (&out)[96]){
+    char* p=out;
+    for(unsigned i=m.cpuPage;i<m.cpuCount&&i<m.cpuPage+3;++i){
+        if(i!=m.cpuPage){*p++=' ';*p++=' ';}
+        *p++='C';*p++='P';*p++='U';p=desktop::number(p,m.cpuId[i]);*p++=':';
+        if(m.cpuValid){p=desktop::number(p,m.cpuLoad[i]);*p++='%';}else{*p++='-';*p++='-';}
+    }
+    if(m.cpuCount>3){const char* hint="  F6 More";while(*hint)*p++=*hint++;}
+    *p=0;
+}
 inline void totalsText(const settings::TaskMonitor& m,char* cpu,char* ram) {
     char* p=desktop::number(cpu,m.overallCpu);*p++='%';*p=0;
     p=desktop::number(ram,m.ramPercent());*p++='%';*p++=' ';*p++='(';

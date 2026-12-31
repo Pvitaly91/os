@@ -5,6 +5,7 @@
 #include "apps/double_click.hpp"
 #include "apps/launcher_grid.hpp"
 #include "apps/scroll_api.hpp"
+#include "apps/ui_theme.hpp"
 #include "core/font_metrics.h"
 
 namespace {
@@ -62,23 +63,31 @@ struct Launcher {
         tileTop=layout.follow(selected,tileTop);
         for(unsigned r=tileTop;r<layout.totalRows&&r-tileTop<layout.rows;++r){
             const int y=app::launcher::Grid::Margin+int(r-tileTop)*app::launcher::Grid::RowHeight;
-            if(r==tileTop||r==layout.systemRows)label(12,y,w()-24,r<layout.systemRows?"System applications":"User applications",0x526b80);
+            if(r==tileTop||r==layout.systemRows)label(12,y,w()-24,r<layout.systemRows?"System applications":"User applications",app::theme::TextMuted);
             for(unsigned c=0;c<layout.columns;++c){
                 const unsigned i=layout.index(r,c);if(i>=count)continue;
                 Path path;if(!at(i,path))continue;AppDetails item{};item.art=-1;
                 if(i==selected)item=details;else registryDetails(path,item);
                 const auto t=layout.tile(r,c,tileTop);
-                g.fill(t.x,t.y,t.w,t.h,i==selected?0xc0dde9:0xe4ecf1);
-                if(i==selected)g.fill(t.x,t.y,3,t.h,0x43cab6);
+                if(i==selected){
+                    app::theme::gradientV(g.fill,t.x,t.y,t.w,t.h,0xd9edf5,app::theme::SelectedRowBg);
+                    app::theme::outline(g.fill,t.x,t.y,t.w,t.h,app::theme::SelectedNavBorder);
+                    app::theme::hline(g.fill,t.x+1,t.y+1,t.w-2,0xffffff);
+                }else{
+                    g.fill(t.x,t.y,t.w,t.h,app::theme::PanelBg);
+                    app::theme::outline(g.fill,t.x,t.y,t.w,t.h,0xc8dbe6);
+                }
                 app::icons::application(g.fill,t.x+(t.w-44)/2,t.y+5,module::presentedIcon(module::Id::External,item.art),44);
                 const char* name=item.name[0]?item.name:path.name();
                 int width=int(strlen(name))*GUI_FONT_W;if(width>t.w-10)width=t.w-10;
-                label(t.x+(t.w-width)/2,t.y+53,width,name,item.available?0x253b50:0x82909b);
-                if(!item.available)label(t.x+7,t.y+65,t.w-14,"Unavailable",0x82909b);
+                label(t.x+(t.w-width)/2,t.y+53,width,name,item.available?app::theme::TextPrimary:app::theme::TextDisabled);
+                if(!item.available)label(t.x+7,t.y+65,t.w-14,"Unavailable",app::theme::TextDisabled);
             }
         }
-        scroll.draw(g,scrollTrack(),layout.totalRows,layout.rows,tileTop);g.fill(0,h()-42,w(),1,0xc4d4dd);
-        gui.ui.button(manageButton(),"Manage apps F2",true);
+        scroll.draw(g,scrollTrack(),layout.totalRows,layout.rows,tileTop);
+        app::theme::gradientV(g.fill,0,h()-42,w(),42,app::theme::PanelBg,app::theme::HeaderBg);
+        g.fill(0,h()-42,w(),1,app::theme::HeaderLine);
+        gui.ui.button(manageButton(),"Manage apps [F2]",true);
         if(layout.totalRows>layout.rows){
             gui.ui.button(prevButton(),"Prev",tileTop>0);
             gui.ui.button(nextButton(),"Next",tileTop+layout.rows<layout.totalRows);
@@ -88,7 +97,9 @@ struct Launcher {
     bool paint(){
         if(surfaceAcquire(win.handle,surface)!=Ok)return false;
         const GdiSurface target{reinterpret_cast<uint32_t*>(surface.address),surface.width,surface.height,surface.stride,surface.bytes/4};if(!gdi.surface(&target))return false;
-        auto& g=gdi.draw;g.fill(0,0,w(),h(),0xf3f7fa);g.fill(0,0,w(),2,0x43cab6);
+        auto& g=gdi.draw;
+        app::theme::gradientV(g.fill,0,0,w(),h(),0xf2f7fa,0xe3eef4);
+        app::theme::hline(g.fill,0,0,w(),app::theme::WindowBorderHi);
         if(!management){tiles();return surfaceSubmit(win.handle,surface,{0,0,w(),h()})==Ok;}
         label(10,9,w()-118,"Manage applications");
         gui.ui.button({w()-104,4,96,23},"Back",true);

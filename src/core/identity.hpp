@@ -9,7 +9,7 @@ enum class Id : uint32_t {
 #define OS_MODULE(id,symbol,name,role,address,folder) symbol=id,
 #include "modules.def"
 #undef OS_MODULE
-    BootAhci=0x200, External=0x100 // portable Ring 3 applications, not installed system modules
+    BootAhci=0x200, BootNvme=0x201, External=0x100 // portable Ring 3 applications, not installed system modules
 };
 // Installation location is separate from execution role and ABI identity.
 constexpr Folder location(Id id) {
@@ -22,8 +22,8 @@ constexpr Folder location(Id id) {
 }
 // Only these libraries have a user-safe callback ABI and preserved fixups.
 // Stable slots are architecture-local virtual addresses, never caller-supplied.
-constexpr unsigned UserLibraryCount=5;
-constexpr unsigned userLibrarySlot(Id id) {return id==Id::Conio?0u:id==Id::Tui?1u:id==Id::Gdi?2u:id==Id::Gui?3u:id==Id::ClipboardLib?4u:UserLibraryCount;}
+constexpr unsigned UserLibraryCount=6;
+constexpr unsigned userLibrarySlot(Id id) {return id==Id::Conio?0u:id==Id::Tui?1u:id==Id::Gdi?2u:id==Id::Gui?3u:id==Id::ClipboardLib?4u:id==Id::SystemLib?5u:UserLibraryCount;}
 constexpr bool userLibrary(Id id) {return userLibrarySlot(id)<UserLibraryCount;}
 // Independent programs never receive the foreground Session or display pointers.
 inline bool windowProgram(Id id) {return id==Id::Window || id==Id::External || id==Id::Dialog || id==Id::TransferManager || id==Id::RecycleBin || id==Id::Search || id==Id::AppManager;}
@@ -87,6 +87,7 @@ inline bool foregroundProgram(Id id) {
 }
 inline const char* filename(Id id) {
     if(id==Id::BootAhci)return "AHCI.BOOT";
+    if(id==Id::BootNvme)return "NVME.BOOT";
     if(id==Id::External)return "USER.APP";
     switch (id) {
 #define OS_MODULE(value,symbol,name,role,address,folder) case Id::symbol: return name;

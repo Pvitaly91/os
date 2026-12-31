@@ -3,6 +3,7 @@
 #include "apps/wallpaper.hpp"
 #include "apps/app_icons.hpp"
 #include "apps/file_icons.hpp"
+#include "apps/ui_theme.hpp"
 
 namespace os::app::desktop {
 inline unsigned vertical(const Layout& l){return unsigned((l.barY-(l.compact?6:16))/(l.compact?55:78));}
@@ -43,9 +44,39 @@ inline void itemLabels(const Display& d,const Layout& l,unsigned accent,const It
         int y=b.y+(l.compact?30:46);
         char label[32];itemLabel(item,label,unsigned((b.w-4)/GUI_FONT_W));
         int width=0;for(const unsigned char* p=reinterpret_cast<const unsigned char*>(label);*p;++p)if((*p&0xc0)!=0x80)width+=GUI_FONT_W;
-        d.fill(b.x+1,y,b.w-2,18,focus?color(accent):0x11213b);
-        d.text(b.x+(b.w-width)/2,y+2,focus?0x071a2c:0xffffff,label);
+        const int tx=b.x+(b.w-width)/2,ty=y+2;
+        if(focus){
+            theme::pillBox(d.fill,b.x+1,y,b.w-2,18,theme::DesktopSelBg,theme::DesktopSelHi);
+            d.text(tx,ty,theme::SelectedText,label);
+        }else{
+            // Clean shadowed white label directly over the twilight wallpaper.
+            d.text(tx+1,ty+1,theme::DesktopShadow,label);
+            d.text(tx,ty,0xf6fafd,label);
+        }
     }
+}
+// Transparent labels cannot erase an old selection by drawing new text alone.
+// Restore the wallpaper only in the label rectangles before repainting them;
+// the compositor keeps all client windows and the taskbar unchanged.
+inline void refreshLabels(const Display& d,const Layout& l,unsigned accent,const Items& list){
+    Rect regions[16]{};unsigned count=0;
+    for(unsigned i=0;i<pageSize(l)&&list.top+i<list.count;++i){
+        const auto b=itemRect(l,i);const int y=b.y+(l.compact?30:46);
+        regions[count++]={b.x,y,b.w,20};
+    }
+    if(!count)return;
+    auto clip=[&](int x,int y,int w,int h,unsigned rgb){
+        if(w<=0||h<=0)return;
+        for(unsigned i=0;i<count;++i){
+            const auto r=regions[i];
+            const int left=x>r.x?x:r.x,top=y>r.y?y:r.y;
+            const int right=x+w<r.x+r.w?x+w:r.x+r.w,bottom=y+h<r.y+r.h?y+h:r.y+r.h;
+            if(right>left&&bottom>top)d.fill(left,top,right-left,bottom-top,rgb);
+        }
+    };
+    struct ClippedPainter {decltype(clip)& fill;};
+    wallpaper(ClippedPainter{clip},l);
+    itemLabels(d,l,accent,list);
 }
 inline void scene(const Display& d,const Layout& l,unsigned accent,const Items& list){
     wallpaper(d,l);

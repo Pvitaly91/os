@@ -13,6 +13,9 @@ bool destroy(Directory);
 int mapMmio(uint32_t physical,uint32_t bytes);
 void* allocateCurrent(uint32_t bytes,uint32_t id);
 bool releaseCurrent(void* address,uint32_t id);
+// AP exclusive-CR3 operations. False means no mutation and BSP continuation.
+bool tryAllocateRemote(Directory,uint32_t bytes,uint32_t id,uint32_t& result);
+bool tryReleaseRemote(Directory,uint32_t address,uint32_t id,uint32_t& result);
 void* allocateKernel(uint32_t bytes,memory::Owner owner);
 bool releaseKernel(void* ptr,memory::Owner owner);
 Directory current();
@@ -21,5 +24,7 @@ bool mapLibrary(unsigned slot,uint32_t code,uint32_t data,uint32_t bytes,uint32_
 bool unmapLibrary(Directory dir,unsigned slot,uint32_t code,uint32_t data,uint32_t bytes,uint32_t readonlyBytes);
 bool mapShared(unsigned slot,uint32_t physical,uint32_t bytes,bool write);
 bool unmapShared(Directory dir,unsigned slot,uint32_t physical,uint32_t bytes);
+bool tryMapSharedRemote(Directory,unsigned slot,uint32_t physical,uint32_t bytes,bool write,bool& ok);
+bool tryUnmapSharedRemote(Directory,unsigned slot,uint32_t physical,uint32_t bytes,bool& ok);
 bool faultProbe(uint32_t& ip,uint32_t error,uint32_t address);
 }

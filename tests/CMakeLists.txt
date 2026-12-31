@@ -8,6 +8,12 @@ endforeach()
 target_sources(fs_checks PRIVATE modules.cpp conio.cpp ../src/libs/conio.c ../src/graphics/raster.c ../src/graphics/console.c ../src/apps/taskbar.cpp ../src/core/session.cpp)
 target_sources(fs_checks PRIVATE widgets.cpp graphics.cpp context_menu.cpp ../src/libs/tui.c ../src/libs/gdi.c ../src/libs/gdi_backend.c ../src/libs/gui.cpp ../src/libs/gui_backend.cpp)
 add_executable(exfat_check exfat_check.cpp)
+add_executable(block_cache_checks block_cache.cpp)
+target_link_libraries(block_cache_checks PRIVATE os_fs)
+add_test(NAME shared_block_cache COMMAND block_cache_checks)
+add_executable(storage_gate_checks storage_gate.cpp)
+target_include_directories(storage_gate_checks PRIVATE ../src)
+add_test(NAME storage_domains COMMAND storage_gate_checks)
 add_executable(memory_checks memory.cpp ../src/core/memory.cpp)
 target_include_directories(memory_checks PRIVATE ../src)
 add_test(NAME physical_memory COMMAND memory_checks)
@@ -61,6 +67,9 @@ add_test(NAME replace_sync_failure COMMAND ${CMAKE_COMMAND}
 add_test(NAME document_versions COMMAND ${CMAKE_COMMAND}
     -DMODE=pair -DVERSIONS=ON -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
     -P ${CMAKE_CURRENT_SOURCE_DIR}/run.cmake)
+add_test(NAME concurrent_metadata_journal COMMAND ${CMAKE_COMMAND}
+    -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/multi-journal.cmake)
 add_test(NAME document_crash_recovery COMMAND ${CMAKE_COMMAND}
     -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
     -P ${CMAKE_CURRENT_SOURCE_DIR}/crash.cmake)
@@ -138,3 +147,36 @@ add_test(NAME hardware_abstraction_layer COMMAND hal_checks)
 add_executable(uefi_boot_checks uefi_boot.cpp ../src/core/memory.cpp)
 target_include_directories(uefi_boot_checks PRIVATE ../src)
 add_test(NAME uefi_boot_handoff COMMAND uefi_boot_checks)
+add_executable(sector_wal_checks sector_wal.cpp)
+target_link_libraries(sector_wal_checks PRIVATE os_fs)
+add_test(NAME sector_metadata_wal COMMAND sector_wal_checks)
+add_test(NAME sector_wal_filesystem COMMAND ${CMAKE_COMMAND}
+    -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/wal-pair.cmake)
+add_executable(metadata_batch_checks metadata_batch.cpp)
+target_link_libraries(metadata_batch_checks PRIVATE os_fs)
+add_test(NAME metadata_batch_wal2 COMMAND metadata_batch_checks)
+add_test(NAME metadata_batch_filesystem COMMAND ${CMAKE_COMMAND}
+    -DPROFILE=pair-wal2 -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/wal-pair.cmake)
+add_test(NAME metadata_batch_crash_recovery COMMAND ${CMAKE_COMMAND}
+    -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/metadata-crash.cmake)
+add_executable(metadata_lock_checks metadata_locks.cpp)
+target_link_libraries(metadata_lock_checks PRIVATE os_fs)
+add_test(NAME concurrent_metadata_locks COMMAND metadata_lock_checks)
+add_executable(wal3_checks wal3.cpp)
+target_link_libraries(wal3_checks PRIVATE os_fs)
+add_test(NAME multi_transaction_wal3 COMMAND wal3_checks)
+add_executable(block_io_checks block_io.cpp)
+target_link_libraries(block_io_checks PRIVATE os_fs)
+add_test(NAME asynchronous_block_io COMMAND block_io_checks)
+add_test(NAME multi_transaction_filesystem COMMAND ${CMAKE_COMMAND}
+    -DPROFILE=pair-wal3 -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/wal-pair.cmake)
+add_test(NAME multi_transaction_crash_recovery COMMAND ${CMAKE_COMMAND}
+    -DPROFILE=pair-wal3 -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/metadata-crash.cmake)
+add_test(NAME mutation_publication_crash_recovery COMMAND ${CMAKE_COMMAND}
+    -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/mutation-crash.cmake)

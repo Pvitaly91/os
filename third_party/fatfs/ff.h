@@ -186,7 +186,22 @@ typedef struct {
 #endif
 #endif
 	BYTE	win[FF_MAX_SS];	/* Disk access window for directory, FAT (and file data in tiny cfg) */
+	/* OS: independent mutable allocation windows. Dirty state follows each
+	   window, not the shared directory workspace. */
+	LBA_t	fatsect;
+	BYTE	fatwin[FF_MAX_SS];
+	BYTE	fat_dirty;
+#if FF_FS_EXFAT
+	LBA_t	bitmapsect;
+	BYTE	bitmapwin[FF_MAX_SS];
+	BYTE	bitmap_dirty;
+#endif
 } FATFS;
+
+/* OS: exchange only the registered pointer, without mounting or touching
+   hardware. Caller serializes the physical domain and restores the primary
+   context before yielding. Both contexts have the same mounted geometry. */
+int f_exchange_context(BYTE volume, FATFS* expected, FATFS* replacement);
 
 
 
@@ -325,6 +340,7 @@ typedef enum {
 
 FRESULT f_open (FIL* fp, const TCHAR* path, BYTE mode);				/* Open or create a file */
 FRESULT f_close (FIL* fp);											/* Close an open file object */
+FRESULT f_readmap (FIL* fp, FSIZE_t offset, UINT bytes, LBA_t* sectors, UINT capacity, UINT* count, UINT* actual);
 FRESULT f_read (FIL* fp, void* buff, UINT btr, UINT* br);			/* Read data from the file */
 FRESULT f_write (FIL* fp, const void* buff, UINT btw, UINT* bw);	/* Write data to the file */
 FRESULT f_lseek (FIL* fp, FSIZE_t ofs);								/* Move file pointer of the file object */

@@ -19,7 +19,7 @@ struct Layout {
         return compact ? Rect{6,6+55*i,78,50} : Rect{16,16+78*i,84,70};
     }
     Rect desktopButton() const {return {0,barY+1,compact?34:50,height-barY-1};}
-    Rect clockRect() const {return {width-156,barY+1,156,height-barY-1};}
+    Rect clockRect() const {return {width-164,barY+1,164,height-barY-1};}
     Rect taskButton(unsigned i,unsigned count=1) const {
         const int start=desktopButton().w, available=clockRect().x-start;
         if(!count || i>=count)return {start,barY+1,0,0};

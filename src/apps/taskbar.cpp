@@ -3,7 +3,7 @@
 
 // Shared rendering and hit-testing logic, executed by the Ring 3 service
 // in the guest and by a native adapter in the host layout tests.
-static int render(const Display& d,os::app::Bar& bar,uint32_t time=0) {
+static int render(const Display& d,os::app::Bar& bar,uint32_t time=0,bool rich=true) {
     using namespace os::app;
     using namespace desktop;
     Layout l(bar.mode);
@@ -11,6 +11,22 @@ static int render(const Display& d,os::app::Bar& bar,uint32_t time=0) {
         char clipped[32];unsigned n=0;
         while(n+1<sizeof clipped && int(n+1)*GUI_FONT_W<=width && s[n]){clipped[n]=s[n];++n;}
         clipped[n]=0;if(n)d.text(x,y,ink,clipped);
+    };
+    // A low-memory panel without a shared surface has a bounded 32-command
+    // IPC response. Render the same palette and hit geometry with solid fills
+    // instead of sending a separate command for every gradient scanline.
+    const auto drawBase=[&](){
+        if(rich){panelBase(l,bar.accent,d.fill,labelText,time);return;}
+        d.fill(0,l.barY,l.width,l.height-l.barY,theme::TaskbarMid);
+        d.fill(0,l.barY,l.width,1,theme::TaskbarHighlight);
+        const auto b=l.desktopButton();
+        d.fill(b.x+2,b.y+2,b.w-4,b.h-4,theme::StartBtnBg);
+        const int size=l.compact?5:7,gap=2;
+        const int x=b.x+(b.w-2*size-gap)/2,y=b.y+(b.h-2*size-gap)/2;
+        for(int row=0;row<2;++row)for(int col=0;col<2;++col)
+            d.fill(x+col*(size+gap),y+row*(size+gap),size,size,(row==0&&col==0)?0xe9fbff:color(bar.accent));
+        const auto r=l.clockRect();char stamp[17];os::clock::format(time,stamp);
+        labelText(r.x+6,r.y+(r.h-GUI_FONT_H)/2,r.w-6,theme::TrayText,stamp);
     };
     if (bar.program!=Action::Shell) {
         WindowLayout window(bar.mode);
@@ -27,12 +43,13 @@ static int render(const Display& d,os::app::Bar& bar,uint32_t time=0) {
         else d.text(r.x+r.w-122,r.y+6,0xb9cae4,"Esc Close");
         d.fill(c.x,c.y,c.w,c.h,0x80434e);
         d.text(c.x+8,c.y+4,0xffffff,"X");
-        panelBase(l,bar.accent,d.fill,labelText,time);
-        panelTask(l,bar.accent,0,programName(bar.program),true,d.fill,labelText);
+        drawBase();
+        if(rich)panelTask(l,bar.accent,0,programName(bar.program),true,d.fill,labelText);
+        else {const auto b=l.taskButton(0);if(b.w>=6){d.fill(b.x+1,b.y+2,b.w-2,b.h-4,theme::TaskActiveBg);d.fill(b.x+1,b.y+2,b.w-2,1,theme::TaskActiveEdge);labelText(b.x+7,b.y+(b.h-GUI_FONT_H)/2,b.w-14,theme::SelectedText,programName(bar.program));}}
         return -1;
     }
     if (bar.clickX>=0)return -1;
-    panelBase(l,bar.accent,d.fill,labelText,time);
+    drawBase();
     return -1;
 }
 #ifdef OS_USER_PANEL
@@ -112,7 +129,7 @@ extern "C" void app_main(unsigned) {
             if(surfaceAcquire(SurfaceDesktop,forbidden)!=Denied)exit(7);
         }
         acquire(q);
-        response.result=q.program==PanelManaged?renderManaged(q):render(d,bar,q.clock);
+        response.result=q.program==PanelManaged?renderManaged(q):render(d,bar,q.clock,active);
         if(active) {
             // Always publish the entire strip. The broker stages it until
             // PanelReply validates the token and any projected-frame commands.

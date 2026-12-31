@@ -10,7 +10,7 @@ enum class Call : uint32_t {
 #include "core/syscalls.def"
 #undef OS_SYSCALL
 };
-constexpr uint32_t Abi=33, Invalid=0xffffffffu, BadAddress=0xfffffffeu,
+constexpr uint32_t Abi=36, Invalid=0xffffffffu, BadAddress=0xfffffffeu,
                    Denied=0xfffffffdu, Unavailable=0xfffffffcu, BadArgument=0xfffffffbu,
                    Busy=0xfffffffau, NoPeer=0xfffffff9u, QueueFull=0xfffffff8u,
                    Empty=0xfffffff7u, Timeout=0xfffffff6u, Interrupted=0xfffffff5u,
@@ -66,6 +66,8 @@ struct TaskMetadataRequest { uint32_t pid,out; };
 struct BindDocumentRequest { uint32_t path,readOnly; };
 struct CopyRequest { uint32_t source,destination,replace,primary; };
 // Service-only checked, same-volume no-overwrite rename or one-entry erase.
+// Optional intent bits keep the same request layout and ordinary callers.
+enum FileMutationFlags : uint32_t { MutationTrash=1u<<8, MutationRestore=1u<<9, MutationPurge=1u<<10 };
 struct FileMutationRequest {uint32_t source,destination,flags,sizeLow,sizeHigh;};
 // FILEOPS only: compare global filesystem revision and perform one write
 // under the outer storage lock. The returned revision includes this write.

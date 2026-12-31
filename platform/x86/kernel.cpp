@@ -3,6 +3,7 @@
 #include "application_runtime.hpp"
 #include "physical.hpp"
 #include "task_runtime.hpp"
+#include "smp_runtime.hpp"
 #include "interrupts.hpp"
 #include "virtual.hpp"
 #include "clock_runtime.hpp"
@@ -11,6 +12,7 @@
 #include "io.h"
 #include "device_runtime.hpp"
 #include "ahci.hpp"
+#include "nvme.hpp"
 #include "power_runtime.hpp"
 #include "boot_info.hpp"
 #include "storage/trace.h"
@@ -64,18 +66,20 @@ struct BootContext {
 BootContext& boot(void* ctx){return *static_cast<BootContext*>(ctx);}
 // Fixed-size slot storage is shared with the existing FAT drive-letter limit.
 alignas(FatVolume) uint8_t ideVolumes[BLOCK_SLOTS][sizeof(FatVolume)];
-bool mountBootPartition(BootContext& b,size_t& count,unsigned slot,BlockDevice& d,const partition::Entry& e){
+bool mountBootPartition(BootContext& b,size_t& count,unsigned slot,BlockDevice& d,const partition::Entry& e,unsigned domain){
     if(slot>=BLOCK_SLOTS||block_bind_partition(slot,&d,e.first,e.count,e.readOnly)!=0)return false;
+    if(block_configure_domain(slot,domain,1)!=0)return false;
     b.mounts[count++]={char('C'+slot),new(ideVolumes[slot]) FatVolume(uint8_t(slot))};
     return true;
 }
 // The loader identifies the OS partition by its GPT unique GUID, not by
 // firmware enumeration order. A duplicate or missing GUID fails closed.
-struct BootDisk {BlockDevice* disk;const char* label;};
+struct BootDisk {BlockDevice* disk;const char* label;unsigned domain;};
 unsigned bootDisks(BootDisk (&disks)[BLOCK_SLOTS]){
     unsigned n=0;
-    for(unsigned i=0;i<2;++i){auto* d=ide_device(i);if(d&&d->initialize(d)==0)disks[n++]={d,"IDE"};}
-    for(unsigned i=0;i<ahci::count()&&n<BLOCK_SLOTS;++i){auto* d=ahci::device(i);if(d&&d->initialize(d)==0)disks[n++]={d,"AHCI"};}
+    for(unsigned i=0;i<2;++i){auto* d=ide_device(i);if(d&&d->initialize(d)==0)disks[n++]={d,"IDE",0};}
+    for(unsigned i=0;i<ahci::count()&&n<BLOCK_SLOTS;++i){auto* d=ahci::device(i);if(d&&d->initialize(d)==0){disks[n]={d,"AHCI",n+1};++n;};}
+    for(unsigned i=0;i<nvme::count()&&n<BLOCK_SLOTS;++i){auto* d=nvme::device(i);if(d&&d->initialize(d)==0)disks[n++]={d,"NVME",0};}
     return n;
 }
 bool scanBoot(const BootDisk& disk,partition::Table& t,bool log=true){
@@ -89,7 +93,7 @@ void gptBootMounts(BootContext& b,size_t& count,const uint8_t* guid,const BootDi
         partition::Table t{};if(!scanBoot(disks[i],t)||t.scheme!=partition::Scheme::Gpt)continue;
         for(unsigned j=0;j<t.count;++j)if(!memcmp(t.entries[j].guid,guid,16)){++matches;systemUnit=i;systemIndex=j;system=t.entries[j];}
     }
-    if(matches!=1||!partition::fatVolume(*disks[systemUnit].disk,system)||!mountBootPartition(b,count,0,*disks[systemUnit].disk,system)){
+    if(matches!=1||!partition::fatVolume(*disks[systemUnit].disk,system)||!mountBootPartition(b,count,0,*disks[systemUnit].disk,system,disks[systemUnit].domain)){
         serial("UEFI GPT SYSTEM PARTITION NOT UNIQUE OR UNAVAILABLE\r\n");return;
     }
     serial("UEFI GPT SYSTEM PARTITION MATCH C\r\n");
@@ -100,7 +104,7 @@ void gptBootMounts(BootContext& b,size_t& count,const uint8_t* guid,const BootDi
         for(unsigned j=0;j<t.count&&slot<BLOCK_SLOTS;++j){
             if(i==systemUnit&&j==systemIndex)continue;
             const auto& e=t.entries[j];
-            if(partition::fatVolume(*disks[i].disk,e)&&mountBootPartition(b,count,slot,*disks[i].disk,e))++slot;
+            if(partition::fatVolume(*disks[i].disk,e)&&mountBootPartition(b,count,slot,*disks[i].disk,e,disks[i].domain))++slot;
         }
     }
     if(slot==1)b.mounts[count++]={'D',new(ideVolumes[1]) FatVolume(1)};
@@ -119,7 +123,7 @@ void bootMounts(void* ctx,const DriveMount*& mounts,size_t& count){
             if(scanBoot(disks[unit],t))for(unsigned j=0;j<t.count;++j){
                 const auto& e=t.entries[j];if(!partition::fatVolume(*d,e))continue;
                 const auto slot=first?unit:extra;if(slot>=BLOCK_SLOTS)break;
-                if(mountBootPartition(b,count,slot,*d,e)){if(first)first=false;else ++extra;}
+                if(mountBootPartition(b,count,slot,*d,e,disks[unit].domain)){if(first)first=false;else ++extra;}
             }
         }
         if(first)b.mounts[count++]={char('C'+unit),new(ideVolumes[unit]) FatVolume(uint8_t(unit))};
@@ -156,7 +160,7 @@ Platform platform{loadModule,serial,beforeInput,&appMemory,&videoMemory,&runtime
     sessionMmio,readClock,moduleLoadStatus,reportDriver,reportMountedDevices,matchDriver,driverResources,
     claimDma,releaseDma,&usbHostApi,usbBound,usbDetach,mapOwnedMmio,pollUsbInput,usbInputReady,
     usbMousePresent,usbPointerFlags,hal::cancelPower,nullptr,
-    [](const driver::Spec&,uint32_t id)->driver::Attempt{return ahci::ready(id)?driver::Attempt{driver::Loaded,user::Ok}:driver::Attempt{driver::InitFailed,user::Unavailable};}};
+    [](const driver::Spec& spec,uint32_t id)->driver::Attempt{return (spec.id==module::Id::BootNvme?nvme::ready(id):ahci::ready(id))?driver::Attempt{driver::Loaded,user::Ok}:driver::Attempt{driver::InitFailed,user::Unavailable};}};
 hal::Machine machine{
     hal::Abi,sizeof(hal::Machine),
     {hal::Architecture::X86,hal::Firmware::Bios,32,memory::PageSize,
@@ -189,12 +193,12 @@ hal::Machine machine{
         [](void*){return startClock();},
         [](void*){return startTimer();},
         startDiagnostics,
-        [](void*){return initTasks();},
+        [](void*){if(!initTasks())return false;startSmp();return true;},
         [](void*){discoverDevices();},
         bootMounts,
         [](void*){stopBackgroundTasks();},
         [](void*){return releaseDevices();},
-        [](void*){stopInterrupts();},
+        [](void*){stopSmp();stopInterrupts();},
         stopDiagnostics,
         [](void*){return tasksIdle();},
         [](void*){return releaseResidentModules();},

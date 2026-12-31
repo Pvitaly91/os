@@ -30,6 +30,12 @@ DSTATUS disk_initialize (BYTE pdrv);
 DSTATUS disk_status (BYTE pdrv);
 DRESULT disk_read (BYTE pdrv, BYTE* buff, LBA_t sector, UINT count);
 DRESULT disk_write (BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count);
+/* OS extension: direct full file-data sectors, never FAT/directory metadata. */
+DRESULT disk_write_data (BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count);
+/* Reserve a cluster after the allocator has observed it free. No-op on
+   ordinary volumes/scopes. All file data is staged in a selected overlay. */
+DRESULT disk_reserve_cluster (BYTE pdrv, DWORD cluster, DWORD count);
+int disk_transaction_active (BYTE pdrv);
 DRESULT disk_ioctl (BYTE pdrv, BYTE cmd, void* buff);
 
 

@@ -54,8 +54,12 @@ int main() {
     t.cancelCall(1);
     CHECK(t.reply(2,1,91,17,nullptr,0)==NoPeer && t.receive(1,m)==Empty);
     CHECK(t.beginCall(1,r,nullptr)==Ok && t.close(2)==Ok && t.pending(1));
+    // Closing and reopening the same PID must not revive an old call.
+    CHECK(t.open(2,nullptr)==Ok && t.reply(2,1,91,17,nullptr,0)==NoPeer && t.pending(1));
     CHECK(t.callResult(1,m)==NoPeer && !t.rpcActive(1));
-    CHECK(t.open(2,nullptr)==Ok && t.close(3)==Ok);
+    CHECK(t.beginCall(1,r,nullptr)==Ok && t.receive(2,m)==Ok);
+    CHECK(t.reply(2,1,91,17,nullptr,0)==Ok && t.close(2)==Ok);
+    CHECK(t.callResult(1,m)==Ok && m.sender==2 && t.open(2,nullptr)==Ok && t.close(3)==Ok);
     CHECK(t.send(2,1,1,0,nullptr,0)==Ok && t.send(1,2,2,0,nullptr,0)==Ok);
     CHECK(t.close(1)==Ok && t.find("server")==NoPeer && t.queued()==1);
     CHECK(t.send(2,1,1,0,nullptr,0)==NoPeer && t.receive(2,m)==Ok && m.sender==1);

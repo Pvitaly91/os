@@ -6,7 +6,7 @@ namespace os::sync {
 using namespace user;
 constexpr uint32_t Queued=1; // internal only; never returned to Ring 3
 struct Grant { uint32_t task,rights; };
-struct Waiter { uint32_t task,deadline; bool forever; };
+struct Waiter { uint32_t task,deadline; bool forever; unsigned ticket; };
 inline bool valid(const SyncCreateRequest& r) {
     if (r.kind==Mutex) return r.initial<=1 && r.maximum==1;
     if (r.kind==AutoEvent || r.kind==ManualEvent) return r.initial<=1 && r.maximum==1;
@@ -42,7 +42,7 @@ struct Object {
         if (!found) return Busy;
         *found={target,flags}; return Ok;
     }
-    uint32_t acquire(uint32_t id,uint32_t timeout,uint32_t now) {
+    uint32_t acquire(uint32_t id,uint32_t timeout,uint32_t now,unsigned ticket=0) {
         if (!(rights(id)&SyncWaitRight)) return Denied;
         if (timeout!=SyncForever && timeout>0x7fffffffu) return BadArgument;
         if (kind==Mutex && holder==id) return Busy; // nonrecursive
@@ -55,14 +55,14 @@ struct Object {
         }
         if (!timeout) return Timeout;
         if (count==app::MaxTasks || index(id)<count) return Busy;
-        queue[count++]={id,now+timeout,timeout==SyncForever};
+        queue[count++]={id,now+timeout,timeout==SyncForever,ticket};
         return Queued;
     }
-    uint32_t remove(unsigned i) {
-        const uint32_t id=queue[i].task;
+    Waiter remove(unsigned i) {
+        const auto waiter=queue[i];
         for (;i+1<count;++i) queue[i]=queue[i+1];
         queue[--count]={};
-        return id;
+        return waiter;
     }
     template<class Wake> void expire(uint32_t now,Wake wake) {
         for (unsigned i=0;i<count;) {
@@ -74,8 +74,8 @@ struct Object {
     template<class Wake> void handoff(bool lost,Wake wake) {
         holder=0; value=1; abandoned=lost;
         if (count) {
-            holder=remove(0); value=0; abandoned=false;
-            wake(holder,lost?Abandoned:Ok);
+            const auto w=remove(0); holder=w.task; value=0; abandoned=false;
+            wake(w,lost?Abandoned:Ok);
         }
     }
     template<class Wake> uint32_t signal(uint32_t id,uint32_t n,Wake wake) {
@@ -132,6 +132,7 @@ public:
         }
         return Busy;
     }
+    unsigned slot(const Object& o) const {return unsigned(&o-objects);}
     unsigned size() const { unsigned n=0; for (const auto& o:objects) if (o.handle) ++n; return n; }
     unsigned waiting() const { unsigned n=0; for (const auto& o:objects) n+=o.count; return n; }
     unsigned held() const { unsigned n=0; for (const auto& o:objects) if (o.holder) ++n; return n; }

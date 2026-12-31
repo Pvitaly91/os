@@ -1,10 +1,12 @@
 #include "apps/desktop.hpp"
+#include "core/smp.hpp"
 #include "apps/display_modes.hpp"
 #include "apps/app_icons.hpp"
 #include "apps/task_table_layout.hpp"
 #include "apps/task_monitor.hpp"
 #include "apps/task_presentation.hpp"
 #include "apps/settings_units.hpp"
+#include "apps/ui_theme.hpp"
 #ifdef OS_USER_DOCUMENT
 #include "apps/document_api.hpp"
 #include "apps/settings_api.hpp"
@@ -35,6 +37,7 @@ int showTasks(const Services& api,bool mouse) {
         char cpu[12],ram[48];totalsText(m,cpu,ram);
         screen(2,1,8,0x1f,"CPU");screen(6,1,8,0x1e,m.valid?cpu:"--");
         screen(20,1,5,0x1f,"RAM");screen(25,1,50,0x1e,ram);
+        char cores[96];cpuText(m,cores);screen(2,3,76,0x1e,cores);
         const char* filters[]={"Applications","System","All"};
         for(unsigned i=0;i<3;++i)screen(2+int(i)*16,2,15,m.filter==i?0x30:0x1f,filters[i]);
         screen(2,4,76,0x1f,"");
@@ -60,6 +63,7 @@ int showTasks(const Services& api,bool mouse) {
             if(api.tasks->monitor)api.tasks->monitor(false);return key;
         }
         if(key==K_TAB)m.changeFilter((m.filter+1)%3);
+        else if(key==K_F6)m.nextCpuPage();
         else if(key==K_DELETE || (key==K_ENTER && m.confirm))m.end(*api.tasks);
         else if(key==K_POINTER && (p.pressed&1)) {
             if(p.row==2 && p.column>=2 && p.column<50)m.changeFilter(unsigned(p.column-2)/16);
@@ -132,15 +136,19 @@ Action graphicalSettings(const Services& api,Session& session) {
         if(hosted){
             const unsigned per=unsigned(l.nav.h>24?(l.nav.h-24)/35:1);
             const unsigned first=active>=per?active-per+1:0;
-            g.paint(l.nav,0xe0e9f1);
+            g.paint(l.nav,theme::SidebarBg);
+            theme::vline(g.fill,l.nav.x+l.nav.w-1,l.nav.y,l.nav.h,theme::SidebarEdge);
             for(unsigned i=first;i<catalog.count && i<first+per;++i){
                 const auto r=l.category(int(i-first));
-                if(i==active){g.paint(r,0xbddce9);g.fill(r.x,r.y,3,r.h,desktop::color(prefs.accent));}
+                if(i==active){
+                    theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
+                    theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                }
                 icons::application(g.fill,r.x+5,r.y+4,catalog.rows[i].iconProgram,22);
-                text(r.x+30,r.y+7,r.w-31,catalog.rows[i].name);
+                text(r.x+30,r.y+7,r.w-31,catalog.rows[i].name,i==active?theme::SelectedText:theme::TextPrimary);
             }
         }
-        g.fill(b.x,b.y,b.w,3,desktop::color(prefs.accent));
+        theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
         text(b.x,b.y+14,b.w,pages[section],0x163b50);
         if(section==DisplayPage) {
             char current[32];desktop::describe(session.mode,current);
@@ -180,6 +188,10 @@ Action graphicalSettings(const Services& api,Session& session) {
             text(b.x,b.y+166,b.w,"Additional layouts are not installed.",0x455c70);
         } else if(section==SystemPage) {
             text(b.x,b.y+36,b.w,"OS / x86 32-bit / protected mode");
+#ifdef OS_USER_DOCUMENT
+            char cpuLine[64]="Ring 3 | CPUs online: ";
+            os::smp::Info cpu{};if(os::user::invoke(os::user::Call::SmpInfo,os::user::address(&cpu))==os::user::Ok){auto* q=desktop::number(cpuLine+22,cpu.online);*q++='/';*desktop::number(q,cpu.detected)=0;text(b.x,b.y+53,b.w,cpuLine);}else
+#endif
             text(b.x,b.y+53,b.w,"Applications: Ring 3");
             if(api.memory && api.memory->stats) {
                 MemoryStats ram{};api.memory->stats(&ram);
@@ -211,6 +223,7 @@ Action graphicalSettings(const Services& api,Session& session) {
             const TaskColumns c(b);m.keepVisible(c.per);
             char cpu[12],ram[48];totalsText(m,cpu,ram);
             text(b.x,b.y+32,46,"CPU");text(b.x+46,b.y+32,55,m.valid?cpu:"--",0x195774);
+            char cores[96];cpuText(m,cores);text(b.x+66,b.y+14,b.w-66,cores,0x195774);
             text(b.x+110,b.y+32,36,"RAM");text(b.x+148,b.y+32,b.w-148,ram,0x195774);
             const int cw=100,rw=b.w-110;
             g.fill(b.x,b.y+51,cw,5,0xcbd9e6);g.fill(b.x,b.y+51,int(m.overallCpu)*cw/100,5,0x327da7);
@@ -322,6 +335,7 @@ Action graphicalSettings(const Services& api,Session& session) {
                 else if(p.x<b.x+155 && p.y>=b.y+b.h-54 && p.y<b.y+b.h-31 && m.canEnd())m.end(*api.tasks);
                 else continue;
             } else if(key==K_DELETE || (key==K_ENTER && m.confirm))m.end(*api.tasks);
+            else if(key==K_F6)m.nextCpuPage();
             else if(key==K_UP || key==K_DOWN || key==K_HOME || key==K_END || key==K_PAGEUP || key==K_PAGEDOWN)m.move(key,c.per);
             else if(key!=K_F5)continue;
             draw();api.log("TASK LIST READY\r\n");

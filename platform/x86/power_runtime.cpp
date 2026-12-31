@@ -49,6 +49,7 @@ void initPower(){
     logNumber(" sleep=",config.status.sleepMask);logNumber(" batteries=",config.status.batteries);serial("\r\n");
 }
 uint32_t firmwareHpet(){return config.hpetAddress;}
+const apic::Topology& firmwareApic(){return config.interrupts;}
 power::Status powerStatus(){return config.status;}
 bool setPowerMode(uint32_t m){
     if(m==power::PowerOff&&!(config.status.flags&power::Shutdown))return false;

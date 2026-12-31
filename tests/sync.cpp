@@ -14,7 +14,7 @@ struct Results {
 int main() {
     sync::Table t{};
     Results r{};
-    auto wake=[&](uint32_t id,uint32_t rc){r(id,rc);};
+    auto wake=[&](const sync::Waiter& w,uint32_t rc){r(w.task,rc);};
     CHECK(t.insert(0,1,{Mutex,0,1})==BadArgument);
     CHECK(t.insert(1,1,{Semaphore,2,1})==BadArgument);
     CHECK(t.insert(1,1,{Mutex,1,1})==Ok);
@@ -24,7 +24,7 @@ int main() {
     CHECK(m->grant(2,3,SyncAll)==Denied && m->grant(1,2,SyncWaitRight)==Ok);
     CHECK(m->grant(1,3,SyncAll)==Ok && m->grant(1,4,SyncAll)==Ok);
     CHECK(m->acquire(2,0,0)==Timeout && m->signal(2,1,wake)==Denied);
-    CHECK(m->acquire(2,SyncForever,0)==sync::Queued);
+    CHECK(m->acquire(2,SyncForever,0,17)==sync::Queued && m->queue[0].ticket==17);
     CHECK(m->acquire(3,4,0xfffffffeu)==sync::Queued);
     CHECK(m->acquire(4,SyncForever,0)==sync::Queued && t.waiting()==3);
     CHECK(m->grant(1,2,0)==Busy && m->grant(1,3,SyncWaitRight)==Busy);

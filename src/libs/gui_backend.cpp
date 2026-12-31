@@ -1,6 +1,7 @@
 #include "core/gui_api.h"
 #include "apps/wallpaper.hpp"
 #include "apps/taskbar_style.hpp"
+#include "apps/ui_theme.hpp"
 #include "edit_field.h"
 #include "core/windows.hpp"
 #include "core/display_protocol.hpp"
@@ -82,9 +83,8 @@ Rect maxBox(Rect r) {return {r.x+r.w-60,r.y+4,26,21};}
 Rect minBox(Rect r) {return {r.x+r.w-90,r.y+4,26,21};}
 void button(Rect r,const char* text,int active) {
     if (r.w<10 || r.h<12) return;
-    g->paint(r,active?0xdfe9f2:0xeef1f4);
-    g->fill(r.x,r.y+r.h-1,r.w,1,0xaebdca);
-    g->label(r.x+5,r.y+(r.h-GUI_FONT_H)/2,r.w-10,active?0x23394f:0x84939f,text);
+    theme::buttonBox(g->fill,r.x,r.y,r.w,r.h,active!=0);
+    g->label(r.x+5,r.y+(r.h-GUI_FONT_H)/2,r.w-10,active?theme::TextPrimary:theme::TextDisabled,text);
 }
 void taskbar() {
     g->target(SURFACE_SCREEN);
@@ -364,22 +364,42 @@ void beginColor(GuiWindow* win,unsigned color) {
     }
     desktopFresh=false;
     Rect r=w.frame, m=maxBox(r), c=closeBox(r);
-    if(!w.title){g->paint(r,0x344b60);g->fill(r.x+1,r.y+1,r.w-2,r.h-2,color);return;}
-    g->fill(r.x,r.y,r.w,28,0x20374e);
-    g->fill(r.x,r.y, r.w,2,w.accent);
+    if(!w.title){g->paint(r,theme::WindowBorder);g->fill(r.x+1,r.y+1,r.w-2,r.h-2,color);return;}
+    // Dusk glass-teal title bar gradient & crisp outer border.
+    theme::gradientV(g->fill,r.x+1,r.y+1,r.w-2,27,theme::WindowTitleTop,theme::WindowTitleBot);
+    theme::hline(g->fill,r.x+1,r.y+1,r.w-2,theme::WindowTitleLine);
+    theme::hline(g->fill,r.x,r.y,r.w,theme::WindowBorder);
+    theme::vline(g->fill,r.x,r.y,28,theme::WindowBorder);
+    theme::vline(g->fill,r.x+r.w-1,r.y,28,theme::WindowBorder);
     g->fill(r.x,r.y+28,r.w,r.h-28,color);
-    g->fill(r.x,r.y+28,1,r.h-28,0x344b60);
-    g->fill(r.x+r.w-1,r.y+28,1,r.h-28,0x344b60);
-    g->fill(r.x,r.y+r.h-1,r.w,1,0x344b60);
-    g->label(r.x+11,r.y+10,r.w-(w.managed?110:80),0xffffff,w.title);
-    if(w.managed){Rect b=minBox(r);g->paint(b,0x36546d);g->fill(b.x+7,b.y+15,12,2,0xffffff);}
-    g->paint(m,0x36546d); g->paint(c,0x9a4551);
-    if (w.placement->maximized) g->fill(m.x+11,m.y+4,10,8,0xb6d1e7);
-    else for (int i=3;i<=11;i+=4) g->line(r.x+r.w-i-2,r.y+r.h-3,r.x+r.w-3,r.y+r.h-i-2,0x596f85);
-    g->fill(m.x+7,m.y+7,12,9,0xffffff); g->fill(m.x+8,m.y+9,10,6,0x36546d);
-    g->text(c.x+10,c.y+5,0xffffff,"X");
+    theme::vline(g->fill,r.x,r.y+28,r.h-28,theme::WindowBorder);
+    theme::vline(g->fill,r.x+r.w-1,r.y+28,r.h-28,theme::WindowBorder);
+    theme::hline(g->fill,r.x,r.y+r.h-1,r.w,theme::WindowBorder);
+    // Subtle inner light frame for crisp depth.
+    theme::vline(g->fill,r.x+1,r.y+28,r.h-30,theme::WindowBorderHi);
+    theme::hline(g->fill,r.x+1,r.y+r.h-2,r.w-2,0xd3e2ea);
+    g->label(r.x+11,r.y+9,r.w-(w.managed?110:80),theme::WindowTitleText,w.title);
+    if(w.managed){
+        Rect b=minBox(r);
+        theme::gradientV(g->fill,b.x+1,b.y+1,b.w-2,b.h-2,theme::WindowBtnHi,theme::WindowBtnBg);
+        theme::outline(g->fill,b.x,b.y,b.w,b.h,theme::WindowBtnBorder);
+        g->fill(b.x+7,b.y+14,12,2,0xffffff);
+    }
+    theme::gradientV(g->fill,m.x+1,m.y+1,m.w-2,m.h-2,theme::WindowBtnHi,theme::WindowBtnBg);
+    theme::outline(g->fill,m.x,m.y,m.w,m.h,theme::WindowBtnBorder);
+    theme::gradientV(g->fill,c.x+1,c.y+1,c.w-2,c.h-2,theme::CloseBtnHi,theme::CloseBtnBg);
+    theme::outline(g->fill,c.x,c.y,c.w,c.h,theme::CloseBtnBorder);
+    if (w.placement->maximized){
+        g->fill(m.x+10,m.y+5,10,8,0xe6f3f8);
+        g->fill(m.x+11,m.y+7,8,5,theme::WindowBtnBg);
+    }else for (int i=3;i<=11;i+=4) g->line(r.x+r.w-i-2,r.y+r.h-3,r.x+r.w-3,r.y+r.h-i-2,theme::BorderDark);
+    g->fill(m.x+7,m.y+7,11,9,0xffffff); g->fill(m.x+8,m.y+9,9,6,theme::WindowBtnBg);
+    g->line(c.x+9,c.y+6,c.x+16,c.y+13,0xffffff);
+    g->line(c.x+16,c.y+6,c.x+9,c.y+13,0xffffff);
+    g->line(c.x+10,c.y+6,c.x+17,c.y+13,0xffffff);
+    g->line(c.x+17,c.y+6,c.x+10,c.y+13,0xffffff);
 }
-void begin(GuiWindow* win) {beginColor(win,0xf4f7fa);}
+void begin(GuiWindow* win) {beginColor(win,theme::WindowBody);}
 void present(GuiWindow* win) {
     GuiWindow& w=*win;
     g->target(SURFACE_SCREEN);
@@ -437,22 +457,24 @@ void dialog(const GuiWindow* w,const TuiDialog* p) {
     if(w->managed)g->target(w->plane);
     Prompt l(w->managed?w->source:w->frame);
     Rect r=l.r;
-    g->paint({r.x+4,r.y+4,r.w,r.h},0x9daebb);
-    g->paint(r,0x344b60); g->paint({r.x+1,r.y+26,r.w-2,r.h-27},0xf5f8fb);
-    g->paint({r.x+1,r.y+1,r.w-2,25},0x304e69);
-    g->caption(r.x+9,r.y+8,r.w-18,0xffffff,p->title);
-    g->caption(r.x+12,r.y+43,r.w-24,0x253b50,p->message);
-    if (p->detail) g->label(r.x+12,r.y+65,r.w-24,0x546a7d,p->detail);
+    g->paint({r.x+4,r.y+4,r.w,r.h},0x6f8798);
+    g->paint(r,theme::WindowBorder); g->paint({r.x+1,r.y+26,r.w-2,r.h-27},theme::WindowBody);
+    theme::gradientV(g->fill,r.x+1,r.y+1,r.w-2,25,theme::WindowTitleTop,theme::WindowTitleBot);
+    theme::hline(g->fill,r.x+1,r.y+1,r.w-2,theme::WindowTitleLine);
+    g->caption(r.x+9,r.y+8,r.w-18,theme::WindowTitleText,p->title);
+    g->caption(r.x+12,r.y+43,r.w-24,theme::TextPrimary,p->message);
+    if (p->detail) g->label(r.x+12,r.y+65,r.w-24,theme::TextMuted,p->detail);
     unsigned n;
     if (edit_length(p->edit,&n)) {
-        Rect b=l.box; g->paint(b,0xffffff);
+        Rect b=l.box; g->paint(b,theme::InputBg);
+        theme::outline(g->fill,b.x,b.y,b.w,b.h,theme::BorderSoft);
         unsigned start=first_cell(p->edit,(b.w-12)/GUI_FONT_W);
-        g->caption(b.x+6,b.y+10,b.w-12,0x253b50,p->edit->data+start);
-        g->fill(b.x+6+int(p->edit->cursor-start)*GUI_FONT_W,b.y+25,8,1,0x327da7);
+        g->caption(b.x+6,b.y+10,b.w-12,theme::TextPrimary,p->edit->data+start);
+        g->fill(b.x+6+int(p->edit->cursor-start)*GUI_FONT_W,b.y+25,8,1,theme::SelectedRowBar);
     }
     button(l.cancel,"Cancel",1); button(l.accept,p->action,1);
     Rect f=p->acceptFocused?l.accept:l.cancel;
-    g->fill(f.x,f.y+f.h-2,f.w,2,0x327da7);
+    g->fill(f.x+2,f.y+f.h-3,f.w-4,2,theme::SelectedRowBar);
     if (p->flags&TUI_INSPECT_PATH) button(l.inspect,"Full path F2",1);
     if(w->managed){g->target(SURFACE_SCREEN);repaint(w->frame);}
 }

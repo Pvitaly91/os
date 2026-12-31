@@ -8,13 +8,13 @@ namespace os::device {
 enum Kind : uint32_t { Processor=1, Memory, Display, Keyboard, Mouse, Disk,
     StorageController, Network, Audio, Usb, Bridge, Timer, InterruptController,
     System, Other };
-enum Bus : uint32_t { Platform=1, Legacy, Pci, Ata, UsbBus, Sata };
+enum Bus : uint32_t { Platform=1, Legacy, Pci, Ata, UsbBus, Sata, Nvme };
 enum State : uint32_t { Detected=1, Ready, DriverMissing, DriverFailed, Offline, DriverDisabled, ResourcesPending };
 enum Flags : uint32_t { PciIrqHint=1, Polled=2, CapacityKiB=4, CapacitySectors=8,
     Interface=16, PciIoDecode=32, PciMemoryDecode=64 };
 enum CatalogFlags : uint32_t { Incomplete=1 };
 enum LegacyId : uint32_t { BootCpu=1, ManagedMemory, Pic, Pit, Hpet, Vga,
-    Ps2Keyboard, Ps2Mouse, Speaker, PrimaryIde, AtaMaster, AtaSlave };
+    Ps2Keyboard, Ps2Mouse, Speaker, PrimaryIde, AtaMaster, AtaSlave, LocalApic, IoApicBase=0x1000, ApCpuBase=0x2000 };
 constexpr uint32_t NoIrq=0xffffffffu, PciIdBase=0x10000u, UsbIdBase=0x20000u;
 // UsbBus: pciId=VID|PID<<16, pciClass=class/subclass/protocol in high 24 bits,
 // bdf=parent inventory ID, port=upstream port, auxPort=speed, capacityLow=hub port count or capacity sectors (CapacitySectors).

@@ -214,17 +214,18 @@ inline void draw(const State* state,const OsGdi& g){
     if(!sane(state))return;const auto& s=*state;
     for(uint32_t level=0;level<s.depth;++level){
         const auto& p=s.panels[level];const auto r=p.rect;
-        g.paint(r,0x7892a4);g.paint({r.x+1,r.y+1,r.w-2,r.h-2},0xf3f6f8);
+        g.paint(r,0x2a5368);g.paint({r.x+1,r.y+1,r.w-2,r.h-2},0xeef4f7);
         if(p.scroll){
-            arrow(g,r.x+r.w/2,r.y+Border+Scroll/2,1,p.first?0x24394c:0xa9b6bf);
-            arrow(g,r.x+r.w/2,r.y+r.h-Border-Scroll/2,-1,p.first+p.shown<count(s,p.parent)?0x24394c:0xa9b6bf);
+            arrow(g,r.x+r.w/2,r.y+Border+Scroll/2,1,p.first?0x1c3140:0xa5b7c2);
+            arrow(g,r.x+r.w/2,r.y+r.h-Border-Scroll/2,-1,p.first+p.shown<count(s,p.parent)?0x1c3140:0xa5b7c2);
         }
         for(uint32_t j=0;j<p.shown;++j){
             const auto i=nth(s,p.parent,p.first+j);const auto& e=s.entries[i];GdiRect b{};
             if(!row(s,p,i,b))continue;
-            if(e.flags&Separator){g.fill(b.x+7,b.y+b.h/2,b.w-14,1,0xc3d0da);continue;}
-            const auto ink=enabled(e)?0x24394c:0x8997a2;
-            if(i==p.selected && enabled(e))g.paint(b,0xb9dbe6);
+            if(e.flags&Separator){g.fill(b.x+7,b.y+b.h/2,b.w-14,1,0xb7cad5);continue;}
+            const bool sel=(i==p.selected && enabled(e));
+            const auto ink=sel?0xffffff:enabled(e)?0x1c3140:0x8298a6;
+            if(sel)g.paint(b,0x4d93af);
             if(e.flags&Checked){g.line(b.x+5,b.y+12,b.x+8,b.y+15,ink);g.line(b.x+8,b.y+15,b.x+16,b.y+7,ink);}
             else icon(g,b.x+4,b.y+(b.h-16)/2,e.icon,ink);
             const int shortcut=(e.flags&Submenu)?0:min(int(length(e.shortcut))*GUI_FONT_W,max(0,b.w-110));

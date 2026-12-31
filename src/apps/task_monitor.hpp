@@ -1,5 +1,9 @@
 #pragma once
 #include "core/program.hpp"
+#include "core/smp.hpp"
+#ifdef OS_USER_DOCUMENT
+#include "apps/user_api.hpp"
+#endif
 
 namespace os::app::settings {
 inline unsigned percent(uint32_t delta,uint32_t elapsed) {
@@ -13,12 +17,18 @@ class TaskMonitor {
     unsigned samples=0;
     TaskTotals baseline{};
     bool sampled=false;
+#ifdef OS_USER_DOCUMENT
+    smp::CpuStats previousCpu{};
+#endif
 public:
     ProcessRow rows[MaxTasks]{};
     TaskTotals totals{};
     unsigned count=0,overallCpu=0,top=0,filter=TaskApplications;
     uint32_t selected=0,confirm=0;
     bool valid=false;
+    unsigned cpuCount=0,cpuPage=0;
+    unsigned cpuId[256]{},cpuLoad[256]{};
+    bool cpuValid=false;
     const char* notice=nullptr;
     void refresh(const TaskApi& api) {
         TaskInfo data[MaxTasks]{};
@@ -47,9 +57,30 @@ public:
             rows[j]=row;
         }
         if(advance){for(unsigned i=0;i<n;++i)previous[i]=next[i];samples=n;baseline=now;sampled=true;}
+#ifdef OS_USER_DOCUMENT
+        smp::CpuStats current{};
+        if(user::invoke(user::Call::SmpCpuStats,user::address(&current))==user::Ok&&current.count&&current.count<=256){
+            const auto span=current.wallTicks-previousCpu.wallTicks;
+            cpuCount=current.count;
+            if(!previousCpu.count||span>=50){
+                unsigned sum=0;
+                for(unsigned i=0;i<cpuCount;++i){
+                    cpuId[i]=current.rows[i].id;cpuLoad[i]=0;
+                    if(span)for(unsigned j=0;j<previousCpu.count;++j)if(previousCpu.rows[j].id==cpuId[i]){
+                        cpuLoad[i]=percent(current.rows[i].busyTicks-previousCpu.rows[j].busyTicks,span);break;
+                    }
+                    sum+=cpuLoad[i];
+                }
+                cpuValid=previousCpu.count!=0;
+                if(cpuValid)overallCpu=sum/cpuCount;
+                previousCpu=current;
+            }else if(cpuValid){unsigned sum=0;for(unsigned i=0;i<cpuCount;++i)sum+=cpuLoad[i];overallCpu=sum/cpuCount;}
+        }
+#endif
         if(!find(selected)){selected=count?rows[0].info.id:0;confirm=0;}
         if(confirm && !find(confirm))confirm=0;
     }
+    void nextCpuPage(){if(cpuCount)cpuPage=(cpuPage+3<cpuCount)?cpuPage+3:0;}
     ProcessRow* find(uint32_t pid) {
         for(unsigned i=0;i<count;++i)if(rows[i].info.id==pid)return &rows[i];
         return nullptr;

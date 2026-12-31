@@ -1,6 +1,7 @@
 #include "core/file_changes.hpp"
 #include "core/file_properties.hpp"
 #include "fs/fat.hpp"
+#include "storage/metadata_lock.h"
 #include "x86/modules.hpp"
 #include "host/image.hpp"
 #include "x86/ata_wait.h"
@@ -211,9 +212,186 @@ static void verify(Files& f, const Path& p, const std::string& bytes) {
     OK(f.read(p, buf.data(), buf.size(), n));
     CHECK(n == bytes.size() && !memcmp(buf.data(), bytes.data(), n));
 }
+static void metadataLocksTest(bool write) {
+    Pair pair;pair.open(false,false);
+    const std::string contents="metadata locking regression";
+    const auto cdir=path("C:/LockTest"),ddir=path("D:/LockTest");
+    const auto cfile=path("C:/LockTest/record.txt"),dfile=path("D:/LockTest/record.txt");
+    Entry entry{};Space space{};
+    MetadataLockStats before{};metadata_lock_stats(&before);
+    if(write){
+        MetadataLease lease{},journal{};
+        CHECK(metadata_lock_try(0,0,META_FAT,&lease)==1);
+        EXPECT(pair.a.stat(path("C:/"),entry),Error::busy);
+        OK(pair.b.stat(path("D:/"),entry));
+        CHECK(!metadata_lock_release(&lease));
+        CHECK(metadata_lock_try(0,META_DIRECTORY,0,&lease)==1);
+        OK(pair.a.stat(path("C:/"),entry));
+        EXPECT(pair.a.mkdir(cdir),Error::busy);
+        OK(pair.b.mkdir(ddir));
+        CHECK(!metadata_lock_release(&lease));
+        CHECK(metadata_lock_try(0,0,META_INFO,&lease)==1);
+        EXPECT(pair.a.space(space),Error::busy);
+        OK(pair.a.stat(path("C:/"),entry));
+        CHECK(!metadata_lock_release(&lease));
+        OK(pair.a.mkdir(cdir));
+        FileHandle c{},d{},other{};
+        OK(pair.a.createNew(c,cfile));
+        OK(pair.b.createNew(d,dfile));
+        CHECK(metadata_lock_try(1,0,META_JOURNAL,&journal)==0);
+        EXPECT(pair.b.createNew(other,path("D:/second.txt")),Error::busy);
+        // Read paths can flush dirty FatFs windows while a writer is open.
+        CHECK(metadata_lock_try(1,META_DIRECTORY,0,&lease)==1);
+        EXPECT(pair.b.stat(ddir,entry),Error::busy);
+        CHECK(!metadata_lock_release(&lease));
+        EXPECT(pair.b.closeWrite(other),Error::invalid);
+        OK(pair.a.write(c,contents.data(),contents.size()));
+        OK(pair.b.write(d,contents.data(),contents.size()));
+        OK(pair.a.closeWrite(c));OK(pair.b.closeWrite(d));
+        CHECK(metadata_lock_try(1,0,META_JOURNAL,&journal)==1);
+        CHECK(!metadata_lock_release(&journal));
+        // Existing directory triggers WAL abort and invalidates the mount.
+        EXPECT(pair.b.mkdir(ddir),Error::exists);
+        CHECK(metadata_lock_try(1,META_DIRECTORY,0,&lease)==1);
+        EXPECT(pair.b.stat(ddir,entry),Error::busy);
+        CHECK(!metadata_lock_release(&lease));
+        OK(pair.b.mkdir(path("D:/AfterAbort")));
+    }
+    verify(pair.files,cfile,contents);verify(pair.files,dfile,contents);
+    OK(pair.files.stat(path("D:/AfterAbort"),entry));CHECK(entry.directory);
+    pair.close();MetadataLockStats after{};metadata_lock_stats(&after);
+    CHECK(!after.active&&after.invalid==before.invalid);
+    // Six explicit lease collisions; the second writer is rejected by the
+    // independent open-handle ownership check, not by the lease table.
+    if(write)CHECK(after.conflicts>=before.conflicts+6&&after.peak>=2);
+}
+static void transactionalFatTest(bool write){
+    Pair pair;pair.open(false,false);
+    const std::string original(513,'s'),left(100,'a'),right(100,'b'),large(6000,'z');
+    for(char drive:{'C','D'}){
+        auto& v=drive=='C'?pair.a:pair.b;
+        const auto root=std::string(1,drive)+":/";
+        const auto a=path(root+"Left/one.txt"),b=path(root+"Right/two.txt");
+        if(write){
+            OK(pair.files.mkdir(path(root+"Left")));OK(pair.files.mkdir(path(root+"Right")));
+            OK(pair.files.create(a,original.data(),original.size()));OK(pair.files.create(b,original.data(),original.size()));
+            PreparedAppend x{},y{},conflict{};
+            OK(v.prepareAppend(a,original.size(),left.data(),left.size(),11,x));
+            OK(v.prepareAppend(b,original.size(),right.data(),right.size(),22,y));
+            BlockTransactionStats stats{};block_tx_stats(&stats);CHECK(stats.active==2);
+            verify(pair.files,a,original);verify(pair.files,b,original);
+            EXPECT(v.prepareAppend(a,original.size(),right.data(),right.size(),33,conflict),Error::busy);
+            EXPECT(v.finishAppend(x,22,true),Error::invalid);
+            EXPECT(v.mkdir(path(root+"Blocked")),Error::busy);
+            OK(v.finishAppend(x,11,true));OK(v.finishAppend(y,22,true));
+            verify(pair.files,a,original+left);verify(pair.files,b,original+right);
+            Space before{},after{};OK(pair.files.space(drive,before));
+            OK(v.prepareAppend(a,original.size()+left.size(),large.data(),large.size(),11,x));
+            OK(v.finishAppend(x,11,false));verify(pair.files,a,original+left);
+            OK(pair.files.space(drive,after));CHECK(before.free==after.free);
+            OK(v.prepareAppend(a,original.size()+left.size(),large.data(),large.size(),11,x));
+            OK(v.finishAppend(x,11,true));OK(pair.files.space(drive,after));CHECK(after.free<before.free);
+            SaveTransaction save{};const std::string replacement(9000,'e');
+            OK(pair.files.beginSave(b,replacement.data(),replacement.size(),save));save.owner=44;
+            SaveTransaction other{};const std::string changed(10000,'f');
+            OK(pair.files.beginSave(a,changed.data(),changed.size(),other));other.owner=55;
+            OK(pair.files.prepareSaveStep(save,replacement.data(),replacement.size()));
+            CHECK(save.done==0&&save.prepared.transaction.token);
+            // A directory mutation may prepare independently, or conflict at
+            // sector granularity; an implicit writer must not bypass claims.
+            const auto mkdir=pair.files.mkdir(path(root+"Busy"));
+            CHECK(mkdir==Error::ok||mkdir==Error::busy);
+            EXPECT(pair.files.commitSave(other),Error::busy);
+            verify(pair.files,b,original+right);
+            verify(pair.files,a,original+left+large);
+            const auto rc=pair.files.prepareSaveStep(other,changed.data(),changed.size());
+            CHECK(rc==Error::ok||rc==Error::busy);
+            CHECK(other.done==0);
+            OK(pair.files.finishSaveStep(save));
+            if(rc==Error::busy)OK(pair.files.prepareSaveStep(other,changed.data(),changed.size()));
+            CHECK(other.prepared.transaction.token);
+            EXPECT(pair.files.commitSave(save),Error::busy);
+            // Cancellation aborts the prepared bank, not the document.
+            OK(pair.files.abortSave(other));
+            OK(pair.files.commitSave(save));
+            CHECK(!pair.files.recoveryPending(drive));
+            // FileOps uses the explicit backend as well, without an ABI change.
+            const auto copied=path(root+"Right/copied.txt");
+            TransferState transfer{};OK(pair.files.fileTransfer(b,copied,TransferPhase::Begin,false,false,transfer));
+            while(transfer.done<transfer.total)OK(pair.files.fileTransfer(b,copied,TransferPhase::Step,false,false,transfer));
+            OK(pair.files.fileTransfer(b,copied,TransferPhase::Commit,false,false,transfer));
+            verify(pair.files,copied,replacement);
+        }
+        verify(pair.files,a,original+left+large);verify(pair.files,b,std::string(9000,'e'));
+    }
+    pair.close();BlockTransactionStats stats{};block_tx_stats(&stats);CHECK(!stats.active&&!stats.pending);
+    if(write)CHECK(stats.peak>=2&&stats.aborted>=6&&stats.explicitCommitted>=10);
+}
 static void absent(Files& f, const Path& p) {
     Entry info{};
     EXPECT(f.stat(p, info), Error::notFound);
+}
+static void mutationTest(bool write){
+    Pair pair;pair.open(false,false);
+    for(char drive:{'C','D'}){
+        auto& f=pair.files;auto& v=drive=='C'?pair.a:pair.b;
+        const auto root=std::string(1,drive)+":/";
+        const auto left=path(root+"Mutation left"),right=path(root+"Mutation right");
+        const auto a=path(root+"Mutation left/one.txt"),b=path(root+"Mutation right/two.txt");
+        const auto renamed=path(root+"Mutation left/renamed.txt"),cancelled=path(root+"Mutation right/cancelled.txt");
+        const auto created=path(root+"Mutation left/new.txt"),missing=path(root+"Mutation left/missing.txt");
+        if(write){
+            OK(f.mkdir(left));OK(f.mkdir(right));OK(f.create(a,"one",3));OK(f.create(b,"two",3));
+            PreparedMutation x{},y{},collision{};bool supported=false;
+            OK(f.prepareMutation({MutationKind::Rename,&a,&renamed},11,x,supported));
+            CHECK(supported&&x.bank.transaction.token);
+            OK(f.prepareMutation({MutationKind::Rename,&b,&cancelled},22,y,supported));
+            CHECK(supported&&y.bank.transaction.token);
+            verify(f,a,"one");verify(f,b,"two");absent(f,renamed);absent(f,cancelled);
+            EXPECT(f.prepareMutation({MutationKind::Remove,&a},33,collision,supported),Error::busy);
+            EXPECT(f.finishMutation(x,22,true),Error::invalid);
+            EXPECT(f.unmount(drive),Error::busy);
+            OK(f.finishMutation(x,11,true));OK(f.finishMutation(y,22,false));
+            absent(f,a);verify(f,renamed,"one");verify(f,b,"two");absent(f,cancelled);
+            // Every step observes the earlier steps in its private overlay.
+            const Mutation failed[]={{MutationKind::Remove,&renamed},{MutationKind::Remove,&missing}};
+            PreparedAppend batch{};
+            EXPECT(v.prepareMutations(failed,2,44,batch),Error::notFound);
+            CHECK(!batch.transaction.token);verify(f,renamed,"one");
+            const Mutation steps[]={{MutationKind::Rename,&renamed,&a},{MutationKind::Remove,&b},
+                                    {MutationKind::Create,&created,nullptr,"new",3}};
+            OK(v.prepareMutations(steps,3,44,batch));
+            verify(f,renamed,"one");verify(f,b,"two");absent(f,a);absent(f,created);
+            OK(v.finishAppend(batch,44,true));
+            // Guarded FileOps rename/delete and publication use the same backend.
+            OK(f.mutate(a,&renamed,false,3));
+            EXPECT(f.mutate(renamed,nullptr,false,4),Error::conflict);
+            OK(f.mutate(renamed,nullptr,false,3));
+            const std::string large(CopyBuffer+513,'x');
+            OK(f.create(renamed,large.data(),large.size()));
+            OK(f.save(renamed,"replacement",11));
+            const auto bin=path(root+"Recycle"),slot=path(root+"Recycle/R0000001");
+            const auto item=path(root+"Recycle/R0000001/ITEM"),origin=path(root+"Recycle/R0000001/ORIGIN.TXT");
+            OK(f.mkdir(bin));
+            const auto unrelated=path(root+"Mutation right/pending.txt");
+            OK(f.create(unrelated,"old",3));SaveTransaction pending{};
+            OK(f.beginSave(unrelated,"pending",7,pending));
+            OK(f.mutate(left,&item,true,0,MutationIntent::Trash));
+            absent(f,left);verify(f,path(root+"Recycle/R0000001/ITEM/new.txt"),"new");
+            verify(f,origin,std::string(left.text(),strlen(left.text())+1));
+            OK(f.abortSave(pending));verify(f,unrelated,"old");
+            OK(f.mutate(item,&left,true,0,MutationIntent::Restore));
+            absent(f,slot);verify(f,created,"new");
+            const auto trashFile=path(root+"Purge me.txt");
+            OK(f.create(trashFile,"purge",5));
+            OK(f.mutate(trashFile,&item,false,5,MutationIntent::Trash));
+            OK(f.mutate(item,nullptr,false,5,MutationIntent::Purge));
+            absent(f,slot);absent(f,trashFile);
+        }
+        absent(f,a);absent(f,b);absent(f,cancelled);verify(f,created,"new");
+        verify(f,renamed,"replacement");CHECK(!f.recoveryPending(drive));
+    }
+    pair.close();BlockTransactionStats stats{};block_tx_stats(&stats);CHECK(!stats.active&&!stats.pending);
 }
 static bool collect(void* ctx, const Entry& item) {
     static_cast<std::vector<Entry>*>(ctx)->push_back(item);
@@ -601,7 +779,7 @@ static void versionTest(bool write) {
     // valid. Only the raw test driver may create the reserved marker.
     const auto damaged=path("D:/OSRECV.JRN");
     if(write){
-        OK(pair.b.createNew(damaged));OK(pair.b.write("partial",7));OK(pair.b.closeWrite());OK(pair.b.sync());
+        FileHandle fhandle;OK(pair.b.createNew(fhandle,damaged));OK(pair.b.write(fhandle,"partial",7));OK(pair.b.closeWrite(fhandle));OK(pair.b.sync());
     }else{
         CHECK(pair.files.recoveryPending('D'));
         verify(pair.files,damaged,"partial");verify(pair.files,path("D:/Version.txt"),"final!");
@@ -619,6 +797,61 @@ static int crashSync(void* ctx) {
         std::printf("CRASH after durable sync %u\n",crashSyncs);std::fflush(stdout);std::_Exit(77);
     }
     return rc;
+}
+static void mutationCrash(char drive,unsigned phase,bool write){
+    Pair pair;pair.open(false,false);
+    auto& f=pair.files;auto& v=drive=='C'?pair.a:pair.b;
+    auto& device=drive=='C'?pair.c.device:pair.d.device;
+    const auto root=std::string(1,drive)+":/";
+    const auto old=path(root+"Old.txt"),scratch=path(root+"Scratch.txt"),backup=path(root+"Backup.txt"),marker=path(root+"Marker.txt");
+    if(write){
+        OK(f.create(old,"old",3));OK(f.create(scratch,"new",3));OK(f.create(marker,"journal",7));OK(v.sync());
+        const Mutation steps[]={{MutationKind::Rename,&old,&backup},{MutationKind::Rename,&scratch,&old},
+                                {MutationKind::Remove,&backup},{MutationKind::Remove,&marker}};
+        PreparedAppend tx{};OK(v.prepareMutations(steps,4,17,tx));
+        if(!phase)std::_Exit(77); // abrupt death before publishing any header
+        realSync=device.sync;crashAt=phase;crashSyncs=0;device.sync=crashSync;
+        OK(v.finishAppend(tx,17,true));OK(v.sync());CHECK(false);
+    }
+    absent(f,backup);
+    if(phase<2){verify(f,old,"old");verify(f,scratch,"new");verify(f,marker,"journal");}
+    else{verify(f,old,"new");absent(f,scratch);absent(f,marker);}
+    CHECK(!f.recoveryPending(drive));OK(f.create(backup,"after",5));pair.close();
+}
+static void metadataCrash(char drive,unsigned phase,const char* operation,bool write){
+    Pair pair;pair.open(false,false);
+    auto& f=pair.files;auto& volume=drive=='C'?pair.a:pair.b;
+    auto& device=drive=='C'?pair.c.device:pair.d.device;
+    const std::string root=std::string(1,drive)+":/";
+    const auto left=path(root+"Left parent"),right=path(root+"Right parent");
+    const auto old=path(root+"Left parent/Long folder"),next=path(root+"Right parent/Moved folder");
+    const auto oldChild=path(root+"Left parent/Long folder/Child.txt");
+    const auto newChild=path(root+"Right parent/Moved folder/Child.txt");
+    const auto victim=path(root+"Left parent/Long file.txt");
+    const auto created=path(root+"Right parent/New folder");
+    const std::string bytes(8193,'v');
+    const bool rename=!strcmp(operation,"rename"),mkdir=!strcmp(operation,"mkdir");
+    if(write){
+        OK(f.mkdir(left));OK(f.mkdir(right));OK(f.mkdir(old));
+        OK(f.create(oldChild,"child",5));OK(f.create(victim,bytes.data(),bytes.size()));OK(volume.sync());
+        realSync=device.sync;crashAt=phase;crashSyncs=0;device.sync=crashSync;
+        if(rename)OK(f.rename(old,next));
+        else if(mkdir)OK(f.mkdir(created));
+        else OK(f.remove(victim));
+        CHECK(block_metadata_pending(drive-'C'));OK(volume.sync());CHECK(false);
+    }
+    // FatFs staging sync; seal staging sync; durable commit; home sync; clear.
+    const bool committed=phase>=3;
+    Entry entry{};
+    if(rename&&committed){absent(f,old);verify(f,newChild,"child");}
+    else{absent(f,next);verify(f,oldChild,"child");}
+    if(mkdir&&committed){OK(f.stat(created,entry));CHECK(entry.directory);}
+    else absent(f,created);
+    if(!rename&&!mkdir&&committed)absent(f,victim);else verify(f,victim,bytes);
+    OK(f.create(path(root+"After recovery.txt"),"ok",2));
+    verify(f,path(root+"After recovery.txt"),"ok");
+    pair.close();
+    std::printf("PASS WAL2 %c %s durable boundary %u\n",drive,operation,phase);
 }
 static void crashTest(char drive,unsigned phase,bool write,bool create,bool copy) {
     Pair pair;pair.open(false,false);
@@ -644,7 +877,7 @@ static void crashTest(char drive,unsigned phase,bool write,bool create,bool copy
     if(copy)verify(f,path(root+"Source.txt"),"new");
     std::vector<Entry> entries;OK(f.list(path(root),collect,&entries));
     for(const auto& e:entries)if(!strcmp(e.name,"OS000000.TMP"))continue;
-        else CHECK(!strstr(e.name,".TMP") && !strstr(e.name,".BAK"));
+        else CHECK(!strstr(e.name,".TMP") && !strstr(e.name,".BAK") && strncmp(e.name,"OSJ",3));
     std::printf("RECOVER %c: %s sync=%u verified\n",drive,create?"create":copy?"copy":"replace",phase);
     pair.close();
 }
@@ -680,7 +913,8 @@ static void fileOperationsTest(bool write){
         absent(f,b);absent(f,d);
         OK(f.fileTransfer(a,b,TransferPhase::Step,false,false,x));
         OK(f.fileTransfer(c,d,TransferPhase::Step,true,false,y));
-        CHECK(x.done==TransferQuantum && y.done==TransferQuantum);
+        const auto quantum=pair.b.privateAppendSupported()?FileSize(TransferPrivateQuantum):TransferQuantum;
+        CHECK(x.done==quantum && y.done==quantum);
         const auto temp=path(std::string("D:/")+y.temporary);
         EXPECT(f.remove(temp),Error::denied);EXPECT(f.save(temp,"bad",3),Error::denied);
         OK(f.fileTransfer(c,d,TransferPhase::Abort,true,false,y));absent(f,temp);absent(f,d);verify(f,c,bytes);
@@ -739,7 +973,7 @@ static void fileOperationsTest(bool write){
         CHECK(!block_bind(1,&pair.d.device));OK(f.mount('D',pair.b));
     }else{verify(f,a,"changed");verify(f,b,"changed");absent(f,c);verify(f,d,bytes);}
     for(char drive:std::string("CD")){std::vector<Entry> entries;OK(f.list(path(std::string(1,drive)+":/"),collect,&entries));
-        for(const auto& en:entries)CHECK(!strstr(en.name,".TMP") && !strstr(en.name,".BAK") && strcmp(en.name,"OSRECV.JRN"));}
+        for(const auto& en:entries)CHECK(!strstr(en.name,".TMP") && !strstr(en.name,".BAK") && strcmp(en.name,"OSRECV.JRN") && strncmp(en.name,"OSJ",3));}
     pair.close();
 }
 static void fileOperationsCrash(char drive,unsigned phase,bool write,bool sourceCrash){
@@ -769,7 +1003,88 @@ static void fileOperationsCrash(char drive,unsigned phase,bool write,bool source
     CHECK(scratch==(!phase?1u:0u));if(!phase)verify(f,b,"old");
     std::printf("PASS staged move crash drive=%c phase=%u sourceCrash=%u\n",drive,phase,sourceCrash);pair.close();
 }
+// Two simultaneously durable replacement records on one volume. Test the
+// path lock, independent commits, cancellation and crash recovery together.
+static void multiJournalTest(char drive,unsigned phase,bool write){
+    Pair pair;pair.open(false,false);auto& f=pair.files;
+    const std::string root=std::string(1,drive)+":/";
+    auto dir=path(root+"Long directory"),a=path(root+"Long directory/First document.txt");
+    auto b=path(root+"Long directory/Second document.txt"),other=path(root+"Long directory/Unrelated.txt");
+    const std::string first(CopyBuffer+17,'a'),second(CopyBuffer+31,'b');
+    if(write){
+        OK(f.mkdir(dir));OK(f.create(a,"old-a",5));OK(f.create(b,"old-b",5));
+        SaveTransaction x{},y{},blocked{};
+        OK(f.beginSave(a,first.data(),first.size(),x));
+        OK(f.beginSave(b,second.data(),second.size(),y));
+        CHECK(strcmp(x.marker.text(),y.marker.text())&&strcmp(x.temporary.text(),y.temporary.text()));
+        auto alias=path(root+"LONG DIRECTORY/FIRST DOCUMENT.TXT");
+        EXPECT(f.beginSave(alias,first.data(),first.size(),blocked),Error::busy);
+        EXPECT(f.save(alias,"bad",3),Error::busy);EXPECT(f.remove(alias),Error::busy);
+        EXPECT(f.rename(dir,path(root+"Moved")),Error::busy);
+        if(drive=='C'){
+            const auto shortDir=path(root+"LONGDI~1");
+            Entry entry{};OK(f.stat(shortDir,entry));CHECK(entry.directory);
+            EXPECT(f.rename(shortDir,path(root+"Moved")),Error::busy);
+            const auto shortFile=path(root+"LONGDI~1/FIRSTD~1.TXT");
+            OK(f.stat(shortFile,entry));EXPECT(f.remove(shortFile),Error::busy);
+        }
+        EXPECT(f.remove(x.temporary),Error::denied);
+        EXPECT(f.rename(other,x.marker),Error::denied);
+        OK(f.create(other,"unrelated",9));
+        if(phase==99){
+            FileVersion previous{},next{},wrong{};
+            EXPECT(f.beginSave(other,first.data(),first.size(),blocked,&wrong),Error::conflict);
+            OK(f.version(other,previous));OK(f.saveVersion(other,"unrelated",9,&previous,next));
+            const auto extra=path(root+"Long directory/Transfer.txt");
+            TransferState state{};OK(f.fileTransfer(other,extra,TransferPhase::Begin,false,false,state));
+            OK(f.fileTransfer(other,extra,TransferPhase::Step,false,false,state));
+            OK(f.fileTransfer(other,extra,TransferPhase::Commit,false,false,state));
+            verify(f,extra,"unrelated");OK(f.remove(extra));
+        }
+        OK(f.stepSave(x,first.data(),CopyBuffer));OK(f.stepSave(y,second.data(),CopyBuffer));
+        verify(f,a,"old-a");verify(f,b,"old-b");
+        OK(f.stepSave(x,first.data()+CopyBuffer,17));
+        if(phase==99){OK(f.commitSave(x));OK(f.stepSave(y,second.data()+CopyBuffer,31));OK(f.commitSave(y));}
+        else if(phase==98){OK(f.commitSave(x));OK(f.abortSave(y));}
+        else if(phase==97){
+            // A failed unrelated legacy publication must quarantine both live
+            // journal transactions rather than allowing a second mutation.
+            auto& raw=drive=='C'?pair.a:pair.b;const auto bad=path(root+"OSRECV.JRN");
+            FileHandle h;OK(raw.createNew(h,bad));OK(raw.write(h,"bad",3));OK(raw.closeWrite(h));
+            EXPECT(f.commitSave(x),Error::recovery);EXPECT(f.abortSave(y),Error::recovery);
+            CHECK(f.recoveryPending(drive));Entry info{};OK(f.stat(x.marker,info));OK(f.stat(y.marker,info));
+            verify(f,a,"old-a");verify(f,b,"old-b");
+            // Remove the deliberately injected malformed fixture only, then
+            // remount so the real OSJ recovery path resolves both saves.
+            OK(raw.remove(bad));OK(raw.sync());OK(f.unmount(drive));OK(f.mount(drive,raw));
+        }
+        else if(!phase){std::_Exit(77);}
+        else {
+            auto& dev=drive=='C'?pair.c.device:pair.d.device;
+            realSync=dev.sync;crashAt=phase;crashSyncs=0;dev.sync=crashSync;
+            OK(f.commitSave(x));CHECK(false);
+        }
+    }
+    CHECK(!f.recoveryPending(drive));
+    verify(f,a,phase>=4&&phase!=97?first:"old-a");verify(f,b,phase==99?second:"old-b");verify(f,other,"unrelated");
+    std::vector<Entry> entries;OK(f.list(path(root),collect,&entries));
+    for(const auto& en:entries)CHECK(strncmp(en.name,"OSJ",3));
+    entries.clear();OK(f.list(dir,collect,&entries));
+    CHECK(entries.size()==3);for(const auto& en:entries)CHECK(strncmp(en.name,"OSJ",3));
+    OK(f.save(a,"after",5));verify(f,a,"after");
+    // For non-crash runs the verifier is a separate fresh fixture.
+    pair.close();
+}
 int main(int argc, char** argv) {
+    if(argc==5&&!strcmp(argv[1],"mutation-crash")){
+        mutationCrash(argv[2][0],unsigned(std::atoi(argv[3])),!strcmp(argv[4],"write"));return 0;
+    }
+    if(argc==6&&!strcmp(argv[1],"metadata-crash")){
+        metadataCrash(argv[2][0],unsigned(std::atoi(argv[3])),argv[4],!strcmp(argv[5],"write"));return 0;
+    }
+    if(argc==5&&!strcmp(argv[1],"multi-journal")){
+        multiJournalTest(argv[2][0],unsigned(std::atoi(argv[3])),!strcmp(argv[4],"write"));return 0;
+    }
     if(argc==6 && !strcmp(argv[1],"fileops-crash")){
         fileOperationsCrash(argv[2][0],unsigned(std::atoi(argv[3])),!strcmp(argv[4],"write"),!strcmp(argv[5],"source"));return 0;
     }
@@ -800,6 +1115,9 @@ int main(int argc, char** argv) {
     else if(mode=="large-editor-write" || mode=="large-editor-verify")largeEditorTest(mode=="large-editor-write"); else if (mode=="vm-editor") editorReadback();
     else if (mode=="fault-write" || mode=="fault-verify") faultTest(mode=="fault-write");
     else if (mode=="version-write" || mode=="version-verify") versionTest(mode=="version-write");
+    else if (mode=="metadata-locks-write" || mode=="metadata-locks-verify") metadataLocksTest(mode=="metadata-locks-write");
+    else if (mode=="transactional-fat-write" || mode=="transactional-fat-verify") transactionalFatTest(mode=="transactional-fat-write");
+    else if (mode=="mutation-write" || mode=="mutation-verify") mutationTest(mode=="mutation-write");
     else if (mode=="case-write" || mode=="case-verify") casingTest(mode=="case-write");
     else if (mode=="pair-write" || mode=="pair-verify") pairTest(mode=="pair-write");
     else if (mode=="legacy-write" || mode=="legacy-verify") legacyTest(mode=="legacy-write");

@@ -25,7 +25,7 @@ struct ScrollBar {
     void draw(const OsGdi& g,GdiRect track,unsigned total,unsigned page,unsigned offset)const{
         if(!limit(total,page))return;
         const auto t=thumb(track,total,page,offset);
-        g.paint(track,0xdce6ed);g.fill(t.x+2,t.y+1,t.w-4,t.h-2,0x7396ad);
+        g.paint(track,0xd9e6ed);g.fill(t.x+2,t.y+1,t.w-4,t.h-2,0x5f92ab);
     }
     bool input(int key,const Pointer& p,GdiRect track,unsigned total,unsigned page,unsigned& offset,unsigned step=3){
         const auto max=limit(total,page);offset=bound(offset,total,page);

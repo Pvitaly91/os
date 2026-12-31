@@ -4,6 +4,8 @@
 #ifdef OS_KERNEL_GUI
 #include "core/drag_drop.hpp"
 #include "physical.hpp"
+#include "smp_lock.hpp"
+#include "smp_runtime.hpp"
 #endif
 #include "apps/taskbar_style.hpp"
 #include "core/api_error.hpp"
@@ -39,6 +41,15 @@ bool desktopFocused,desktopAll;unsigned desktopAnchor;uint32_t desktopRevision;
 bool desktopDirty;
 bool associationIconsDirty;
 FileChanges changes{};
+#ifdef OS_KERNEL_GUI
+x86::SpinLock changesLock;
+#endif
+void publishFileChange(char drive){
+#ifdef OS_KERNEL_GUI
+    x86::IrqSpinGuard guard(changesLock,x86::smpCanSchedule());
+#endif
+    changes.publish(drive);
+}
 Preferences attemptedPrefs{};
 bool configurationFailed;
 bool splitConfiguration;
@@ -66,7 +77,7 @@ Error desktopChanged(const Path& path,Error rc) {
 }
 Error fileChanged(const Path& path,Error rc){
     if(rc==Error::ok || rc==Error::io || rc==Error::recovery){
-        changes.publish(path.drive());
+        publishFileChange(path.drive());
         if(current && current->mode.width)gui_backend_file_changed();
     }
     return desktopChanged(path,rc);
@@ -367,7 +378,7 @@ void paintDesktopFallback() {
     desktop::scene(devices.display,l,current->prefs.accent,*desktopItems);
 }
 void paintDesktopLabels() {
-    desktop::itemLabels(devices.display,desktop::Layout(current->mode),current->prefs.accent,*desktopItems);
+    desktop::refreshLabels(devices.display,desktop::Layout(current->mode),current->prefs.accent,*desktopItems);
 }
 bool launchDesktopItem(int key,const Pointer* pointer,bool background) {
     if(!machine->tasks || !machine->tasks->launchDesktop || !desktopItems || desktopItems->error!=Error::ok)return false;
@@ -537,15 +548,21 @@ void os::reconcileDrivers(bool allowStart){
 uint32_t os::panelClock() {return clockValue;}
 Error os::mountRemovable(char d,Volume& v){
     if(!files)return Error::missingDrive;
-    const auto e=files->mount(d,v,true);if(e==Error::ok){changes.publish(d);if(current&&current->mode.width)gui_backend_file_changed();}return e;
+    const auto e=files->mount(d,v,true);if(e==Error::ok){publishFileChange(d);if(current&&current->mode.width)gui_backend_file_changed();}return e;
 }
 uint32_t os::removableDriveMask(){return files?files->removableMask():0;}
 Error os::detachRemovable(char d){
     if(!files)return Error::missingDrive;
-    const auto e=files->detach(d);if(e==Error::ok){changes.publish(d);if(current&&current->mode.width)gui_backend_file_changed();}return e;
+    const auto e=files->detach(d);if(e==Error::ok){publishFileChange(d);if(current&&current->mode.width)gui_backend_file_changed();}return e;
 }
 uint32_t os::fileRevision(){return changes.revision;}
 uint32_t os::fileChangesSince(uint32_t since,uint32_t mask){return changes.changed(since,mask);}
+bool os::tryFileWatchSnapshot(uint32_t since,uint32_t mask,user::FileWatchResult& out){
+#ifdef OS_KERNEL_GUI
+    x86::TrySpinGuard guard(changesLock);if(!guard)return false;
+#endif
+    out={changes.revision,changes.changed(since,mask)};return true;
+}
 bool os::windowInputReady() {return inputReady() || clockDue();}
 void os::desktopSelection(unsigned cursor) {
     if(!desktopItems || !current->mode.width)return;
@@ -606,7 +623,7 @@ uint32_t os::saveAppRegistry(const user::AppRegistrySnapshot& next){
     if(rc==Error::notFound)rc=files->create(p,next.text,strlen(next.text));
     if(rc==Error::ok)rc=files->sync('C');
     if(rc!=Error::ok)return user::Unavailable;
-    changes.publish(p.drive());appRegistryState=next;++appRegistryState.revision;
+    publishFileChange(p.drive());appRegistryState=next;++appRegistryState.revision;
     machine->log("APP REGISTRY SAVE OK\r\n");return user::Ok;
 }
 static app::associations::Catalog associationIndex{};
@@ -621,7 +638,7 @@ uint32_t os::saveAssociations(const user::AssociationSnapshot& next){
     if(rc==Error::notFound)rc=files->create(p,next.text,strlen(next.text));
     if(rc==Error::ok)rc=files->sync('C');
     if(rc!=Error::ok){line("ASSOCIATION SAVE ",message(rc));return user::Unavailable;}
-    changes.publish(p.drive());
+    publishFileChange(p.drive());
     associationState=next;++associationState.revision;associationIndex=index;
     // Publish the new metadata once after a durable commit. The shell's
     // retained desktop is rebuilt, and each open file list refreshes when
@@ -649,15 +666,20 @@ Error os::openDesktopItem(const app::Storage& fs,app::Session& s,const Path& p,b
     s.browser.cursor=0;s.openAssociated=true;action=app::Action::Files;return Error::ok;
 }
 bool os::sameOpenFile(const Path& a,const Path& b){bool same=false;return files && files->sameFile(a,b,same)==Error::ok && same;}
+Files* os::kernelFiles(){return files;}
+Error os::publishConcurrentFileChange(const Path& p,Error rc){return fileChanged(p,rc);}
 Error os::documentVersion(const Path& p,FileVersion& v){return files->version(p,v);}
 Error os::documentReadVersion(const Path& p,void* b,size_t n,size_t& got,FileVersion& v){return files->readVersion(p,b,n,got,v);}
 Error os::documentSaveVersion(const Path& p,const void* b,size_t n,const FileVersion* expected,FileVersion& v,Error* primary){
     return app::systemPath(p)?Error::denied:fileChanged(p,files->saveVersion(p,b,n,expected,v,primary));
 }
 Error os::documentSameFile(const Path& a,const Path& b,bool& same){return files->sameFile(a,b,same);}
-Error os::fileMutation(const Path& a,const Path* b,bool directory,FileSize size){
+Error os::fileMutation(const Path& a,const Path* b,bool directory,FileSize size,MutationIntent intent){
     if(app::systemPath(a) || app::desktop::same(a.text(),app::desktop::Folder) || (b && app::systemPath(*b)))return Error::denied;
-    const auto rc=files->mutate(a,b,directory,size);
+    if(intent==MutationIntent::Trash&&(!b||app::recyclePath(a)||!app::recyclePath(*b)))return Error::denied;
+    if(intent==MutationIntent::Restore&&(!b||!app::recyclePath(a)||app::recyclePath(*b)))return Error::denied;
+    if(intent==MutationIntent::Purge&&(b||!app::recyclePath(a)))return Error::denied;
+    const auto rc=files->mutate(a,b,directory,size,intent);
     if(rc==Error::ok || rc==Error::io || rc==Error::recovery){fileChanged(a,rc);if(b)fileChanged(*b,rc);}
     return rc;
 }
@@ -683,7 +705,7 @@ bool os::persistPreferences(const app::Preferences& p,bool retry) {
             Error e=files->save(path,data,bytes);
             if(e==Error::notFound)e=files->create(path,data,bytes);
             if(e==Error::ok)e=files->sync('C');
-            if(e==Error::ok){changes.publish(path.drive());pendingConfig&=~(1u<<i);}else pendingConfig|=1u<<i;
+            if(e==Error::ok){publishFileChange(path.drive());pendingConfig&=~(1u<<i);}else pendingConfig|=1u<<i;
             line("SETTINGS SAVE ",e==Error::ok?"OK":message(e));
             line("SETTINGS CONFIG WRITE ",names[i]);
         }
@@ -702,7 +724,7 @@ bool os::persistPreferences(const app::Preferences& p,bool retry) {
         if(e==Error::ok || e==Error::exists)e=files->create(path,data,bytes);
     }
     if(e==Error::ok)e=files->sync('C');
-    if(e==Error::ok)changes.publish(path.drive());
+    if(e==Error::ok)publishFileChange(path.drive());
     configurationFailed=e!=Error::ok;
     line("SETTINGS SAVE ",configurationFailed?message(e):"OK");
     return !configurationFailed;

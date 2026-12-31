@@ -1,0 +1,16 @@
+foreach(drive C D)
+  foreach(phase RANGE 0 4)
+    string(RANDOM LENGTH 20 ALPHABET 0123456789abcdef suffix)
+    set(leaf "mutation_${suffix}")
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/${leaf}")
+    execute_process(COMMAND "${MAKER}" pair-wal3 "${leaf}" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${CHECK}" mutation-crash "${drive}" "${phase}" write
+      WORKING_DIRECTORY "${dir}" RESULT_VARIABLE status)
+    if(NOT status EQUAL 77)
+      message(FATAL_ERROR "Expected abrupt exit: ${drive} ${phase} (${status})")
+    endif()
+    execute_process(COMMAND "${CHECK}" mutation-crash "${drive}" "${phase}" verify
+      WORKING_DIRECTORY "${dir}" COMMAND_ERROR_IS_FATAL ANY)
+    file(REMOVE_RECURSE "${dir}")
+  endforeach()
+endforeach()

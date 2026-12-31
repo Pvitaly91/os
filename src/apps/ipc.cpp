@@ -2,6 +2,7 @@
 #include "apps/ipc_demo.hpp"
 #include "apps/shared_demo.hpp"
 #include "apps/sync_demo.hpp"
+#include "apps/concurrent_demo.hpp"
 #include "apps/clipboard_library_demo.hpp"
 #include <string.h>
 
@@ -109,7 +110,28 @@ extern "C" void app_main(unsigned) {
             const auto result=ipcReceive(message);
             if (result==Interrupted) { log("IPC SERVER INTERRUPTED\r\n"); break; }
             if (result!=Ok) { log("IPC SERVER ERROR\r\n"); break; }
-            if (message.type>=os::sync_demo::Access) {
+            if(message.type==os::concurrent_demo::Start){
+                using namespace os::concurrent_demo;
+                Args args{};SharedView view{};IpcMessage finish{};
+                if(message.bytes!=sizeof args){log("CONCURRENT PEER ERROR\r\n");break;}
+                memcpy(&args,message.data,sizeof args);
+                if(sharedMap(args.shared,SharedReadWrite,view)!=Ok||view.bytes!=SharedBytes||
+                   ipcReply(message.sender,Started,message.token,nullptr,0)!=Ok||!exercise(args,view,false,message.sender)||
+                   ipcReceive(finish,300)!=Ok||finish.sender!=message.sender||finish.type!=Finish||finish.token!=message.token||
+                   sharedUnmap(args.shared)!=Ok||ipcSend(message.sender,Done,message.token)!=Ok){
+                    log("CONCURRENT PEER ERROR\r\n");break;
+                }
+                log("CONCURRENT PEER PASS\r\n");
+            }else if(message.type==os::concurrent_demo::Echo){
+                if(ipcReply(message.sender,os::concurrent_demo::EchoReply,message.token,message.data,message.bytes)!=Ok){log("CONCURRENT PEER ERROR\r\n");break;}
+            }else if(message.type==os::concurrent_demo::Reopen){
+                using namespace os::concurrent_demo;
+                if(ipcClose()!=Ok||ipcOpen(Service)!=Ok||
+                   ipcReply(message.sender,Reopened,message.token,nullptr,0)!=NoPeer||
+                   ipcSend(message.sender,Reopened,message.token)!=Ok){
+                    log("CONCURRENT PEER ERROR\r\n");break;
+                }
+            }else if (message.type>=os::sync_demo::Access) {
                 bool done=false;
                 if (!handleSync(message,done)) { log("SYNC SERVER ERROR\r\n"); break; }
                 if (done) break;

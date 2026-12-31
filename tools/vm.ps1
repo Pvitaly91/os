@@ -1,7 +1,8 @@
-﻿[CmdletBinding()]
-param([switch]$Fresh,[switch]$Test,[switch]$NoBuild,[switch]$Iso,[switch]$Uefi,[string]$UefiCode,[string]$UefiVarsTemplate,[switch]$IdeTrace,[switch]$Ahci,[switch]$Uhci,[switch]$Ohci,[switch]$Ehci,[switch]$Xhci,[switch]$UsbHub,[switch]$UsbHid,[switch]$UsbHidOnly,[switch]$UsbStorage,[ValidateSet("UHCI","OHCI","EHCI","XHCI")][string]$UsbStorageController="XHCI",[string]$UsbStorageImage,[switch]$UsbStorageReadOnly,
-      [string]$UsbIso,[switch]$UefiLegacy,[ValidateRange(1024,65535)][int]$QmpPort=4444,[ValidateRange(2,4096)][int]$RamMiB=64,[string]$TestRoot,[string]$BuildRoot,[string]$SystemBuild)
+[CmdletBinding()]
+param([switch]$Fresh,[switch]$Test,[switch]$NoBuild,[switch]$Iso,[switch]$Uefi,[switch]$Pic,[string]$UefiCode,[string]$UefiVarsTemplate,[switch]$IdeTrace,[switch]$Ahci,[switch]$Nvme,[switch]$Uhci,[switch]$Ohci,[switch]$Ehci,[switch]$Xhci,[switch]$UsbHub,[switch]$UsbHid,[switch]$UsbHidOnly,[switch]$UsbStorage,[ValidateSet("UHCI","OHCI","EHCI","XHCI")][string]$UsbStorageController="XHCI",[string]$UsbStorageImage,[switch]$UsbStorageReadOnly,
+      [string]$UsbIso,[switch]$UefiLegacy,[ValidateRange(1024,65535)][int]$QmpPort=4444,[ValidateRange(2,4096)][int]$RamMiB=64,[ValidateRange(1,255)][int]$Cores=1,[string]$TestRoot,[string]$BuildRoot,[string]$SystemBuild)
 $ErrorActionPreference='Stop'
+if($Nvme -and $Ahci){throw 'Choose one boot storage profile: -Nvme or -Ahci'}
 if (($Fresh -and $Test) -or ($Iso -and ($Fresh -or $Test))) {
     throw 'Choose one mode: standard HDD, -Fresh, -Test or -Iso'
 }
@@ -73,22 +74,31 @@ function Get-UefiOptions([string]$Log){
       '-drive',('if=pflash,format=raw,file='+$vars.Replace('\','/').Replace(',',',,')))
 }
 function Get-VMOptions([bool]$single,[string]$log,[int]$ramMiB=64,[bool]$bootIso=[bool]$Iso) {
-    $opts=@('-machine','pc,accel=tcg','-cpu','qemu32','-smp','1','-m',("$ramMiB"+"M"),
+    $opts=@('-machine','pc,accel=tcg','-cpu','qemu32','-smp',"$Cores",'-m',("$ramMiB"+"M"),
         '-nic','none','-vga','std','-rtc','base=localtime','-no-reboot','-boot')
+    if ($Pic) { $opts[[Array]::IndexOf($opts,'-cpu')+1]+=',-apic' }
     if ($bootIso) {
         $opts+=@('order=d','-drive',("file="+$isoPath.Replace(',',',,').Replace('\','/')+
             ',format=raw,media=cdrom,if=ide,index=2,readonly=on'))
     } else {
         $opts+=@('order=c')
     }
-    if($Ahci){
+    if($Nvme){
+        $opts+=@('-device','nvme,id=nvme,serial=OSNVME01','-drive','file=C.img,format=raw,if=none,id=os-c','-device','nvme-ns,drive=os-c,bus=nvme,nsid=1,bootindex=1','-serial',"file:$log")
+        if(!$single){$opts+=@('-drive','file=D.img,format=raw,if=none,id=os-d','-device','nvme-ns,drive=os-d,bus=nvme,nsid=7')}
+    }elseif($Ahci){
         $opts+=@('-device','ich9-ahci,id=sata','-drive','file=C.img,format=raw,if=none,id=os-c','-device','ide-hd,drive=os-c,bus=sata.0','-serial',"file:$log")
         if(!$single){$opts+=@('-drive','file=D.img,format=raw,if=none,id=os-d','-device','ide-hd,drive=os-d,bus=sata.1')}
     }else{
         $opts+=@('-drive','file=C.img,format=raw,if=ide,index=0','-serial',"file:$log")
         if(!$single){$opts+=@('-drive','file=D.img,format=raw,if=ide,index=1')}
     }
-    if($Uefi){$opts[[Array]::IndexOf($opts,'-cpu')+1]='qemu64';$opts+=@(Get-UefiOptions $log)}
+    if($Uefi){
+        $opts[[Array]::IndexOf($opts,'-cpu')+1]=$(if ($Pic) {'qemu64,-apic'} else {'qemu64'});$opts+=@(Get-UefiOptions $log)
+        # The IA-32 non-PAE kernel cannot map MMIO above 4GiB. Ask OVMF
+        # to assign its PCI BARs from the 32-bit aperture for this profile.
+        if($Nvme){$opts+=@('-fw_cfg','name=opt/ovmf/X-PciMmio64Mb,string=0')}
+    }
     return $opts
 }
 if ($TestRoot -and !$Test) { throw '-TestRoot requires -Test' }
@@ -106,7 +116,7 @@ if($UsbIso){
 }
 if($UsbStorageImage){$UsbStorageImage=(Resolve-Path -LiteralPath $UsbStorageImage).ProviderPath;Assert-PlainPath $UsbStorageImage $false}
 if ($Test) {
-    if($Ahci){$env:OS_QEMU_STOCK_GROUP='ahci'}elseif($Uefi){$env:OS_QEMU_STOCK_GROUP='uefi'}
+    if($Nvme){$env:OS_QEMU_STOCK_GROUP='nvme'}elseif($Ahci -and $env:OS_QEMU_STOCK_GROUP -notin @('smp-files','smp-cache')){$env:OS_QEMU_STOCK_GROUP='ahci'}elseif($Uefi -and $env:OS_QEMU_STOCK_GROUP -ne 'smp'){$env:OS_QEMU_STOCK_GROUP='uefi'}
     # The extended PSDrive.Free property can be absent in Windows PowerShell 5.1.
     $testParent=$build
     if ($TestRoot) { $testParent=(Resolve-Path -LiteralPath $TestRoot -ErrorAction Stop).ProviderPath; Assert-PlainPath $testParent $true }

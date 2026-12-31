@@ -1,4 +1,5 @@
 #include "apps/user_api.hpp"
+#include "core/smp.hpp"
 
 namespace {
 using os::app::BackgroundApi;
@@ -17,7 +18,7 @@ void event(const BackgroundApi& api,const char* name,uint32_t step) {
 // No service call or voluntary handoff while the register probe is live.
 // DEC/JNZ leave CF set; the timer handler must preserve DF and CF as well
 // as the distinct integer, x87 and XMM values of each instance.
-bool probe(uint32_t id,unsigned fpMode) {
+bool probe(uint32_t id,unsigned fpMode,uint32_t iterations) {
     uint32_t integerOk=0,x87Value=0,xmmValue=0;
     if (fpMode) { __asm fild id }
     if (fpMode==2) { __asm movss xmm0,dword ptr [id] }
@@ -31,7 +32,7 @@ bool probe(uint32_t id,unsigned fpMode) {
         add esi,17
         mov edi,eax
         sub edi,3
-        mov ecx,1000000
+        mov ecx,iterations
         std
         stc
     spin:
@@ -72,9 +73,21 @@ bool probe(uint32_t id,unsigned fpMode) {
 static void cpu(const BackgroundApi* api) {
     const uint32_t id=api->current(),start=api->ticks();
     api->log("CPU START id="); number(*api,id); api->log(" fp="); number(*api,api->fpMode); api->log("\r\n");
+    os::smp::Info topology{};
+    if(os::user::invoke(os::user::Call::SmpInfo,os::user::address(&topology))==os::user::Ok&&topology.online>1){
+        os::smp::Compute job{id,os::smp::MaxRounds,0,0};
+        if(os::user::invoke(os::user::Call::SmpCompute,os::user::address(&job))!=os::user::Ok||job.result!=os::smp::work(job.seed,job.rounds)){
+            event(*api,"CPU ERROR id=",0);return;
+        }
+        api->log("CPU SMP id=");number(*api,id);api->log(" apic=");number(*api,job.cpu);api->log("\r\n");
+    }
     uint32_t steps=0;
+    bool first=true;
     while (!api->stopRequested() && steps<8) {
-        if (!probe(id,api->fpMode) || api->current()!=id) {
+        // First SMP register test spans several local timer quanta without
+        // invoking a syscall, proving hardware preemption on remote CPUs.
+        const auto iterations=first&&topology.online>1?40000000u:1000000u;first=false;
+        if (!probe(id,api->fpMode,iterations) || api->current()!=id) {
             event(*api,"CPU ERROR id=",steps);
             return;
         }

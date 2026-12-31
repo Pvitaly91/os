@@ -1,8 +1,12 @@
 #include "core/user_policy.hpp"
 #include "task_runtime.hpp"
+#include "smp_runtime.hpp"
 #include "apps/file_open.hpp"
 #include "core/drag_drop.hpp"
 #include "core/tasks.hpp"
+#include "core/storage_gate.hpp"
+#include "storage/block.h"
+#include "clock_runtime.hpp"
 #include "core/windows.hpp"
 #include "physical.hpp"
 #include "machine.h"
@@ -65,6 +69,8 @@ struct Context {
     uint32_t cpuTicks,refreshDeadline,watchSince,watchMask,presentation,pnpSeen;
     bool monitoring,ending,wakeAfterLaunch;
     bool storageCall;
+    uint32_t storageWaitMask;
+    StorageWork* storageWork;
     NativeQueue* input;
     uint32_t cpuFraction;
     union {
@@ -107,7 +113,13 @@ struct RuntimeState {
     unsigned critical=0;
     uint32_t dispatches=0,idles=0,preemptions=0,deferred=0,sliceEnd=0,busyTicks=0;
     bool idle=false;
-    unsigned storageOwner=task::None,storageDepth=0;
+    storage::Gate storageGate{};
+    uint32_t storagePeak=0,storageRemote=0,storageFallback=0,cacheRemote=0,cacheActive=0,cacheTrimAt=0;
+    StorageWork metadataWork{};
+    uint32_t* metadataStack=nullptr;
+    uint32_t metadataMask=0,metadataAt=0,metadataRuns=0,metadataErrors=0;
+    unsigned metadataSlot=0;
+    int metadataResult=0;
     uint32_t storageWaits=0,diskYields=0,diskSleeps=0,nativeDeferred=0;
     uint32_t accountClock=0,wallTicks=0,wallFraction=0,busyFraction=0;
     uint32_t rpcCount[3]{},rpcMax[3]{};
@@ -223,28 +235,42 @@ void suspend(TaskState target) {
 // explicit ATA checkpoints. Other ordinary file syscalls wait for the lock;
 // internal callers (e.g. a compositor's lazy loader) get Busy rather than
 // suspending a partially constructed GUI/loader transaction.
-bool storageBusy(){return state && state->storageDepth!=0;}
-bool storageEnter(){
+bool storageBusy(){return state&&(state->storageGate.busy()||state->cacheActive);}
+uint32_t storageDomains(uint32_t mask){
+#ifdef OS_IDE_TRACE
+    return mask==AllStorage?AllStorage:1;
+#else
+    return block_domains(mask);
+#endif
+}
+bool storageEnter(uint32_t drives=AllStorage){
     if(!state)return true;
+    const auto mask=storageDomains(drives);
+    // AP worker borrows the BSP caller's reservation, never touches scheduler state.
+    if(const auto remote=smpStorageDomains())return !(mask&~remote);
     const auto slot=state->table.current();
-    while(state->storageDepth && state->storageOwner!=slot){
+    if(!state->storageGate.canNest(mask,slot))return false;
+    while(!state->storageGate.acquire(mask,slot)){
         if(slot==task::None || !state->contexts[slot].storageCall || state->critical || state->opening ||
            state->panelResponse || state->displayResponse || state->wmResponse)return false;
+        state->contexts[slot].storageWaitMask=mask;
         ++state->storageWaits;suspend(TaskState::WaitingStorage);
+        state->contexts[slot].storageWaitMask=0;
     }
-    state->storageOwner=slot;++state->storageDepth;return true;
+    const auto owners=state->storageGate.owners();
+    if(owners>state->storagePeak)state->storagePeak=owners;
+    return true;
 }
-void storageLeave(){
+void storageLeave(uint32_t drives=AllStorage){
     if(!state)return;
-    if(!state->storageDepth || state->storageOwner!=state->table.current())panic();
-    if(--state->storageDepth==0){
-        state->storageOwner=task::None;
-        for(unsigned i=0;i<state->table.extent();++i)if(auto* t=state->table.at(i))
-            if(t->state==TaskState::WaitingStorage)state->table.wake(i);
-    }
+    const auto mask=storageDomains(drives);
+    if(const auto remote=smpStorageDomains()){if(mask&~remote)panic();return;}
+    if(!state->storageGate.release(mask,state->table.current()))panic();
+    for(unsigned i=0;i<state->table.extent();++i)if(auto* t=state->table.at(i))
+        if(t->state==TaskState::WaitingStorage&&state->storageGate.available(state->contexts[i].storageWaitMask,i))state->table.wake(i);
 }
 void pumpStorageInput(){
-    if(!state->storageDepth || !state->services->gui || !state->session->mode.width)return;
+    if(!storageBusy() || !state->services->gui || !state->session->mode.width)return;
     const auto& a=*state->services;
     for(unsigned i=0;i<state->table.extent();++i)if(auto* t=state->table.at(i)){
         auto& c=state->contexts[i];
@@ -476,6 +502,7 @@ void reap(unsigned slot) {
     const auto& t=*state->table.at(slot);
     auto& c=state->contexts[slot];
     const auto pid=t.id;
+    smpAbandon(pid);
     const auto kind=c.ending?user::AppTerminated:c.faulted?user::AppFault:user::AppNormal;
     const uint32_t status=c.ending?user::Interrupted:t.background?c.exitCode:0;
     flush(c);
@@ -542,7 +569,7 @@ void reap(unsigned slot) {
         if(c.windowSession && !c.hostOwner && failedOpen)state->services->gui->cancelReserve();
     }
     drag::detach(pid);
-    if (!syncDetach(t.id)) panic();
+    if (!syncDetach(slot,t.id)) panic();
     if (!ipcDetach(t.id)) panic();
     if (!sharedDetach(t.id,static_cast<vm::Directory>(c.directory))) panic();
     if (!librariesDetach(t.id,static_cast<vm::Directory>(c.directory))) panic();
@@ -565,14 +592,18 @@ void wakeReady(uint32_t now) {
         const auto* t=state->table.at(i);
         if (!t) continue;
         auto& c=state->contexts[i];
+        if(t->state==TaskState::RunningRemote){
+            if(smpUserDone(t->id)&&!state->table.wake(i))panic();
+            continue;
+        }
         if (t->state==TaskState::WaitingSync) {
-            syncPoll(t->id,now,state->stopping);
+            syncPoll(i,t->id,now,state->stopping);
             continue;
         }
         const bool filesRefresh=t->program==module::Id::Manager && !c.launchChild && !modalWaiting(t->id) &&
             gui_backend_file_pending(t->id);
         const bool pnpRefresh=c.pnpSeen&&c.pnpSeen!=pnpStatus().revision;
-        if (((t->state==TaskState::Sleeping || t->state==TaskState::WaitingDisk) && (state->stopping || task::due(now,c.deadline))) ||
+        if (((t->state==TaskState::Sleeping || t->state==TaskState::WaitingDisk) && (c.storageWork?c.storageWork->done!=0:(state->stopping || task::due(now,c.deadline)))) ||
             (t->state==TaskState::WaitingIpc && (state->stopping || ipcPending(t->id) ||
                 (!c.ipcForever && task::due(now,c.deadline)))) ||
             (t->state==TaskState::WaitingFiles && (state->stopping || fileChangesSince(c.watchSince,c.watchMask) || (!c.ipcForever && task::due(now,c.deadline)))) ||
@@ -581,6 +612,56 @@ void wakeReady(uint32_t now) {
             (t->state==TaskState::WaitingWindow && !c.hostChild && !modalWaiting(t->id) && !state->opening && state->services->gui && (c.wakeAfterLaunch || state->services->gui->focused(c.hostOwner?c.hostOwner:t->id) || filesRefresh || pnpRefresh || (c.monitoring && task::due(now,c.refreshDeadline)))) ||
             (t->state==TaskState::WaitingInput && (filesRefresh || pnpRefresh || (c.monitoring && task::due(now,c.refreshDeadline)) || (c.ready && c.ready()))))
             if (!state->table.wake(i)) panic();
+    }
+}
+// A durable WAL record may be applied after the submitting syscall returns.
+// Reserve the same physical domain as ordinary file requests; no device can
+// be removed or concurrently mutated while a replay is running.
+constexpr unsigned MetadataOwner=0xfffffffeu;
+void releaseMetadataDomain(){
+    if(!state->storageGate.release(state->metadataMask,MetadataOwner))panic();
+    state->metadataMask=0;
+    for(unsigned i=0;i<state->table.extent();++i)if(auto* t=state->table.at(i))
+        if(t->state==TaskState::WaitingStorage&&state->storageGate.available(state->contexts[i].storageWaitMask,i))state->table.wake(i);
+}
+void collectMetadata(){
+    if(!state->metadataStack||!state->metadataWork.done)return;
+    if(state->metadataStack[0]!=Canary||!release(state->metadataStack,Owner::Kernel))panic();
+    state->metadataStack=nullptr;
+    if(state->metadataResult)++state->metadataErrors;else ++state->metadataRuns;
+    releaseMetadataDomain();
+}
+void pollMetadata(){
+    collectMetadata();
+    if(state->stopping||state->opening||state->critical||storageBusy()||
+       !task::due(hal::ticks(),state->metadataAt))return;
+    state->metadataAt=hal::ticks()+10;
+    for(unsigned slot=0;slot<BLOCK_SLOTS;++slot){
+        if(!block_metadata_pending(slot))continue;
+        const auto mask=storageDomains(storageDrive(char('C'+slot)));
+        if(!state->storageGate.acquire(mask,MetadataOwner))continue;
+        state->metadataMask=mask;state->metadataSlot=slot;
+#ifndef OS_IDE_TRACE
+        if(block_remote_safe(slot)&&smpCanSchedule()&&hpetActive()){
+            constexpr unsigned StackSize=64*1024;
+            auto* stack=static_cast<uint32_t*>(allocate(StackSize,Owner::Kernel));
+            if(stack){
+                stack[0]=Canary;
+                state->metadataStack=stack;
+                state->metadataWork={[](void* p){auto* s=static_cast<RuntimeState*>(p);
+                    s->metadataResult=block_metadata_flush(s->metadataSlot);},state,stack+StackSize/4,mask,0};
+                if(smpSubmitStorage(state->metadataWork))return;
+                state->metadataStack=nullptr;
+                if(!release(stack,Owner::Kernel))panic();
+            }
+        }
+#endif
+        // UP/legacy controller fallback: only start on an otherwise idle BSP.
+        if(!state->table.ready()){
+            if(block_metadata_flush(slot))++state->metadataErrors;else ++state->metadataRuns;
+        }
+        releaseMetadataDomain();
+        return;
     }
 }
 unsigned next() {
@@ -626,10 +707,15 @@ unsigned next() {
         // End tasks only after synchronous service transactions have committed.
         // Hardware scans run on the ordinary scheduler stack, never in an
         // IRQ or while a WM/display/panel RPC owns a frozen snapshot.
+        pollMetadata();
+        if(!state->stopping&&!state->opening&&!state->critical&&task::due(hal::ticks(),state->cacheTrimAt)){
+            state->cacheTrimAt=hal::ticks()+100;
+            if(physicalFreePages()<4096)block_cache_trim(0);
+        }
         if(!state->stopping&&!state->opening&&!state->critical)
             pollPlugAndPlay(hal::ticks(),!storageBusy());
         for(unsigned i=0;i<state->table.extent();++i)if(state->table.at(i) && state->contexts[i].ending && endable(i) &&
-            !(state->storageDepth && state->storageOwner==i)) {
+            !state->storageGate.owned(i) && !state->contexts[i].storageWork && !state->contexts[i].storageCall) {
             state->contexts[i].exitCode=user::Interrupted;
             if(!state->table.terminate(i))panic();
             report("TASK TERMINATE id=",i);reap(i);
@@ -721,6 +807,9 @@ void stopPanel() {
 }
 bool callDisplay(const user::DisplayRequest& snapshot,user::DisplayResponse& response) {
     if(state->displaySlot==task::None || state->displayResponse || state->displayStopping || state->panelResponse)return false;
+    // Existing zero-copy clients assume the display plan observes a stable
+    // set of surfaces. Park remote clients before freezing that snapshot.
+    smpQuiesce();
     auto q=snapshot;
     if(!++state->displayToken)++state->displayToken;
     q.token=state->displayToken;
@@ -830,6 +919,7 @@ bool initTasks() {
     logNumber(" fpMode=",state->fpMode); serial("\r\n");
     return true;
 }
+unsigned currentTaskSlot(){return state?state->table.current():task::None;}
 uint32_t currentTask() {
     if (!state) return 0;
     const auto* t=state->table.at(state->table.current());
@@ -900,6 +990,25 @@ void timerPreempt(uint32_t eip,uint32_t ticks,uint32_t cs) {
     // The ISR's complete saved frame stays on the outgoing stack. When
     // selected again it returns here, then interrupt_dispatch, then IRETD.
     switchOut(slot);
+}
+
+bool remoteUserSlice(UserFrame& frame,uint32_t& address){
+    if(!smpCanSchedule()||!state||state->stopping||state->critical||state->opening||
+        state->panelResponse||state->displayResponse||state->wmResponse||!state->table.ready())return false;
+    const auto slot=state->table.current();
+    if(slot==task::None||slot==state->panelSlot||slot==state->displaySlot||slot==state->wmSlot)return false;
+    auto& c=state->contexts[slot];const auto pid=currentTask();
+    UserContext ctx{};
+    if(!c.user||c.ending||!userContext(ctx)||!smpSubmitUser(pid,frame,reinterpret_cast<uint32_t>(c.directory),state->fpMode,ctx.caps))return false;
+    suspend(TaskState::RunningRemote);
+    uint32_t elapsed=0;
+    if(!smpCollectUser(pid,frame,address,elapsed))panic();
+    if(frame.vector==SmpTimerVector){if(!state->table.noteRemotePreempt(slot))panic();++state->preemptions;}
+    charge(elapsed,c.cpuTicks,c.cpuFraction);
+    return true;
+}
+void schedulerCpuTicks(uint32_t& wall,uint32_t& busy){
+    const auto flags=hal::irqSave();account();wall=state->wallTicks;busy=state->busyTicks;hal::irqRestore(flags);
 }
 
 uint32_t modalOwner(uint32_t child){auto* d=modalFor(child,true);return d?d->windowOwner:0;}
@@ -1154,7 +1263,7 @@ uint32_t createTask(module::Id id,uint8_t* image,uint32_t bytes,Code entry,Sessi
     const bool background=module::backgroundProgram(id),user=module::userProgram(id);
     const bool panel=module::panelProgram(id),display=module::displayProgram(id),manager=module::wmProgram(id);
     if((panel && state->panelSlot!=task::None) || (display && state->displaySlot!=task::None) || (manager && state->wmSlot!=task::None))return 0;
-    const unsigned kernelBytes=user ? (background && !module::fileOpsProgram(id) ? (module::windowProgram(id)?WindowKernelBytes:UserKernelBytes) : ForeKernelBytes) : 0;
+    const unsigned kernelBytes=user ? (background && !module::fileOpsProgram(id) ? ((module::windowProgram(id)||id==module::Id::FileInfo)?WindowKernelBytes:UserKernelBytes) : ForeKernelBytes) : 0;
     const unsigned bytesStack=(panel || display || manager)?24*1024:user ? StackBytes+kernelBytes-UserKernelBytes : StackBytes;
     auto* stack=static_cast<uint32_t*>(allocateBuffer(bytesStack,Owner::Stack));
     if (!stack) return false;
@@ -1249,6 +1358,21 @@ bool canRequestPower(){
 }
 bool userSleep(uint32_t ticks) { return pause(ticks); }
 bool userStopping() { return state->stopping; }
+bool storageCancellationRequested(){
+    if(!state)return true;const auto slot=state->table.current();
+    return state->stopping||(slot!=task::None&&state->contexts[slot].ending);
+}
+bool storageTransactionYield(){
+    if(!state||state->critical)return false;
+    const auto slot=state->table.current();
+    if(slot==task::None||!state->contexts[slot].storageCall||
+       state->storageGate.owned(slot)||state->contexts[slot].storageWork)return false;
+    // Unlike userSleep this also works during shutdown, so aborting owners
+    // can drain their banks instead of waiting for each other forever.
+    state->contexts[slot].deadline=hal::ticks()+1;
+    suspend(state->stopping?TaskState::Ready:TaskState::Sleeping);
+    return true;
+}
 void storageCall(bool enter){
     const auto slot=state->table.current();auto& c=state->contexts[slot];
     c.storageCall=enter;
@@ -1257,12 +1381,88 @@ void storageCall(bool enter){
     if(!enter && c.ending)suspend(TaskState::Ready);
 }
 bool acquireStorageGuard(){return storageEnter();}
+void storageLoaderCritical(bool enter){critical(enter);}
 void releaseStorageGuard(){storageLeave();}
+bool runStorageWork(char drive,void(*run)(void*),void* context){
+#ifdef OS_IDE_TRACE
+    return false;
+#else
+    if(!state||drive<'C'||drive>'Z'||!block_remote_safe(drive-'C')||!smpCanSchedule()||!hpetActive()||
+       state->stopping||state->critical||state->opening||state->panelResponse||state->displayResponse||state->wmResponse)return false;
+    const auto slot=state->table.current();
+    if(slot==task::None||!state->contexts[slot].storageCall||state->storageGate.owned(slot))return false;
+    const auto drives=storageDrive(drive);
+    if(!storageEnter(drives))return false;
+    constexpr unsigned StackSize=64*1024;
+    auto* stack=static_cast<uint32_t*>(allocate(StackSize,Owner::Kernel));
+    if(!stack){++state->storageFallback;storageLeave(drives);return false;}
+    stack[0]=Canary;
+    StorageWork work{run,context,stack+StackSize/4,storageDomains(drives),0};
+    if(!smpSubmitStorage(work)){
+        ++state->storageFallback;release(stack,Owner::Kernel);storageLeave(drives);return false;
+    }
+    auto& c=state->contexts[slot];c.storageWork=&work;
+    while(!work.done)suspend(TaskState::WaitingDisk);
+    c.storageWork=nullptr;
+    if(stack[0]!=Canary||!release(stack,Owner::Kernel))panic();
+    ++state->storageRemote;storageLeave(drives);return true;
+#endif
+}
+bool runCacheWork(void(*run)(void*),void* context){
+#ifdef OS_IDE_TRACE
+    return false;
+#else
+    if(!state||!smpCanSchedule()||state->stopping||state->critical||state->opening||
+       state->panelResponse||state->displayResponse||state->wmResponse)return false;
+    const auto slot=state->table.current();
+    if(slot==task::None||!state->contexts[slot].storageCall||state->storageGate.owned(slot))return false;
+    constexpr unsigned StackSize=8*1024;
+    auto* stack=static_cast<uint32_t*>(allocate(StackSize,Owner::Kernel));
+    if(!stack)return false;
+    stack[0]=Canary;
+    StorageWork work{run,context,stack+StackSize/4,0,0};
+    if(!smpSubmitStorage(work)){release(stack,Owner::Kernel);return false;}
+    auto& c=state->contexts[slot];c.storageWork=&work;++state->cacheActive;
+    while(!work.done)suspend(TaskState::WaitingDisk);
+    c.storageWork=nullptr;--state->cacheActive;++state->cacheRemote;
+    if(stack[0]!=Canary||!release(stack,Owner::Kernel))panic();
+    return true;
+#endif
+}
+// Raw block request worker. Unlike runStorageWork, the caller already owns
+// the physical domain (possibly a WAL publication). Keep that reservation
+// and the syscall stack until the AP reports completion, including on exit.
+extern "C" int storage_block_dispatch(unsigned domain,void(*run)(void*),void* context){
+#ifdef OS_IDE_TRACE
+    return 0;
+#else
+    if(domain>=32||smpStorageDomains()||!state||!smpCanSchedule()||!hpetActive()||
+       state->stopping||state->critical||state->opening||state->panelResponse||
+       state->displayResponse||state->wmResponse)return 0;
+    const auto slot=state->table.current();
+    const uint32_t mask=1u<<domain;
+    if(slot==task::None||!(state->storageGate.owned(slot)&mask))return 0;
+    auto& c=state->contexts[slot];
+    if(!c.storageCall||c.storageWork)return 0;
+    constexpr unsigned StackSize=16*1024;
+    auto* stack=static_cast<uint32_t*>(allocate(StackSize,Owner::Kernel));
+    if(!stack)return 0;
+    stack[0]=Canary;
+    StorageWork work{run,context,stack+StackSize/4,mask,0};
+    if(!smpSubmitStorage(work)){release(stack,Owner::Kernel);return 0;}
+    c.storageWork=&work;
+    while(!work.done)suspend(TaskState::WaitingDisk);
+    c.storageWork=nullptr;
+    if(stack[0]!=Canary||!release(stack,Owner::Kernel))panic();
+    return 1;
+#endif
+}
 extern "C" void storage_checkpoint(int waiting){
-    if(!state || !state->storageDepth || state->critical || state->opening ||
+    if(smpStorageDomains())return;
+    if(!state || !storageBusy() || state->critical || state->opening ||
        state->panelResponse || state->displayResponse || state->wmResponse)return;
     const auto slot=state->table.current();
-    if(slot==task::None || slot!=state->storageOwner || !state->contexts[slot].storageCall)return;
+    if(slot==task::None || !state->storageGate.owned(slot) || !state->contexts[slot].storageCall)return;
     const auto now=hal::ticks();if(!task::due(now,state->sliceEnd))return;
     if(!state->diskYields){logNumber("DISK COOPERATIVE pid=",currentTask());serial("\r\n");}
     ++state->diskYields;
@@ -1402,16 +1602,11 @@ uint32_t waitSync() {
     suspend(TaskState::WaitingSync);
     return c.syncResult;
 }
-void wakeSync(uint32_t owner,uint32_t result) {
-    for (unsigned i=0;i<state->table.extent();++i) {
-        const auto* t=state->table.at(i);
-        if (t && t->id==owner && t->state==TaskState::WaitingSync) {
-            state->contexts[i].syncResult=result;
-            if (!state->table.wake(i)) panic();
-            return;
-        }
-    }
-    panic();
+void wakeSync(unsigned i,uint32_t owner,uint32_t result) {
+    const auto* t=state->table.at(i);
+    if (!t||t->id!=owner||t->state!=TaskState::WaitingSync) panic();
+    state->contexts[i].syncResult=result;
+    if (!state->table.wake(i)) panic();
 }
 bool userFault(uint32_t vector,uint32_t error,uint32_t address) {
     const auto slot=state ? state->table.current() : task::None;
@@ -1446,7 +1641,7 @@ bool waitScheduledInput(int (*ready)()) {
 void stopBackgroundTasks(bool includePanel) {
     if (!state || state->table.foreground()!=task::None) return;
     if(includePanel){stopWm();stopDisplay();stopPanel();}
-    state->stopping=true;
+    smpSubsystemStopping(true);state->stopping=true;
     const auto deadline=hal::ticks()+100;
     while (state->table.size()>((state->panelSlot!=task::None?1u:0u)+(state->displaySlot!=task::None?1u:0u)+(state->wmSlot!=task::None?1u:0u))) {
         // Give cooperative clients time to shut down normally; an infinite
@@ -1456,7 +1651,9 @@ void stopBackgroundTasks(bool includePanel) {
         const auto slot=dispatch();
         if (state->table.at(slot)->state==TaskState::Exited) reap(slot);
     }
-    state->stopping=false;
+    while(state->metadataStack&&!state->metadataWork.done)hal::idle();
+    collectMetadata();
+    state->stopping=false;smpSubsystemStopping(false);
 }
 bool tasksIdle() {
     if (!state) return true;
@@ -1470,7 +1667,11 @@ bool tasksIdle() {
     for(unsigned i=0;i<3;++i){logNumber(names[i],state->rpcCount[i]);logNumber(" maxUs=",state->rpcMax[i]);serial("\r\n");}
     const auto live=state->table.size();
     logNumber("TASKS EXIT live=",live); serial("\r\n");
-    if (live || state->storageDepth || !windowsIdle() || !ipcIdle() || !sharedIdle() || !syncIdle() || !applicationsIdle() || !librariesIdle()) return false;
+    logNumber("FS CONCURRENT peak=",state->storagePeak);logNumber(" remote=",state->storageRemote);logNumber(" fallback=",state->storageFallback);logNumber(" active=",state->storageGate.owners());serial("\r\n");
+    logNumber("FS CACHE remote=",state->cacheRemote);logNumber(" active=",state->cacheActive);serial("\r\n");
+    logNumber("WAL2 BACKGROUND completed=",state->metadataRuns);logNumber(" failed=",state->metadataErrors);
+    logNumber(" active=",state->metadataStack?1u:0u);serial("\r\n");
+    if (live || storageBusy() || !windowsIdle() || !ipcIdle() || !sharedIdle() || !syncIdle() || !applicationsIdle() || !librariesIdle()) return false;
     auto* old=state;
     state=nullptr;
     storageHooks(nullptr,nullptr);

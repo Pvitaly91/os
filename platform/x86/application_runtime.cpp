@@ -36,7 +36,7 @@ Code loadImage(Files& fs,Id id,uint32_t* pid,uint32_t& status,app::Session* wind
     if (!spec) { status=BadArgument; return nullptr; }
     const bool program=spec->role==module::Role::Program;
     // GDI.LIB and GUI.LIB have no supervisor entry: only LibraryOpen may map it.
-    if(id==Id::Gdi || id==Id::Gui || id==Id::ClipboardLib) {status=Denied;return nullptr;}
+    if(id==Id::Gdi || id==Id::Gui || id==Id::ClipboardLib || id==Id::SystemLib) {status=Denied;return nullptr;}
     if (windowSession ? ((!module::documentProgram(id) && !module::settingsClient(id) && id!=Id::Syscall) || !pid) : (module::independentProgram(id) || module::lazyService(id))!=bool(pid)) { status=Denied; return nullptr; }
     if (program && !pid) if (Code resumed=resumeEntry(id)) { status=Ok; return resumed; }
     Resident* resident=program?nullptr:&residents[spec-module::all];

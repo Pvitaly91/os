@@ -158,3 +158,11 @@ OS_SYSCALL(ResourceRecord, 0x030a, Basic)
 // ABI 33: read-only power status and privileged clean power transition.
 OS_SYSCALL(PowerStatus, 0x030b, Basic)
 OS_SYSCALL(PowerRequest, 0x030c, SystemUI)
+
+// ABI 34: value-only computation offload and processor inventory.
+OS_SYSCALL(SmpInfo, 0x030d, Basic)
+OS_SYSCALL(SmpCompute, 0x030e, Basic)
+// ABI 35: per-CPU scheduler accounting.
+OS_SYSCALL(SmpCpuStats, 0x030f, Basic)
+// ABI 36: executing logical CPU, not a process affinity guarantee.
+OS_SYSCALL(CurrentCpu, 0x0310, Basic)

@@ -5,6 +5,7 @@
 #include "apps/settings_api.hpp"
 #include "apps/desktop.hpp"
 #include "apps/app_icons.hpp"
+#include "apps/ui_theme.hpp"
 
 namespace {
 using namespace os;
@@ -25,7 +26,9 @@ const char* name(const Record& d){
     if(d.bus==UsbBus){
         switch(d.pciClass>>24){case 9:return "USB hub";case 8:return "USB storage";case 3:return d.kind==Keyboard?"USB keyboard":d.kind==Mouse?"USB mouse":"USB HID";case 1:return "USB audio";default:return "USB device";}
     }
+    if(d.bus==Nvme)return "NVMe namespace";
     if(d.bus==Pci){
+        if((d.pciClass>>8)==0x010802)return "NVMe controller";
         if(d.kind==Usb){
             switch(usb_pci_type(d.pciClass)){
             case USB_HC_UHCI:return "USB UHCI controller";case USB_HC_OHCI:return "USB OHCI controller";
@@ -37,6 +40,9 @@ const char* name(const Record& d){
         if(d.pciId==0x11111234)return "QEMU standard VGA";
         return kind(d.kind);
     }
+    if(d.kind==Processor&&d.id>=ApCpuBase&&d.id<ApCpuBase+256)return "Application processor";
+    if(d.id==LocalApic)return "Local APIC";
+    if(d.kind==InterruptController&&d.id>=IoApicBase&&d.id<IoApicBase+16)return "I/O APIC";
     switch(d.id){
     case BootCpu:return "x86 boot processor";
     case ManagedMemory:return "Managed physical memory";
@@ -53,7 +59,7 @@ const char* name(const Record& d){
     default:return kind(d.kind);
     }
 }
-const char* busName(uint32_t b){return b==UsbBus?"USB":b==Pci?"PCI":b==Sata?"SATA":b==Ata?"ATA":b==Legacy?"Legacy":"Platform";}
+const char* busName(uint32_t b){return b==UsbBus?"USB":b==Pci?"PCI":b==Nvme?"NVMe":b==Sata?"SATA":b==Ata?"ATA":b==Legacy?"Legacy":"Platform";}
 const char* stateName(uint32_t state){
     return state==Ready?"Ready":state==Detected?"Detected":state==DriverMissing?"Driver missing":state==DriverFailed?"Driver error":state==DriverDisabled?"Disabled":state==ResourcesPending?"Needs resources":"Offline";
 }
@@ -117,9 +123,14 @@ struct InfoLines {
             hex(line("Class / subclass / protocol: "),d.pciClass>>8,6);
             if(d.kind==Usb&&d.capacityLow)dec(line("Hub ports: "),d.capacityLow);
         }
+        if(d.id==BootCpu){dec(line("Detected CPUs: "),d.capacityLow);dec(line("Online CPUs: "),d.capacityHigh);dec(line("BSP APIC ID: "),d.auxPort);}
+        if(d.kind==Processor&&d.id>=ApCpuBase&&d.id<ApCpuBase+256)dec(line("APIC ID: "),d.auxPort);
+        if(d.id==LocalApic){dec(line("Enabled CPUs: "),d.capacityLow);dec(line("BSP APIC ID: "),d.capacityHigh);}
+        if(d.kind==InterruptController&&d.id>=IoApicBase&&d.id<IoApicBase+16){dec(line("GSI base: "),d.capacityLow);dec(line("Redirection pins: "),d.capacityHigh);}
         if(d.irq!=NoIrq){dec(line(d.flags&PciIrqHint?"PCI IRQ hint: ":"IRQ: "),d.irq);}
         if(d.flags&Polled)append(line("Mode: "),"Polling");
-        if(d.port&&d.bus!=UsbBus){auto q=hex(line("I/O ports: 0x"),d.port,4);if(d.auxPort)hex(append(q," / 0x"),d.auxPort,4);}
+        if(d.bus==Sata||d.bus==Nvme){dec(line("Parent device ID: "),d.bdf);dec(line(d.bus==Nvme?"Namespace ID: ":"SATA port: "),d.port);}
+        else if(d.port&&d.bus!=UsbBus){auto q=hex(line("I/O ports: 0x"),d.port,4);if(d.auxPort)hex(append(q," / 0x"),d.auxPort,4);}
         if(d.mmioLow||d.mmioHigh){auto q=line("MMIO base: 0x");if(d.mmioHigh)q=hex(q,d.mmioHigh,8);hex(q,d.mmioLow,8);}
         if(d.flags&CapacityKiB)append(dec(line("Managed RAM: "),d.capacityLow/1024)," MiB");
         if(d.flags&CapacitySectors){const uint64_t sectors=(uint64_t(d.capacityHigh)<<32)|d.capacityLow;append(dec(line("Capacity: "),uint32_t(sectors>>11))," MiB (512 B sectors)");}
@@ -172,7 +183,7 @@ Action providerMain(const Services* api,Session& session){
     auto nav=[&](){const auto r=win.frame;return GdiRect{r.x+1,r.y+28,145,r.h-29};};
     auto rows=[&](){const int n=gui?(body().h-109)/22:19;return unsigned(n>0?n:1);};
     auto button=[&](GdiRect b,unsigned i){const int n=drivers?4:3;return GdiRect{b.x+int(i)*b.w/n,b.y+b.h-31,b.w/n-4,25};};
-    auto viewButton=[&](GdiRect b){return GdiRect{b.x+b.w-115,b.y+5,115,22};};
+    auto viewButton=[&](GdiRect b){return GdiRect{b.x+b.w-128,b.y+5,128,22};};
     auto toggle=[&](){
         driver::Record d{};
         if(!drivers||!count()||user::driverRead(cursor,d)!=user::Ok||d.flags&(driver::Required|driver::BootBuiltin))return;
@@ -201,36 +212,57 @@ Action providerMain(const Services* api,Session& session){
             const auto& g=*api->gdi;const auto b=body();
             api->gui->begin(&win);
             if(hosted){
-                auto n=nav();g.paint(n,0xe0e9f1);const unsigned slots=unsigned(n.h>24?(n.h-24)/35:1),first=active>=slots?active-slots+1:0;
+                auto n=nav();g.paint(n,theme::SidebarBg);
+                theme::vline(g.fill,n.x+n.w-1,n.y,n.h,theme::SidebarEdge);
+                const unsigned slots=unsigned(n.h>24?(n.h-24)/35:1),first=active>=slots?active-slots+1:0;
                 for(unsigned i=first;i<sections.count&&i<first+slots;++i){
-                    GdiRect r{n.x+7,n.y+12+int(i-first)*35,n.w-14,30};
-                    if(i==active){g.paint(r,0xbddce9);g.fill(r.x,r.y,3,r.h,desktop::color(session.prefs.accent));}
+                    GdiRect r{n.x+6,n.y+10+int(i-first)*35,n.w-13,30};
+                    if(i==active){
+                        theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
+                        theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                    }
                     icons::application(g.fill,r.x+5,r.y+4,sections.rows[i].iconProgram,22);
-                    g.caption(r.x+32,r.y+8,r.w-32,0x20364a,sections.rows[i].name);
+                    g.caption(r.x+30,r.y+7,r.w-31,i==active?theme::SelectedText:theme::TextPrimary,sections.rows[i].name);
                 }
             }
-            g.fill(b.x,b.y,b.w,2,desktop::color(session.prefs.accent));
-            g.caption(b.x,b.y+11,b.w-120,0x20364a,detail&&valid?selectedName:title);
-            api->gui->button(viewButton(b),drivers?"Devices F2":"Drivers F2",true);
+            theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
+            g.caption(b.x,b.y+10,b.w-120,theme::TextPrimary,detail&&valid?selectedName:title);
+            api->gui->button(viewButton(b),drivers?"Devices [F2]":"Drivers [F2]",true);
             if(detail&&valid){
                 const unsigned per=rows();if(detailTop>=info.n)detailTop=0;
                 for(unsigned i=detailTop;i<info.n&&i<detailTop+per;++i){
-                    auto r=row(b,i-detailTop);g.caption(r.x+5,r.y+4,r.w-8,0x20364a,info.text[i]);
+                    auto r=row(b,i-detailTop);g.caption(r.x+5,r.y+4,r.w-8,theme::TextPrimary,info.text[i]);
                 }
             }else{
                 const int a=b.w*(drivers?40:53)/100,c=b.w*(drivers?73:70)/100;
-                g.fill(b.x,b.y+28,b.w,19,0xd6e3ec);
-                g.caption(b.x+5,b.y+31,a-6,0x20364a,drivers?"Driver":"Device");
-                g.caption(b.x+a,b.y+31,c-a,0x20364a,drivers?"State":"Bus");
-                g.caption(b.x+c,b.y+31,b.w-c,0x20364a,drivers?"Next boot":"Status");
+                theme::gradientV(g.fill,b.x,b.y+28,b.w,19,theme::PanelBg,theme::HeaderBg);
+                theme::outline(g.fill,b.x,b.y+28,b.w,19,theme::HeaderLine);
+                g.caption(b.x+6,b.y+31,a-8,theme::TextMuted,drivers?"Driver":"Device");
+                g.caption(b.x+a,b.y+31,c-a,theme::TextMuted,drivers?"State":"Bus");
+                g.caption(b.x+c,b.y+31,b.w-c-4,theme::TextMuted,drivers?"Next boot":"Status");
                 for(unsigned i=top;i<count()&&i<top+rows();++i){
                     Record d{};driver::Record r{};
                     if((drivers?user::driverRead(i,r):user::deviceRead(i,d))!=user::Ok)continue;
-                    auto rowRect=row(b,i-top);g.paint(rowRect,i==cursor?0xbddce9:i%2?0xe8eef3:0xf8fafc);
-                    g.caption(rowRect.x+5,rowRect.y+4,a-10,0x20364a,drivers?module::filename(module::Id(r.id)):name(d));
-                    g.caption(rowRect.x+a,rowRect.y+4,c-a,0x20364a,drivers?driverState(r.state):busName(d.bus));
-                    g.caption(rowRect.x+c,rowRect.y+4,rowRect.w-c,drivers?(r.state==driver::Loaded?0x17614d:0x55697a):(d.state==Ready?0x17614d:0x55697a),
-                        drivers?(r.flags&(driver::Required|driver::BootBuiltin)?"Required":r.nextEnabled?"On":"Off"):stateName(d.state));
+                    auto rowRect=row(b,i-top);
+                    g.paint(rowRect,i==cursor?theme::SelectedRowBg:i%2?theme::RowOdd:theme::RowEven);
+                    if(i==cursor)g.fill(rowRect.x,rowRect.y,3,rowRect.h,theme::SelectedRowBar);
+                    g.caption(rowRect.x+6,rowRect.y+4,a-10,theme::TextPrimary,drivers?module::filename(module::Id(r.id)):name(d));
+                    g.caption(rowRect.x+a,rowRect.y+4,c-a,theme::TextPrimary,drivers?driverState(r.state):busName(d.bus));
+                    const char* statusLabel=drivers?(r.flags&(driver::Required|driver::BootBuiltin)?"Required":r.nextEnabled?"On":"Off"):stateName(d.state);
+                    const bool isOk=drivers?(r.state==driver::Loaded):(d.state==Ready);
+                    const bool isErr=!drivers && (d.state==DriverFailed||d.state==Offline||d.state==DriverMissing);
+                    const bool isWarn=!drivers && (d.state==Detected||d.state==ResourcesPending);
+                    const int pw=rowRect.w-c-8;
+                    if(pw>=48){
+                        const unsigned pBg=isOk?theme::PillOkBg:isErr?theme::PillErrBg:isWarn?theme::PillWarnBg:theme::PillNeutralBg;
+                        const unsigned pBd=isOk?theme::PillOkBorder:isErr?theme::PillErrBorder:isWarn?theme::PillWarnBorder:theme::PillNeutralBorder;
+                        const unsigned pTx=isOk?theme::PillOkText:isErr?theme::PillErrText:isWarn?theme::PillWarnText:theme::PillNeutralText;
+                        const int pillW=pw<90?pw:90;
+                        theme::pillBox(g.fill,rowRect.x+c,rowRect.y+3,pillW,rowRect.h-6,pBg,pBd);
+                        g.caption(rowRect.x+c+5,rowRect.y+4,pillW-8,pTx,statusLabel);
+                    }else{
+                        g.caption(rowRect.x+c,rowRect.y+4,rowRect.w-c,isOk?theme::PillOkText:isErr?theme::PillErrText:theme::TextMuted,statusLabel);
+                    }
                 }
             }
             if(drivers){

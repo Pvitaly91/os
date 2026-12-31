@@ -1,5 +1,6 @@
 #include "apps/user_api.hpp"
 #include "fs/files.hpp"
+#include <string.h>
 
 // A normal independent read-only utility; no UI, kernel pointers or shared
 // Session. The argument is a NUL-terminated UTF-8 absolute path.
@@ -14,6 +15,18 @@ extern "C" void app_main(unsigned) {
     const char* input=n?path:"C:\\HELLO.TXT";
     if (n>sizeof path || (n && path[n-1])) { log("FILEINFO BAD ARGUMENT\r\n"); user::exit(uint32_t(Error::invalid)); }
     for (unsigned i=0;i+1<n;++i) if (!path[i]) { log("FILEINFO BAD ARGUMENT\r\n"); user::exit(uint32_t(Error::invalid)); }
+    // Deterministic diagnostic fixture: concurrent readers must never see a torn file.
+    if(n>9 && !memcmp(path,"--verify ",9)){
+        auto* data=static_cast<uint8_t*>(allocate(MaxTransfer));
+        if(!data)user::exit(1);
+        bool ok=true;input=path+9;
+        for(unsigned round=0;round<32&&ok;++round){
+            uint32_t got=0;const ReadRequest r{address(input),address(data),MaxTransfer,address(&got),0,0};
+            ok=invoke(Call::FileRead,address(&r))==Ok&&got==MaxTransfer;
+            for(unsigned i=0;i<got&&ok;++i)ok=data[i]==uint8_t(i*13u+(i>>8));
+        }
+        release(data);log(ok?"FILEINFO VERIFY PASS\r\n":"FILEINFO VERIFY ERROR\r\n");user::exit(ok?Ok:1);
+    }
     FileInfo file{};
     const StatRequest r{address(input),address(&file)};
     const auto rc=invoke(Call::FileStat,address(&r));

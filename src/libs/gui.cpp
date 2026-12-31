@@ -2,6 +2,7 @@
 #include "edit_field.h"
 #include "file_dialog.hpp"
 #include "context_menu.hpp"
+#include "apps/ui_theme.hpp"
 #include <stddef.h>
 
 namespace {
@@ -50,9 +51,8 @@ void overlay(GuiWindow* w){transfer(GuiOverlay,w);}
 void button(Rect r,const char* text,int active) {
     if(!text || r.w<10 || r.h<12 || r.w>16384 || r.h>16384 ||
        r.x< -16384 || r.x>16384 || r.y< -16384 || r.y>16384)return;
-    g->paint(r,active?0xdfe9f2:0xeef1f4);
-    g->fill(r.x,r.y+r.h-1,r.w,1,0xaebdca);
-    g->label(r.x+5,r.y+(r.h-GUI_FONT_H)/2,r.w-10,active?0x23394f:0x84939f,text);
+    os::app::theme::buttonBox(g->fill,r.x,r.y,r.w,r.h,active!=0);
+    g->label(r.x+5,r.y+(r.h-GUI_FONT_H)/2,r.w-10,active?os::app::theme::TextPrimary:os::app::theme::TextDisabled,text);
 }
 int hit(Rect r,int x,int y){return r.contains(x,y);}
 struct Prompt {
@@ -82,22 +82,24 @@ bool paintDialog(const GuiWindow* win,const TuiDialog* p) {
     if(broker && !transfer(GuiOverlay,&w))return false;
     const Prompt l(w.frame);
     const Rect r=l.r;
-    g->paint({r.x+4,r.y+4,r.w,r.h},0x9daebb);
-    g->paint(r,0x344b60);g->paint({r.x+1,r.y+26,r.w-2,r.h-27},0xf5f8fb);
-    g->paint({r.x+1,r.y+1,r.w-2,25},0x304e69);
-    g->caption(r.x+9,r.y+8,r.w-18,0xffffff,p->title);
-    g->caption(r.x+12,r.y+43,r.w-24,0x253b50,p->message);
-    if(p->detail)g->label(r.x+12,r.y+65,r.w-24,0x546a7d,p->detail);
+    g->paint({r.x+4,r.y+4,r.w,r.h},0x6f8798);
+    g->paint(r,os::app::theme::WindowBorder);g->paint({r.x+1,r.y+26,r.w-2,r.h-27},os::app::theme::WindowBody);
+    os::app::theme::gradientV(g->fill,r.x+1,r.y+1,r.w-2,25,os::app::theme::WindowTitleTop,os::app::theme::WindowTitleBot);
+    os::app::theme::hline(g->fill,r.x+1,r.y+1,r.w-2,os::app::theme::WindowTitleLine);
+    g->caption(r.x+9,r.y+8,r.w-18,os::app::theme::WindowTitleText,p->title);
+    g->caption(r.x+12,r.y+43,r.w-24,os::app::theme::TextPrimary,p->message);
+    if(p->detail)g->label(r.x+12,r.y+65,r.w-24,os::app::theme::TextMuted,p->detail);
     unsigned n;
     if(edit_length(p->edit,&n)) {
-        Rect b=l.box;g->paint(b,0xffffff);
+        Rect b=l.box;g->paint(b,os::app::theme::InputBg);
+        os::app::theme::outline(g->fill,b.x,b.y,b.w,b.h,os::app::theme::BorderSoft);
         unsigned start=first_cell(p->edit,(b.w-12)/GUI_FONT_W);
-        g->caption(b.x+6,b.y+10,b.w-12,0x253b50,p->edit->data+start);
-        g->fill(b.x+6+int(p->edit->cursor-start)*GUI_FONT_W,b.y+25,8,1,0x327da7);
+        g->caption(b.x+6,b.y+10,b.w-12,os::app::theme::TextPrimary,p->edit->data+start);
+        g->fill(b.x+6+int(p->edit->cursor-start)*GUI_FONT_W,b.y+25,8,1,os::app::theme::SelectedRowBar);
     }
     button(l.cancel,"Cancel",1);button(l.accept,p->action,1);
     Rect focus=p->acceptFocused?l.accept:l.cancel;
-    g->fill(focus.x,focus.y+focus.h-2,focus.w,2,0x327da7);
+    g->fill(focus.x+2,focus.y+focus.h-3,focus.w-4,2,os::app::theme::SelectedRowBar);
     if(p->flags&TUI_INSPECT_PATH)button(l.inspect,"Full path F2",1);
     return !broker || transfer(GuiPresent,&w);
 }

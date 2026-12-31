@@ -1,4 +1,4 @@
-﻿# The same finite registry is compiled into the kernel and host tools.
+# The same finite registry is compiled into the kernel and host tools.
 function Get-ModuleSpecs {
     $seen=@{}
     foreach ($line in Get-Content -LiteralPath "$PSScriptRoot\..\src\core\modules.def") {
@@ -17,6 +17,7 @@ function Get-ModuleSpecs {
         if ($name -ceq 'FILES.APP') { $stem='manager' }
         $entry=if ($role -eq 'Driver') { 'driver_main' } elseif ($role -eq 'Panel') { 'panel_main' } elseif ($role -eq 'Library') { "$($stem)_main" } else { 'app_main' }
         $source=if ($role -eq 'Driver') { "platform/x86/drivers/$stem.c" } elseif ($role -eq 'Library') { "src/libs/$stem.c" } else { "src/apps/$stem.cpp" }
+        if ($name -ceq 'SYSTEM.LIB') { $source='src/libs/system_lib.cpp'; $stem='system_lib'; $entry='system_main' }
         if ($name -ceq 'GUI.LIB') { $source='src/libs/gui.cpp' }
         if ($name -ceq 'CLIPBRD.LIB') { $source='src/libs/clipbrd_lib.cpp'; $stem='clipbrd_lib'; $entry='clipbrd_main' }
         [pscustomobject]@{ Name=$name; Role=$role; Folder=$folder; Base=$address; Stem=$stem; Source=$source; Entry=$entry }
@@ -35,6 +36,16 @@ function Test-PreModuleBuild([string]$Guest,[string]$Name,[int]$Abi) {
     return $match.Success -and [int]$match.Groups[1].Value -lt $Abi -and
         !(Select-String -LiteralPath $manifest -Pattern ('  guest\\'+[regex]::Escape($Name)+'$') -Quiet) -and
         !(Test-Path -LiteralPath (Join-Path $Guest $Name))
+}
+# Old immutable manifests did not advertise SYSTEM.LIB. A new manifest with
+# the API marker must contain it (absence is a build integrity failure).
+function Test-PreSystemLibBuild([string]$Guest) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    return (Test-Path -LiteralPath $manifest -PathType Leaf) -and (Test-Path -LiteralPath $version -PathType Leaf) -and
+        !(Select-String -LiteralPath $version -Pattern '^Unified System API:' -Quiet) -and
+        !(Select-String -LiteralPath $manifest -Pattern '  guest\\SYSTEM\.LIB$' -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest 'SYSTEM.LIB'))
 }
 function Test-PreClipboardBuild([string]$Guest) { Test-PreModuleBuild $Guest 'CLIPBRD.APP' 25 }
 function Test-PreClipboardLibBuild([string]$Guest) { Test-PreModuleBuild $Guest 'CLIPBRD.LIB' 26 }

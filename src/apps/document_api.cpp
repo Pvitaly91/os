@@ -1,5 +1,6 @@
 #include "document_api.hpp"
 #include "user_libraries.hpp"
+#include "system_memory.hpp"
 #include "file_dialog_api.hpp"
 #include <string.h>
 
@@ -7,6 +8,10 @@ namespace os::app {
 namespace {
 using namespace user;
 Session session{};
+SystemMemoryAdapter systemMemory{};
+void* unifiedAllocate(uint32_t bytes){return systemMemory.allocate(bytes);}
+int unifiedRelease(void* p){return systemMemory.release(p);}
+void unifiedStats(MemoryStats* out){systemMemory.stats(out);}
 Services api{};
 OsConio conio{};
 OsTui tui{};
@@ -73,7 +78,7 @@ Error list(const Path& p,Visitor visit,void* context) {
     // Directory pages must not consume a large part of the shared user stack.
     // Under memory pressure fall back to a single entry without extra heap.
     FileInfo local{};
-    struct Page {FileInfo* rows;~Page(){if(rows)user::release(rows);}} page{static_cast<FileInfo*>(user::allocate(sizeof(FileInfo)*MaxEntries))};
+    struct Page {FileInfo* rows;~Page(){if(rows)unifiedRelease(rows);}} page{static_cast<FileInfo*>(unifiedAllocate(sizeof(FileInfo)*MaxEntries))};
     FileInfo* rows=page.rows?page.rows:&local;
     const uint32_t capacity=page.rows?MaxEntries:1;
     ListResult result{};uint32_t first=0;
@@ -101,7 +106,7 @@ Error copyFile(const Path& src,const Path& dst,Replace replace,Error* primary) {
     uint32_t e=0;auto rc=call(Call::FileCopy,CopyRequest{address(src.text()),address(dst.text()),uint32_t(replace==Replace::yes),address(&e)});
     if(primary)*primary=status(e);return status(rc);
 }
-const OsMemory memory{allocate,release,stats};
+const OsMemory memory{unifiedAllocate,unifiedRelease,unifiedStats};
 void field(int x,int y,int width,unsigned attr,const char* text) {
     char b[81];if(width<1 || width>80)return;
     strcopy(b,text,unsigned(width)+1);call(systemClient?Call::ConsoleField:Call::DocField,FieldRequest{x,y,width,attr,address(b)});

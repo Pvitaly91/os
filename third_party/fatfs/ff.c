@@ -465,6 +465,12 @@ typedef struct {	/* Open object identifier with status */
 #error Wrong FF_VOLUMES setting
 #endif
 static FATFS *FatFs[FF_VOLUMES];	/* Pointer to the filesystem objects (logical drives) */
+int f_exchange_context(BYTE volume,FATFS* expected,FATFS* replacement)
+{
+	if(volume>=FF_VOLUMES||!expected||!replacement||FatFs[volume]!=expected||
+	   expected->pdrv!=volume||replacement->pdrv!=volume||replacement->id!=expected->id)return 0;
+	FatFs[volume]=replacement;return 1;
+}
 static WORD Fsid;					/* Filesystem mount ID */
 
 #if FF_FS_RPATH
@@ -1057,27 +1063,53 @@ static void clear_share (	/* Clear all lock entries of the volume */
 /* Move/Flush disk access window in the filesystem object                */
 /*-----------------------------------------------------------------------*/
 #if !FF_FS_READONLY
-static FRESULT sync_window (	/* Returns FR_OK or FR_DISK_ERR */
-	FATFS* fs			/* Filesystem object */
-)
+/* Flush allocation windows independently. A dirty directory alias is an
+   invariant violation; clean aliases are invalidated before writeback. */
+static FRESULT sync_allocation_window(FATFS* fs, int bitmap)
 {
-	FRESULT res = FR_OK;
-
-
-	if (fs->wflag) {	/* Is the disk access window dirty? */
-		if (disk_write(fs->pdrv, fs->win, fs->winsect, 1) == RES_OK) {	/* Write it back into the volume */
-			fs->wflag = 0;	/* Clear window dirty flag */
-			if (fs->winsect - fs->fatbase < fs->fsize) {	/* Is it in the 1st FAT? */
-				if (fs->n_fats == 2) disk_write(fs->pdrv, fs->win, fs->winsect + fs->fsize, 1);	/* Reflect it to 2nd FAT if needed */
-			}
-		} else {
-			res = FR_DISK_ERR;
-		}
+	BYTE* dirty = &fs->fat_dirty;
+	LBA_t sect = fs->fatsect;
+	BYTE* data = fs->fatwin;
+#if FF_FS_EXFAT
+	if (bitmap) {
+		dirty = &fs->bitmap_dirty; sect = fs->bitmapsect; data = fs->bitmapwin;
 	}
-	return res;
+#else
+	(void)bitmap;
+#endif
+	if (!*dirty) return FR_OK;
+	if (fs->winsect == sect) {
+		if (fs->wflag) return FR_INT_ERR;
+		fs->winsect = (LBA_t)0 - 1;
+	}
+	if (disk_write(fs->pdrv, data, sect, 1) != RES_OK) return FR_DISK_ERR;
+	if (!bitmap && fs->n_fats == 2 &&
+		disk_write(fs->pdrv, data, sect + fs->fsize, 1) != RES_OK) return FR_DISK_ERR;
+	*dirty = 0;
+	return FR_OK;
+}
+
+static FRESULT sync_window(FATFS* fs)
+{
+	FRESULT res = sync_allocation_window(fs, 0);
+#if FF_FS_EXFAT
+	if (res == FR_OK) res = sync_allocation_window(fs, 1);
+#endif
+	if (res != FR_OK) return res;
+	if (fs->wflag) {
+		if (disk_write(fs->pdrv, fs->win, fs->winsect, 1) != RES_OK) return FR_DISK_ERR;
+		if (fs->fatsect == fs->winsect) fs->fatsect = (LBA_t)0 - 1;
+#if FF_FS_EXFAT
+		if (fs->bitmapsect == fs->winsect) fs->bitmapsect = (LBA_t)0 - 1;
+#endif
+		if (fs->winsect - fs->fatbase < fs->fsize && fs->n_fats == 2 &&
+			disk_write(fs->pdrv, fs->win, fs->winsect + fs->fsize, 1) != RES_OK)
+			return FR_DISK_ERR;
+		fs->wflag = 0;
+	}
+	return FR_OK;
 }
 #endif
-
 
 static FRESULT move_window (	/* Returns FR_OK or FR_DISK_ERR */
 	FATFS* fs,		/* Filesystem object */
@@ -1086,6 +1118,19 @@ static FRESULT move_window (	/* Returns FR_OK or FR_DISK_ERR */
 {
 	FRESULT res = FR_OK;
 
+#if !FF_FS_READONLY
+	/* A directory access can now hit its retained window even after an
+	   allocation mutation. Preserve the legacy allocation-before-directory
+	   barrier at that transition as well. */
+	if (fs->fat_dirty
+#if FF_FS_EXFAT
+	    || fs->bitmap_dirty
+#endif
+	   ) {
+		res = sync_window(fs);
+		if (res != FR_OK) return res;
+	}
+#endif
 
 	if (sect != fs->winsect) {	/* Window offset changed? */
 #if !FF_FS_READONLY
@@ -1102,8 +1147,59 @@ static FRESULT move_window (	/* Returns FR_OK or FR_DISK_ERR */
 	return res;
 }
 
+/* Independent FAT and allocation bitmap windows. The common barriers retain
+   legacy write ordering when switching metadata classes/sectors. */
+static const BYTE* read_allocation_window(FATFS* fs, LBA_t sect, int bitmap)
+{
+	LBA_t* cached = &fs->fatsect;
+	BYTE* data = fs->fatwin;
+#if FF_FS_EXFAT
+	if (bitmap) { cached = &fs->bitmapsect; data = fs->bitmapwin; }
+#else
+	(void)bitmap;
+#endif
+	if (sect == fs->winsect) return fs->win;
+#if !FF_FS_READONLY
+	if (*cached != sect || fs->wflag
+#if FF_FS_EXFAT
+	    || (bitmap ? fs->fat_dirty : fs->bitmap_dirty)
+#endif
+	   ) {
+		if (sync_window(fs) != FR_OK) return 0;
+	}
+#endif
+	if (*cached != sect) {
+		if (disk_read(fs->pdrv, data, sect, 1) != RES_OK) {
+			*cached = (LBA_t)0 - 1; return 0;
+		}
+		*cached = sect;
+	}
+	return data;
+}
 
-
+#if !FF_FS_READONLY
+static BYTE* write_allocation_window(FATFS* fs, LBA_t sect, int bitmap)
+{
+	const BYTE* source = read_allocation_window(fs, sect, bitmap);
+	LBA_t* cached = &fs->fatsect;
+	BYTE* data = fs->fatwin;
+	BYTE* dirty = &fs->fat_dirty;
+#if FF_FS_EXFAT
+	if (bitmap) { cached = &fs->bitmapsect; data = fs->bitmapwin; dirty = &fs->bitmap_dirty; }
+#endif
+	if (!source) return 0;
+	/* A generic clean/dirty alias can exist after mount or a free-space
+	   scan. Transfer ownership only after its old write barrier. */
+	if (source == fs->win) {
+		if (sync_window(fs) != FR_OK) return 0;
+		memcpy(data, fs->win, SS(fs));
+		*cached = sect;
+		fs->winsect = (LBA_t)0 - 1;
+	}
+	*dirty = 1;
+	return data;
+}
+#endif
 
 #if !FF_FS_READONLY
 /*-----------------------------------------------------------------------*/
@@ -1129,7 +1225,7 @@ static FRESULT sync_fs (	/* Returns FR_OK or FR_DISK_ERR */
 				st_32(fs->win + FSI_Free_Count, fs->free_clst);	/* Number of free clusters */
 				st_32(fs->win + FSI_Nxt_Free, fs->last_clst);	/* Last allocated culuster */
 				st_32(fs->win + FSI_TrailSig, 0xAA550000);		/* Trailing signature */
-				disk_write(fs->pdrv, fs->win, fs->winsect = fs->volbase + 1, 1);	/* Write it into the FSInfo sector (Next to VBR) */
+				if (disk_write(fs->pdrv, fs->win, fs->winsect = fs->volbase + 1, 1) != RES_OK) { fs->fsi_flag = 1; return FR_DISK_ERR; }	/* Write it into the FSInfo sector (Next to VBR) */
 			}
 #if FF_FS_EXFAT
 			else if (fs->fs_type == FS_EXFAT) {	/* exFAT: Update PercInUse field in BPB */
@@ -1138,7 +1234,7 @@ static FRESULT sync_fs (	/* Returns FR_OK or FR_DISK_ERR */
 
 					if (fs->win[BPB_PercInUseEx] != perc_inuse) {	/* Write it back into VBR if needed */
 						fs->win[BPB_PercInUseEx] = perc_inuse;
-						disk_write(fs->pdrv, fs->win, fs->winsect, 1);
+						if (disk_write(fs->pdrv, fs->win, fs->winsect, 1) != RES_OK) { fs->fsi_flag = 1; return FR_DISK_ERR; }
 					}
 				}
 			}
@@ -1183,6 +1279,7 @@ static DWORD get_fat (		/* 0xFFFFFFFF:Disk error, 1:Internal error, 2..0x7FFFFFF
 {
 	UINT wc, bc;
 	DWORD val;
+	const BYTE* win;
 	FATFS *fs = obj->fs;
 
 
@@ -1195,21 +1292,21 @@ static DWORD get_fat (		/* 0xFFFFFFFF:Disk error, 1:Internal error, 2..0x7FFFFFF
 		switch (fs->fs_type) {
 		case FS_FAT12 :
 			bc = (UINT)clst; bc += bc / 2;
-			if (move_window(fs, fs->fatbase + (bc / SS(fs))) != FR_OK) break;
-			wc = fs->win[bc++ % SS(fs)];		/* Get 1st byte of the entry */
-			if (move_window(fs, fs->fatbase + (bc / SS(fs))) != FR_OK) break;
-			wc |= fs->win[bc % SS(fs)] << 8;	/* Merge 2nd byte of the entry */
+			if (!(win = read_allocation_window(fs, fs->fatbase + (bc / SS(fs)), 0))) break;
+			wc = win[bc++ % SS(fs)];		/* Get 1st byte of the entry */
+			if (!(win = read_allocation_window(fs, fs->fatbase + (bc / SS(fs)), 0))) break;
+			wc |= win[bc % SS(fs)] << 8;	/* Merge 2nd byte of the entry */
 			val = (clst & 1) ? (wc >> 4) : (wc & 0xFFF);	/* Adjust bit position */
 			break;
 
 		case FS_FAT16 :
-			if (move_window(fs, fs->fatbase + (clst / (SS(fs) / 2))) != FR_OK) break;
-			val = ld_16(fs->win + clst * 2 % SS(fs));		/* Simple WORD array */
+			if (!(win = read_allocation_window(fs, fs->fatbase + (clst / (SS(fs) / 2)), 0))) break;
+			val = ld_16(win + clst * 2 % SS(fs));		/* Simple WORD array */
 			break;
 
 		case FS_FAT32 :
-			if (move_window(fs, fs->fatbase + (clst / (SS(fs) / 4))) != FR_OK) break;
-			val = ld_32(fs->win + clst * 4 % SS(fs)) & 0x0FFFFFFF;	/* Simple DWORD array but mask out upper 4 bits */
+			if (!(win = read_allocation_window(fs, fs->fatbase + (clst / (SS(fs) / 4)), 0))) break;
+			val = ld_32(win + clst * 4 % SS(fs)) & 0x0FFFFFFF;	/* Simple DWORD array but mask out upper 4 bits */
 			break;
 #if FF_FS_EXFAT
 		case FS_EXFAT :
@@ -1229,8 +1326,8 @@ static DWORD get_fat (		/* 0xFFFFFFFF:Disk error, 1:Internal error, 2..0x7FFFFFF
 					if (obj->n_frag != 0) {	/* Is it on the growing edge? */
 						val = 0x7FFFFFFF;	/* Generate EOC */
 					} else {
-						if (move_window(fs, fs->fatbase + (clst / (SS(fs) / 4))) != FR_OK) break;
-						val = ld_32(fs->win + clst * 4 % SS(fs)) & 0x7FFFFFFF;
+						if (!(win = read_allocation_window(fs, fs->fatbase + (clst / (SS(fs) / 4)), 0))) break;
+						val = ld_32(win + clst * 4 % SS(fs)) & 0x7FFFFFFF;
 					}
 					break;
 				}
@@ -1261,7 +1358,7 @@ static FRESULT put_fat (	/* FR_OK(0):succeeded, !=0:error */
 )
 {
 	UINT bc;
-	BYTE *p;
+	BYTE *p, *win;
 	FRESULT res = FR_INT_ERR;
 
 
@@ -1269,36 +1366,32 @@ static FRESULT put_fat (	/* FR_OK(0):succeeded, !=0:error */
 		switch (fs->fs_type) {
 		case FS_FAT12:
 			bc = (UINT)clst; bc += bc / 2;	/* bc: byte offset of the entry */
-			res = move_window(fs, fs->fatbase + (bc / SS(fs)));
-			if (res != FR_OK) break;
-			p = fs->win + bc++ % SS(fs);
+			if (!(win = write_allocation_window(fs, fs->fatbase + (bc / SS(fs)), 0))) { res = FR_DISK_ERR; break; }
+			res = FR_OK;
+			p = win + bc++ % SS(fs);
 			*p = (clst & 1) ? ((*p & 0x0F) | ((BYTE)val << 4)) : (BYTE)val;	/* Update 1st byte */
-			fs->wflag = 1;
-			res = move_window(fs, fs->fatbase + (bc / SS(fs)));
-			if (res != FR_OK) break;
-			p = fs->win + bc % SS(fs);
+			if (!(win = write_allocation_window(fs, fs->fatbase + (bc / SS(fs)), 0))) { res = FR_DISK_ERR; break; }
+			res = FR_OK;
+			p = win + bc % SS(fs);
 			*p = (clst & 1) ? (BYTE)(val >> 4) : ((*p & 0xF0) | ((BYTE)(val >> 8) & 0x0F));	/* Update 2nd byte */
-			fs->wflag = 1;
 			break;
 
 		case FS_FAT16:
-			res = move_window(fs, fs->fatbase + (clst / (SS(fs) / 2)));
-			if (res != FR_OK) break;
-			st_16(fs->win + clst * 2 % SS(fs), (WORD)val);	/* Simple WORD array */
-			fs->wflag = 1;
+			if (!(win = write_allocation_window(fs, fs->fatbase + (clst / (SS(fs) / 2)), 0))) { res = FR_DISK_ERR; break; }
+			res = FR_OK;
+			st_16(win + clst * 2 % SS(fs), (WORD)val);	/* Simple WORD array */
 			break;
 
 		case FS_FAT32:
 #if FF_FS_EXFAT
 		case FS_EXFAT:
 #endif
-			res = move_window(fs, fs->fatbase + (clst / (SS(fs) / 4)));
-			if (res != FR_OK) break;
+			if (!(win = write_allocation_window(fs, fs->fatbase + (clst / (SS(fs) / 4)), 0))) { res = FR_DISK_ERR; break; }
+			res = FR_OK;
 			if (!FF_FS_EXFAT || fs->fs_type != FS_EXFAT) {
-				val = (val & 0x0FFFFFFF) | (ld_32(fs->win + clst * 4 % SS(fs)) & 0xF0000000);
+				val = (val & 0x0FFFFFFF) | (ld_32(win + clst * 4 % SS(fs)) & 0xF0000000);
 			}
-			st_32(fs->win + clst * 4 % SS(fs), val);
-			fs->wflag = 1;
+			st_32(win + clst * 4 % SS(fs), val);
 			break;
 		}
 	}
@@ -1326,6 +1419,7 @@ static DWORD find_bitmap (	/* 0:Not found, 2..:Cluster block found, 0xFFFFFFFF:D
 )
 {
 	BYTE bm, bv;
+	const BYTE* win;
 	UINT i;
 	DWORD val, scl, ctr;
 
@@ -1334,11 +1428,11 @@ static DWORD find_bitmap (	/* 0:Not found, 2..:Cluster block found, 0xFFFFFFFF:D
 	if (clst >= fs->n_fatent - 2) clst = 0;
 	scl = val = clst; ctr = 0;
 	for (;;) {
-		if (move_window(fs, fs->bitbase + val / 8 / SS(fs)) != FR_OK) return 0xFFFFFFFF;
+		if (!(win = read_allocation_window(fs, fs->bitbase + val / 8 / SS(fs), 1))) return 0xFFFFFFFF;
 		i = val / 8 % SS(fs); bm = 1 << (val % 8);
 		do {
 			do {
-				bv = fs->win[i] & bm; bm <<= 1;		/* Get bit value */
+				bv = win[i] & bm; bm <<= 1;		/* Get bit value */
 				if (++val >= fs->n_fatent - 2) {	/* Next cluster (with wrap-around) */
 					val = 0; bm = 0; i = SS(fs);
 				}
@@ -1366,7 +1460,7 @@ static FRESULT change_bitmap (
 	int bv		/* bit value to be set (0 or 1) */
 )
 {
-	BYTE bm;
+	BYTE bm, *win;
 	UINT i;
 	LBA_t sect;
 
@@ -1376,12 +1470,11 @@ static FRESULT change_bitmap (
 	i = clst / 8 % SS(fs);					/* Byte offset in the sector */
 	bm = 1 << (clst % 8);					/* Bit mask in the byte */
 	for (;;) {
-		if (move_window(fs, sect++) != FR_OK) return FR_DISK_ERR;
+		if (!(win = write_allocation_window(fs, sect++, 1))) return FR_DISK_ERR;
 		do {
 			do {
-				if (bv == (int)((fs->win[i] & bm) != 0)) return FR_INT_ERR;	/* Is the bit expected value? */
-				fs->win[i] ^= bm;	/* Flip the bit */
-				fs->wflag = 1;
+				if (bv == (int)((win[i] & bm) != 0)) return FR_INT_ERR;	/* Is the bit expected value? */
+				win[i] ^= bm;	/* Flip the bit */
 				if (--ncl == 0) return FR_OK;	/* All bits processed? */
 			} while (bm <<= 1);		/* Next bit */
 			bm = 1;
@@ -1566,6 +1659,7 @@ static DWORD create_chain (	/* 0:No free cluster, 1:Internal error, 0xFFFFFFFF:D
 	if (fs->fs_type == FS_EXFAT) {	/* On the exFAT volume */
 		ncl = find_bitmap(fs, scl, 1);				/* Find a free cluster */
 		if (ncl == 0 || ncl == 0xFFFFFFFF) return ncl;	/* No free cluster or hard error? */
+		if (disk_reserve_cluster(fs->pdrv,ncl,1)!=RES_OK) return 0xFFFFFFFF;
 		res = change_bitmap(fs, ncl, 1, 1);			/* Mark the cluster 'in use' */
 		if (res == FR_INT_ERR) return 1;
 		if (res == FR_DISK_ERR) return 0xFFFFFFFF;
@@ -1615,6 +1709,7 @@ static DWORD create_chain (	/* 0:No free cluster, 1:Internal error, 0xFFFFFFFF:D
 				if (ncl == scl) return 0;		/* No free cluster found? */
 			}
 		}
+		if (disk_reserve_cluster(fs->pdrv,ncl,1)!=RES_OK) return 0xFFFFFFFF;
 		res = put_fat(fs, ncl, 0xFFFFFFFF);		/* Mark the new cluster 'EOC' */
 		if (res == FR_OK && clst != 0) {
 			res = put_fat(fs, clst, ncl);		/* Link it from the previous one if needed */
@@ -1623,6 +1718,9 @@ static DWORD create_chain (	/* 0:No free cluster, 1:Internal error, 0xFFFFFFFF:D
 
 	if (res == FR_OK) {			/* Update allocation information if the function succeeded */
 		fs->last_clst = ncl;
+		/* A private allocation context cannot publish a stale global free
+		   count. Force the FSInfo/percent marker to unknown in its redo. */
+		if (disk_transaction_active(fs->pdrv)) {fs->free_clst=0xFFFFFFFF;fs->fsi_flag |= 1;}
 		if (fs->free_clst > 0 && fs->free_clst <= fs->n_fatent - 2) {
 			fs->free_clst--;
 			fs->fsi_flag |= 1;
@@ -3382,7 +3480,11 @@ static UINT check_fs (	/* 0:FAT/FAT32 VBR, 1:exFAT VBR, 2:Not FAT and valid BS, 
 	BYTE b;
 
 
-	fs->wflag = 0; fs->winsect = (LBA_t)0 - 1;		/* Invaidate window */
+	fs->wflag = 0; fs->winsect = (LBA_t)0 - 1;
+	fs->fatsect = (LBA_t)0 - 1; fs->fat_dirty = 0;
+#if FF_FS_EXFAT
+	fs->bitmapsect = (LBA_t)0 - 1; fs->bitmap_dirty = 0;
+#endif		/* Invaidate window */
 	if (move_window(fs, sect) != FR_OK) return 4;	/* Load the boot sector */
 	sign = ld_16(fs->win + BS_55AA);
 #if FF_FS_EXFAT
@@ -4004,6 +4106,36 @@ FRESULT f_open (
 /* API: Read File                                                        */
 /*-----------------------------------------------------------------------*/
 
+/* OS extension: resolve a read-only handle to sectors under the existing
+   volume transaction. No data is exposed until all sector-cache pins succeed.
+   f_lseek initializes the current cluster for the first byte, including at
+   cluster boundaries, and the mapping follows FatFs' own FAT/exFAT logic. */
+FRESULT f_readmap (FIL* fp, FSIZE_t offset, UINT bytes, LBA_t* sectors, UINT capacity, UINT* count, UINT* actual)
+{
+    FATFS* fs; FRESULT res; DWORD clst; UINT n, csect, need;
+    *count=0; *actual=0;
+    res=validate(&fp->obj,&fs);
+    if(res!=FR_OK || !(fp->flag&FA_READ) || (fp->flag&FA_WRITE) || offset>fp->obj.objsize)return FR_INVALID_PARAMETER;
+    if(bytes>fp->obj.objsize-offset)bytes=(UINT)(fp->obj.objsize-offset);
+    if(!bytes)return FR_OK;
+    if(bytes>capacity*SS(fs)-(UINT)(offset%SS(fs)))return FR_INVALID_PARAMETER;
+    need=(bytes+(UINT)(offset%SS(fs))+SS(fs)-1)/SS(fs);
+    res=f_lseek(fp,offset+1);
+    if(res!=FR_OK)return res;
+    clst=fp->clust;csect=(UINT)(offset/SS(fs)&(fs->csize-1));
+    for(n=0;n<need;++n){
+        LBA_t sector=clst2sect(fs,clst);
+        if(!sector)return FR_INT_ERR;
+        sectors[n]=sector+csect++;
+        if(csect==fs->csize && n+1<need){
+            clst=get_fat(&fp->obj,clst);csect=0;
+            if(clst==0xFFFFFFFF)return FR_DISK_ERR;
+            if(clst<2||clst>=fs->n_fatent)return FR_INT_ERR;
+        }
+    }
+    *count=need;*actual=bytes;return FR_OK;
+}
+
 FRESULT f_read (
 	FIL* fp, 	/* Open file to be read */
 	void* buff,	/* Data buffer to store the read data */
@@ -4171,7 +4303,7 @@ FRESULT f_write (
 				if (csect + cc > fs->csize) {	/* Clip at cluster boundary */
 					cc = fs->csize - csect;
 				}
-				if (disk_write(fs->pdrv, wbuff, sect, cc) != RES_OK) ABORT(fs, FR_DISK_ERR);
+				if (disk_write_data(fs->pdrv, wbuff, sect, cc) != RES_OK) ABORT(fs, FR_DISK_ERR);
 #if FF_FS_MINIMIZE <= 2
 #if FF_FS_TINY
 				if (fs->winsect - sect < cc) {	/* Refill sector cache if it gets invalidated by the direct write */

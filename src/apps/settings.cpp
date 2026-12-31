@@ -7,6 +7,7 @@
 #include "apps/task_monitor.hpp"
 #include "apps/task_presentation.hpp"
 #include "apps/settings_units.hpp"
+#include "apps/ui_theme.hpp"
 #ifdef OS_USER_DOCUMENT
 #include "apps/document_api.hpp"
 #endif
@@ -410,6 +411,7 @@ extern "C" void app_main(unsigned) {os::app::runSystem(systemMain,os::module::Id
 #include "apps/desktop.hpp"
 #include "apps/document_api.hpp"
 #include "apps/app_icons.hpp"
+#include "apps/ui_theme.hpp"
 
 namespace {
 using namespace os::app;
@@ -457,15 +459,18 @@ Action aggregate(const Services* api,Session& session) {
             const unsigned per=unsigned(nav.h>24?(nav.h-24)/35:1);
             if(catalog.count && selected>=top+per)top=selected-per+1;
             api->gui->begin(&win);
-            g.paint(nav,0xe0e9f1);
-            g.caption(x,y,w,0x20364a,"System settings");
-            g.fill(x,y+21,w,2,desktop::color(session.prefs.accent));
+            g.paint(nav,theme::SidebarBg);
+            theme::vline(g.fill,nav.x+nav.w-1,nav.y,nav.h,theme::SidebarEdge);
+            g.caption(x,y,w,theme::TextPrimary,"System settings");
+            theme::hline(g.fill,x,y+21,w,theme::HeaderLine);
             for(unsigned i=0;i<per && top+i<catalog.count;++i){
-                auto& row=catalog.rows[top+i];GdiRect r{nav.x+7,nav.y+12+int(i)*35,nav.w-14,30};
-                if(top+i==selected)g.paint(r,0xbddce9);
-                if(top+i==selected)g.fill(r.x,r.y,3,r.h,desktop::color(session.prefs.accent));
+                auto& row=catalog.rows[top+i];GdiRect r{nav.x+6,nav.y+10+int(i)*35,nav.w-13,30};
+                if(top+i==selected){
+                    theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
+                    theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                }
                 icons::application(g.fill,r.x+5,r.y+4,row.iconProgram,22);
-                g.caption(r.x+30,r.y+7,r.w-31,0x20364a,row.name);
+                g.caption(r.x+30,r.y+7,r.w-31,top+i==selected?theme::SelectedText:theme::TextPrimary,row.name);
             }
             g.caption(x,y+40,w,0x455c70,!valid?"Invalid settings.cfg catalog":notice?notice:!catalog.count?"No sections enabled":"Select a section.");
             api->gui->present(&win);

@@ -4,6 +4,7 @@
 #include "apps/association_display.hpp"
 #include "apps/file_dialog_api.hpp"
 #include "apps/desktop.hpp"
+#include "apps/ui_theme.hpp"
 
 namespace {
 using namespace os;
@@ -120,15 +121,20 @@ Action providerMain(const Services* api,Session& session){
             const auto& g=*api->gdi;const auto b=body();const unsigned accent=desktop::color(session.prefs.accent);
             api->gui->begin(&win);
             if(hosted){
-                auto n=nav();g.paint(n,0xe0e9f1);const unsigned slots=unsigned(n.h>24?(n.h-24)/35:1),first=active>=slots?active-slots+1:0;
+                auto n=nav();g.paint(n,theme::SidebarBg);
+                theme::vline(g.fill,n.x+n.w-1,n.y,n.h,theme::SidebarEdge);
+                const unsigned slots=unsigned(n.h>24?(n.h-24)/35:1),first=active>=slots?active-slots+1:0;
                 for(unsigned i=first;i<sections.count&&i<first+slots;++i){
-                    GdiRect r{n.x+7,n.y+12+int(i-first)*35,n.w-14,30};
-                    if(i==active){g.paint(r,0xbddce9);g.fill(r.x,r.y,3,r.h,accent);}
+                    GdiRect r{n.x+6,n.y+10+int(i-first)*35,n.w-13,30};
+                    if(i==active){
+                        theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
+                        theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                    }
                     icons::application(g.fill,r.x+5,r.y+4,sections.rows[i].iconProgram,22);
-                    g.caption(r.x+32,r.y+8,r.w-32,0x20364a,sections.rows[i].name);
+                    g.caption(r.x+30,r.y+7,r.w-31,i==active?theme::SelectedText:theme::TextPrimary,sections.rows[i].name);
                 }
             }
-            g.fill(b.x,b.y,b.w,2,accent);
+            theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
             g.caption(b.x,b.y+12,b.w,0x20364a,"Default applications by file type");
             for(unsigned i=0;i<view::CategoryCount;++i){
                 auto t=tab(b,i);char label[24];char* p=label;

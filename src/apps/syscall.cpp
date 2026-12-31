@@ -1,4 +1,4 @@
-#include "apps/user_api.hpp"
+#include "apps/system_library.hpp"
 #include "apps/device_api.hpp"
 #include "apps/driver_api.hpp"
 #include "apps/clipboard_demo.hpp"
@@ -9,11 +9,14 @@
 #include "apps/ipc_demo.hpp"
 #include "apps/shared_demo.hpp"
 #include "apps/sync_demo.hpp"
+#include "apps/concurrent_demo.hpp"
 #include "apps/application_demo.hpp"
 #include "apps/library_demo.hpp"
 #include "apps/memory_demo.hpp"
+#include "apps/vmm_demo.hpp"
 #include "core/devices.h"
 #include "fs/files.hpp"
+#include "core/smp.hpp"
 #include <string.h>
 
 namespace {
@@ -31,7 +34,7 @@ bool deviceChecks(){
     r.id=0xfeed;
     if(deviceRead(c.count,r)!=BadArgument || r.id!=0xfeed ||
        call(Call::DeviceRecord,device::ReadRequest{0,0x10000})!=BadAddress)return false;
-    unsigned seen=0,pci=0;uint32_t network=0,uhci=0,ohci=0,ehci=0,xhci=0;
+    unsigned seen=0,pci=0,ioApics=0;bool picReady=false,localApic=false;uint32_t network=0,uhci=0,ohci=0,ehci=0,xhci=0;
     for(unsigned i=0;i<c.count;++i){
         if(deviceRead(i,r)!=Ok || !r.id || r.barCount>6)return false;
         if(r.bus==device::Pci){
@@ -46,7 +49,9 @@ bool deviceChecks(){
         }else if(r.state==device::Ready){
             if(r.id==device::BootCpu)seen|=1;
             if(r.id==device::ManagedMemory && r.capacityLow)seen|=2;
-            if(r.id==device::Pic)seen|=4;
+            if(r.id==device::Pic){picReady=true;seen|=4;}
+            if(r.id==device::LocalApic){if(r.kind!=device::InterruptController||!r.mmioLow||!r.capacityLow)return false;localApic=true;seen|=4;}
+            if(r.kind==device::InterruptController&&r.id>=device::IoApicBase&&r.id<device::IoApicBase+16){if(!r.mmioLow||!r.capacityHigh)return false;++ioApics;}
             if(r.id==device::Vga)seen|=8;
             if(r.id==device::Ps2Keyboard)seen|=16;
             if(r.id==device::AtaMaster && r.capacityLow){seen|=32;log("DEVICE API ATA MASTER READY\r\n");}
@@ -61,6 +66,8 @@ bool deviceChecks(){
         if(!found||parent.kind!=device::Usb||(parent.bus!=device::Pci&&parent.bus!=device::UsbBus)||
            (parent.bus==device::UsbBus&&(parent.id>=r.id||r.port>parent.capacityLow)))return false;
     }
+    if(picReady==localApic||(localApic&&!ioApics)||(!localApic&&ioApics))return false;
+    log(localApic?"DEVICE API APIC READY\r\n":"DEVICE API PIC READY\r\n");
     log("USB INVENTORY PASS\r\n");
     driver::Catalog catalog{};
     if(driverCatalog(catalog)!=Ok||catalog.count!=driver::Count||
@@ -287,7 +294,16 @@ bool localShared() {
     bool ok=sharedCreate(0)==BadArgument && sharedCreate(SharedMaxBytes+1)==BadArgument &&
             sharedClose(0)==NoPeer;
     uint32_t handles[SharedSlots]{};
-    for (auto& h:handles) { h=sharedCreate(1); if (!handleOk(h)) ok=false; }
+    // Active graphics services can already own shared surface slots.
+    // Exhaust the remaining capacity, not an assumed empty global registry.
+    unsigned created=0;
+    for(auto& h:handles){
+        const auto value=sharedCreate(1);
+        if(value==Busy)break;
+        if(!handleOk(value)){ok=false;break;}
+        h=value;++created;
+    }
+    if(!created)ok=false;
     ok=sharedCreate(1)==Busy && ok;
     if (handleOk(handles[0])) {
         const auto h=handles[0];
@@ -478,11 +494,145 @@ bool startSyncWait() {
     const bool ok=ipcSend(peer,os::sync_demo::StopWait,0)==Ok && awaitSync(peer);
     return ipcClose()==Ok && ok;
 }
+bool concurrentChecks(){
+    using namespace os::concurrent_demo;
+    const auto peer=startIpc();if(!peer||ipcOpen(os::ipc_demo::Client)!=Ok)return false;
+    const Args args{sharedCreate(SharedBytes),syncCreate(Mutex),syncCreate(AutoEvent),syncCreate(Semaphore,0,1),syncCreate(Mutex)};SharedView view{};
+    bool ok=handleOk(args.shared)&&handleOk(args.mutex)&&sharedMap(args.shared,SharedReadWrite,view)==Ok&&
+        sharedGrant(args.shared,peer,SharedReadWrite)==Ok&&syncGrant(args.mutex,peer,SyncAll)==Ok&&
+        handleOk(args.event)&&handleOk(args.sem)&&handleOk(args.cycle)&&syncGrant(args.event,peer,SyncAll)==Ok&&
+        syncGrant(args.sem,peer,SyncAll)==Ok&&syncGrant(args.cycle,peer,SyncAll)==Ok;
+    IpcMessage reply{};
+    if(ok)ok=ipcCall(peer,Start,1,&args,sizeof args,Started,reply,300)==Ok&&reply.sender==peer&&
+        exercise(args,view,true,peer)&&ipcSend(peer,Finish,1)==Ok&&ipcReceive(reply,300)==Ok&&reply.sender==peer&&reply.type==Done&&reply.token==1&&
+        *reinterpret_cast<volatile uint32_t*>(view.address)==2*Iterations;
+    for(unsigned i=0;ok&&i<Requests;++i){
+        const uint32_t token=100+i;
+        ok=ipcCall(peer,Echo,token,&token,sizeof token,EchoReply,reply,100)==Ok&&reply.sender==peer&&
+            reply.token==token&&reply.bytes==sizeof token&&!memcmp(reply.data,&token,sizeof token);
+    }
+    // A peer closing/reopening its name during a reserved call must
+    // invalidate the old RPC, even if it still has the same process ID.
+    if(ok)ok=ipcCall(peer,Reopen,899,nullptr,0,Reopened,reply,100)==NoPeer&&
+        ipcReceive(reply,100)==Ok&&reply.sender==peer&&reply.type==Reopened&&reply.token==899&&
+        ipcFind(os::ipc_demo::Service)==peer;
+    if(ok)log("IPC REOPEN PASS\r\n");
+    // The peer has unmapped the counter; revoke without destroying it.
+    if(ok)ok=sharedGrant(args.shared,peer,0)==Ok&&sharedGrant(args.shared,peer,0)==NoPeer;
+    if(ok)ok=ipcSend(peer,os::ipc_demo::Stop,2)==Ok&&ipcReceive(reply,100)==Ok&&
+        reply.sender==peer&&reply.type==os::ipc_demo::Stopped&&awaitGone(peer);
+    if(handleOk(args.shared))ok=(sharedClose(args.shared)==Ok)&&ok;
+    if(handleOk(args.mutex))ok=(syncClose(args.mutex)==Ok)&&ok;
+    if(handleOk(args.event))ok=(syncClose(args.event)==Ok)&&ok;
+    if(handleOk(args.sem))ok=(syncClose(args.sem)==Ok)&&ok;
+    if(handleOk(args.cycle))ok=(syncClose(args.cycle)==Ok)&&ok;
+    return ipcClose()==Ok&&ok;
+}
 bool appResult(uint32_t pid,uint32_t code,uint32_t kind) {
     AppRecord r{};
     return appWait(pid,r,200)==Ok && r.pid==pid && r.launcher==current() &&
         r.state==AppExited && r.exitCode==code && r.exitKind==kind &&
         appInfo(pid,r)==NoPeer && appWait(pid,r,0)==NoPeer;
+}
+bool systemLibraryChecks(){
+    namespace s=os::system;
+    s::Api api{},second{};
+    LibraryView before{},after{};
+    if(openSystem(api)!=Ok||libraryInfo(module::Id::SystemLib,before)!=Ok||
+       openSystem(second)!=Ok||libraryInfo(module::Id::SystemLib,after)!=Ok||
+       before.base!=after.base||before.users!=after.users||!s::valid(api))return false;
+    const auto entry=reinterpret_cast<s::Start>(before.entry);
+    s::Api reject{};reject.version=0xfeed;
+    if(entry(s::ApiVersion+1,sizeof reject,&reject)!=BadArgument||reject.version!=0xfeed||
+       entry(s::ApiVersion,sizeof reject-1,&reject)!=BadArgument||reject.version!=0xfeed||
+       entry(s::ApiVersion,sizeof reject,nullptr)!=BadAddress)return false;
+    s::Info info{};MemoryStats stats{};MemoryDetails detail{};smp::Info cpu{};
+    if(api.info(&info)!=Ok||info.version!=s::ApiVersion||info.kernelAbi!=Abi||
+       info.pointerBytes!=sizeof(void*)||info.features&s::Threads||
+       api.currentProcess().value!=current()||api.memoryStats(&stats)!=Ok||
+       api.memoryStats(reinterpret_cast<MemoryStats*>(0x10000))!=BadAddress||
+       api.memoryDetails(&detail)!=Ok||api.cpuInfo(&cpu)!=Ok||!cpu.online||
+       api.errorText(Denied)==nullptr||api.allocate(0).status!=BadArgument)return false;
+    const auto allocated=api.allocate(8192);
+    if(allocated.status!=Ok||!allocated.data)return false;
+    auto* data=static_cast<uint32_t*>(allocated.data);
+    bool ok=!*data&&!data[1024];*data=0x12345678;
+    ok=ok&&api.release(reinterpret_cast<uint8_t*>(data)+1)==BadArgument;
+    ok=(api.release(data)==Ok)&&ok;
+    ok=(api.release(data)==BadArgument)&&ok;
+    if(!ok)return false;
+    const auto shared=api.sharedCreate(4096);if(shared.status!=Ok)return false;
+    SharedView v{};SharedRecord sr{};
+    ok=api.sharedMap(shared.value,SharedReadWrite,&v)==Ok&&v.address&&
+        api.sharedInfo(shared.value,&sr)==Ok&&sr.bytes==4096;
+    if(v.address){*reinterpret_cast<uint32_t*>(v.address)=42;ok=(api.sharedUnmap(shared.value)==Ok)&&ok;}
+    ok=(api.sharedClose(shared.value)==Ok)&&ok;
+    const auto sync=api.syncCreate(Mutex,0,1);
+    if(sync.status!=Ok)return false;
+    ok=ok&&api.syncWait(sync.value,0)==Ok&&api.syncSignal(sync.value,1)==Ok;
+    ok=(api.syncClose(sync.value)==Ok)&&ok;
+    if(!ok)return false;
+    if(api.ipcOpen("SystemApiTest")!=Ok)return false;
+    const auto pid=api.currentProcess();
+    const auto peer=api.ipcFind("SystemApiTest");
+    const uint32_t payload=0x55aa;
+    IpcMessage msg{};
+    ok=peer.status==Ok&&peer.value==pid.value&&
+        api.ipcSend(peer.value,9,1,&payload,sizeof payload)==Ok&&
+        api.ipcReceive(&msg,0)==Ok&&msg.sender==pid.value&&msg.bytes==sizeof payload&&
+        !memcmp(msg.data,&payload,sizeof payload);
+    ok=(api.ipcClose()==Ok)&&ok;
+    if(!ok)return false;
+    const os::application_demo::WorkerArgs args{3,5,7,0};
+    const auto child=api.launch(uint32_t(module::Id::Worker),&args,sizeof args,0);
+    if(child.status!=Ok)return false;
+    AppRecord record{};
+    if(api.waitProcess(child.value,&record,300)!=Ok||record.exitCode!=7||record.exitKind!=AppNormal)return false;
+    TaskRecord rows[app::MaxTasks]{};uint32_t count=0;
+    return api.listProcesses(rows,app::MaxTasks,&count,nullptr)==Ok&&count&&
+        api.terminateProcess(pid.value)==Denied;
+}
+bool concurrentVmmChecks(){
+    using namespace os::vmm_demo;
+    MemoryDetails before{},after{};if(!memoryDetails(before))return false;
+    uint32_t ids[Workers]{};bool completed[Workers]{};
+    for(unsigned i=0;i<Workers;++i){
+        const Args args{Magic,i<4?Normal:i<6?Stale:Retained};
+        ids[i]=appLaunch(module::Id::Probe,&args,sizeof args);if(!handleOk(ids[i]))return false;
+    }
+    unsigned done=0,samples=0;bool ok=true;const auto start=ticks();
+    while(done<Workers&&uint32_t(ticks()-start)<2000){
+        TaskRecord rows[app::MaxTasks]{};uint32_t count=0;
+        if(call(Call::TaskList,TaskListRequest{address(rows),app::MaxTasks,address(&count)})!=Ok)return false;
+        for(unsigned i=0;i<count;++i)for(unsigned j=0;j<Workers;++j)if(rows[i].id==ids[j]){
+            if(!rows[i].dispatches)continue; // admitted, but not dispatched yet
+            if(rows[i].addressSpace){log("VMM CHECK exposed CR3\r\n");return false;}++samples;
+        }
+        auto* own=static_cast<volatile uint32_t*>(allocate(17*Page));
+        if(!fill(own,17,current())){log("VMM CHECK monitor allocation failed\r\n");return false;}
+        if(!release(const_cast<uint32_t*>(own))){log("VMM CHECK monitor release failed\r\n");return false;}
+        for(unsigned i=0;i<Workers;++i)if(!completed[i]){
+            AppRecord r{};const auto rc=appWait(ids[i],r,0);
+            if(rc==Timeout)continue;
+            if(rc!=Ok||r.pid!=ids[i]||r.state!=AppExited){log("VMM CHECK receipt failed\r\n");return false;}
+            ok=ok&&r.exitCode==(i<4?0u:14u)&&r.exitKind==(i<4?AppNormal:AppFault);
+            completed[i]=true;++done;
+        }
+        if(done<Workers&&!yield())return false;
+    }
+        if(!ok)log("VMM CHECK exit status mismatch\r\n");
+    if(!samples)log("VMM CHECK no live samples\r\n");
+    if(done!=Workers)log("VMM CHECK timeout\r\n");
+    const bool afterOk=memoryDetails(after);
+    if(!afterOk)log("VMM CHECK memory query failed\r\n");
+    if(before.ownerPages[8]!=after.ownerPages[8]){
+        char line[80]="VMM CHECK private pages before=";
+        unsigned n=unsigned(strlen(line));
+        auto number=[&](uint32_t value){char digits[12];unsigned len=0;do{digits[len++]=char('0'+value%10);value/=10;}while(value);while(len)line[n++]=digits[--len];};
+        number(before.ownerPages[8]);const char* label=" after=";while(*label)line[n++]=*label++;
+        number(after.ownerPages[8]);line[n++]='\r';line[n++]='\n';line[n]=0;log(line);
+    }
+    return ok&&samples&&done==Workers&&afterOk&&before.ownerPages[8]==after.ownerPages[8];
 }
 bool libraryChecks() {
     using module::Id;
@@ -571,6 +721,109 @@ bool applicationChecks() {
     stats(&after);
     return before.freeKiB==after.freeKiB && before.blocks==after.blocks;
 }
+bool concurrentFileChecks(){
+    const char c[]="C:\\SMPFS-C.DAT",d[]="D:\\SMPFS-D.DAT";
+    const char ac[]="--verify C:\\SMPFS-C.DAT",ad[]="--verify D:\\SMPFS-D.DAT";
+    auto* data=static_cast<uint8_t*>(allocate(MaxTransfer));
+    if(!data)return false;
+    for(unsigned i=0;i<MaxTransfer;++i)data[i]=uint8_t(i*13u+(i>>8));
+    const bool createdC=write(Call::FileCreate,c,data,MaxTransfer)==Ok;
+    const bool createdD=createdC&&write(Call::FileCreate,d,data,MaxTransfer)==Ok;
+    bool ok=createdC&&createdD;
+    uint32_t p=0,q=0;
+    if(ok){p=appLaunch(module::Id::FileInfo,ad,sizeof ad);q=appLaunch(module::Id::FileInfo,ac,sizeof ac);ok=handleOk(p)&&handleOk(q);}
+    for(unsigned i=0;i<24&&ok;++i)ok=write(Call::FileSave,c,data,MaxTransfer)==Ok;
+    if(handleOk(p))ok=appResult(p,0,AppNormal)&&ok;
+    if(handleOk(q))ok=appResult(q,0,AppNormal)&&ok;
+    if(createdD)ok=(invoke(Call::FileRemove,address(d))==Ok)&&ok;
+    if(createdC)ok=(invoke(Call::FileRemove,address(c))==Ok)&&ok;
+    release(data);return ok;
+}
+bool cachedFileChecks(){
+    const char* paths[]={"C:\\Cache snapshot test.bin","D:\\Cache snapshot test.bin"};
+    const char* args[]={"--verify C:\\Cache snapshot test.bin","--verify D:\\Cache snapshot test.bin"};
+    const char* second[]={"C:\\Cache second test.bin","D:\\Cache second test.bin"};
+    const char* secondArgs[]={"--verify C:\\Cache second test.bin","--verify D:\\Cache second test.bin"};
+    auto* data=static_cast<uint8_t*>(allocate(MaxTransfer));
+    if(!data)return false;
+    bool ok=true;
+    for(unsigned drive=0;drive<2&&ok;++drive){
+        for(unsigned i=0;i<MaxTransfer;++i)data[i]=uint8_t(i*13u+(i>>8));
+        const auto p=paths[drive];
+        if(write(Call::FileCreate,p,data,MaxTransfer)!=Ok){ok=false;break;}
+        const bool madeSecond=write(Call::FileCreate,second[drive],data,MaxTransfer)==Ok;
+        uint32_t got=0;
+        ok=madeSecond&&read(p,data,MaxTransfer,got)==Ok&&got==MaxTransfer;
+        for(unsigned i=0;i<got&&ok;++i)ok=data[i]==uint8_t(i*13u+(i>>8));
+        if(ok)ok=read(second[drive],data,MaxTransfer,got)==Ok&&got==MaxTransfer;
+        uint32_t a=0,b=0;
+        if(ok){a=appLaunch(module::Id::FileInfo,args[drive],uint32_t(strlen(args[drive])+1));b=appLaunch(module::Id::FileInfo,secondArgs[drive],uint32_t(strlen(secondArgs[drive])+1));ok=handleOk(a)&&handleOk(b);}
+        if(handleOk(a))ok=appResult(a,0,AppNormal)&&ok;
+        if(handleOk(b))ok=appResult(b,0,AppNormal)&&ok;
+        for(unsigned i=0;i<MaxTransfer;++i)data[i]=uint8_t((i*13u+(i>>8))^0xa5u);
+        if(ok)ok=write(Call::FileSave,p,data,MaxTransfer)==Ok;
+        // The new content must be visible through both cold and hot unaligned reads.
+        for(unsigned round=0;round<3&&ok;++round){
+            ok=read(p,data,8192,got,511)==Ok&&got==8192;
+            for(unsigned i=0;i<got&&ok;++i){const auto n=i+511;ok=data[i]==uint8_t((n*13u+(n>>8))^0xa5u);}
+        }
+        if(madeSecond)ok=(invoke(Call::FileRemove,address(second[drive]))==Ok)&&ok;
+        ok=(invoke(Call::FileRemove,address(p))==Ok)&&ok;
+        if(ok)ok=read(p,data,4096,got)==uint32_t(Error::notFound);
+    }
+    release(data);return ok;
+}
+// Concurrent writers on one mounted volume: the foreground save syscall
+// and the independent Ring 3 FILEOPS service. Reserve only test filenames.
+bool transactionSchedulerChecks(){
+    using namespace os::fileops;
+    const char* src="D:\\TX-SOURCE.BIN";
+    const char* edited="D:\\TX-EDITOR.BIN";
+    const char* dest[]={"D:\\TX-COPY1.BIN","D:\\TX-COPY2.BIN"};
+    const char* fixtures[]={src,edited,dest[0],dest[1]};
+    FileInfo info{};
+    for(const char* p:fixtures)
+        if(fileops_demo::stat(p,info)!=uint32_t(Error::notFound))return false;
+    auto* data=static_cast<uint8_t*>(allocate(MaxTransfer));
+    if(!data)return false;
+    auto pattern=[&](unsigned seed){
+        for(unsigned i=0;i<MaxTransfer;++i)data[i]=uint8_t((i*13u+(i>>8))^seed);
+    };
+    auto verifyFile=[&](const char* p,unsigned seed){
+        uint32_t got=0;if(read(p,data,MaxTransfer,got)!=Ok||got!=MaxTransfer)return false;
+        for(unsigned i=0;i<got;++i)if(data[i]!=uint8_t((i*13u+(i>>8))^seed))return false;
+        return true;
+    };
+    pattern(0);
+    bool ok=write(Call::FileCreate,src,data,MaxTransfer)==Ok&&write(Call::FileCreate,edited,data,MaxTransfer)==Ok;
+    if(!ok)log("FS TX SCHEDULER create failed\r\n");
+    Client client;Handle jobs[2]{};Status status{};
+    if(ok)ok=client.open()==Ok&&client.submit(src,dest[0],StartPaused,jobs[0])==Ok&&
+        client.submit(src,dest[1],StartPaused,jobs[1])==Ok&&
+        client.control(jobs[0],Resume,status)==Ok&&client.control(jobs[1],Resume,status)==Ok;
+    if(!ok)log("FS TX SCHEDULER setup failed\r\n");
+    for(unsigned round=1;round<=6&&ok;++round){
+        pattern(round);ok=write(Call::FileSave,edited,data,MaxTransfer)==Ok;
+        if(!ok)log("FS TX SCHEDULER save failed\r\n");
+        if(ok){ok=verifyFile(edited,round);if(!ok)log("FS TX SCHEDULER version readback failed\r\n");}
+    }
+    for(unsigned i=0;i<2&&ok;++i){
+        const bool completed=fileops_demo::wait(client,jobs[i],Complete,status);
+        const auto hex=[](uint32_t value){
+            char out[9];for(unsigned k=0;k<8;++k)out[k]="0123456789ABCDEF"[(value>>(28-4*k))&15];out[8]=0;log(out);
+        };
+        ok=completed&&status.done==MaxTransfer&&(status.flags&Committed)&&verifyFile(dest[i],0);
+        if(!ok){log("FS TX SCHEDULER copy/readback failed state=");hex(status.state);
+            log(" result=");hex(status.result);log(" flags=");hex(status.flags);
+            log(" done=");hex(uint32_t(status.done));log(" total=");hex(uint32_t(status.total));log("\r\n");}
+        if(ok)ok=client.control(jobs[i],Forget,status)==Ok;
+    }
+    if(ok)ok=verifyFile(src,0)&&verifyFile(edited,6);
+    if(!ok)log("FS TX SCHEDULER final verification failed\r\n");
+    release(data);
+    if(ok)for(const char* p:fixtures)if(!fileops_demo::remove(p)){log("FS TX SCHEDULER cleanup failed\r\n");ok=false;}
+    return ok;
+}
 bool armOrphan() {
     const os::application_demo::WorkerArgs args{4,20,44,1};
     const auto pid=appLaunch(os::module::Id::Worker,&args,sizeof args);
@@ -656,6 +909,8 @@ bool draw(const ::VideoMode& mode,const char* status) {
         label(220,"C: clipboard write and exit  V: verify and clear clipboard");
         label(240,"B: Clipboard.lib API and change notifications");
         label(260,"J: FileOps jobs  K: detach  N: resume  R: recursive");
+        label(280,"P: concurrent disk I/O test  E: shared block cache test");
+        label(300,"I: same-volume file transaction scheduler");
     } else {
         if (call(Call::ConsoleField,FieldRequest{-1,0,1,0x17,address("x")})!=BadArgument) return false;
         for (int y=0;y<25;++y) field(y,"");
@@ -669,6 +924,8 @@ bool draw(const ::VideoMode& mode,const char* status) {
         field(15,"C: clipboard write and exit  V: verify and clear clipboard");
         field(16,"B: Clipboard.lib API and change notifications");
         field(17,"J: FileOps jobs  K: detach  N: resume  R: recursive");
+        field(18,"P: concurrent disk I/O test  E: shared block cache test");
+        field(19,"I: same-volume file transaction scheduler");
     }
     return invoke(Call::Present)==Ok;
 }
@@ -709,6 +966,12 @@ extern "C" void app_main(unsigned) {
             }
             log(blocked?"IPC WAITING SERVER PASS\r\n":"IPC WAITING SERVER ERROR\r\n");
             draw(mode,blocked?"IPC service started; waiting for messages.":"Cannot start IPC service.");
+        } else if(key=='u' || key=='U'){
+            smp::Info i{};smp::Compute c{123,200000,0,0};bool ok=invoke(Call::SmpInfo,address(&i))==Ok&&i.online&&i.online<=i.detected&&invoke(Call::SmpInfo,0x10000)==BadAddress;
+            smp::CpuStats stats{};ok=ok&&invoke(Call::SmpCpuStats,address(&stats))==Ok&&stats.count==i.online&&stats.rows[0].id==i.bspId&&invoke(Call::SmpCpuStats,0x10000)==BadAddress;
+            ok=ok&&invoke(Call::SmpCompute,address(&c))==Ok&&c.result==smp::work(c.seed,c.rounds)&&(i.online==1?c.cpu==i.bspId:c.cpu!=i.bspId);
+            c.rounds=smp::MaxRounds+1;ok=ok&&invoke(Call::SmpCompute,address(&c))==BadArgument;
+            log(ok?"SMP API PASS\r\n":"SMP API ERROR\r\n");draw(mode,ok?"SMP compute verified.":"SMP test failed.");
         } else if(key=='d' || key=='D'){ const bool ok=deviceChecks();log(ok?"DEVICE API PASS\r\n":"DEVICE API ERROR\r\n");draw(mode,ok?"Device inventory verified.":"Device inventory test failed."); } else if(key=='k' || key=='K'){
             if(os::fileops_demo::detach()){log("FILEOPS DETACHED QUEUED\r\n");os::user::exit();}
             log("FILEOPS DETACH ERROR\r\n");draw(mode,"FileOps detach failed.");
@@ -759,6 +1022,20 @@ extern "C" void app_main(unsigned) {
             if (armOrphan()) { log("APP ORPHAN ARMED\r\n"); invoke(Call::Exit); for (;;) {} }
             log("APP ORPHAN ERROR\r\n");
             draw(mode,"Cannot launch independent application.");
+        } else if(key=='e'||key=='E'){
+            const bool ok=cachedFileChecks();log(ok?"FS CACHE CHECK PASS\r\n":"FS CACHE CHECK ERROR\r\n");draw(mode,ok?"Shared block cache verified.":"Block cache test failed.");
+        } else if(key=='p'||key=='P'){
+            const bool ok=concurrentFileChecks();log(ok?"FS CONCURRENT CHECK PASS\r\n":"FS CONCURRENT CHECK ERROR\r\n");draw(mode,ok?"Concurrent file I/O verified.":"Concurrent file test failed.");
+        } else if(key=='i'||key=='I'){
+            const bool ok=transactionSchedulerChecks();log(ok?"FS TX SCHEDULER PASS\r\n":"FS TX SCHEDULER ERROR\r\n");draw(mode,ok?"File transaction scheduler verified.":"File transaction scheduler failed.");
+        } else if(key=='q'||key=='Q'){
+            const bool ok=systemLibraryChecks();log(ok?"SYSTEM API CHECK PASS\r\n":"SYSTEM API CHECK ERROR\r\n");draw(mode,ok?"Unified System API verified.":"System API check failed.");
+        } else if(key=='x'||key=='X'){
+            const bool ok=concurrentVmmChecks();log(ok?"VMM CONCURRENT CHECK PASS\r\n":"VMM CONCURRENT CHECK ERROR\r\n");
+            draw(mode,ok?"Concurrent virtual memory verified.":"Concurrent VMM check failed.");
+        } else if(key=='t'||key=='T'){
+            const bool ok=concurrentChecks();log(ok?"CONCURRENT CHECK PASS\r\n":"CONCURRENT CHECK ERROR\r\n");
+            draw(mode,ok?"Concurrent IPC / SHM / mutex verified.":"Concurrent kernel check failed.");
         } else if (key=='s' || key=='S') {
             const bool ok=syncChecks();
             log(ok?"SYNC CHECK PASS\r\n":"SYNC CHECK ERROR\r\n");

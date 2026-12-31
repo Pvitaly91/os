@@ -6,6 +6,7 @@
 #include "machine.h"
 #include "physical.hpp"
 #include "io.h"
+#include "smp_lock.hpp"
 
 namespace os::x86 {
 namespace {
@@ -14,6 +15,7 @@ uint32_t hpetPeriod=0,hpetLast=0;
 hal::ClockScale hpetScale{},pitScale{};
 hal::DownCounter pitCounter{};
 bool pitReady=false;
+SpinLock clockLock;
 uint32_t phase(){
     out8(0x43,0); // latch channel 0, do not disturb speaker channel 2
     const uint32_t lo=in8(0x40),hi=in8(0x40);
@@ -61,7 +63,7 @@ uint32_t clockNow(){
     // Common QEMU/10 ns hardware takes the original one-register fast path.
     if(hpet&&hpetPeriod==10000000u)return hpet[60];
     if(!hpet&&!pitReady)return 0;
-    const auto flags=saveInterrupts();
+    const auto flags=saveInterrupts();clockLock.lock();
     uint32_t result;
     if(hpet){
         const uint32_t raw=hpet[60],delta=raw-hpetLast;hpetLast=raw;
@@ -70,7 +72,7 @@ uint32_t clockNow(){
         const auto p=phase(),irq=timerTicks();
         result=pitScale.advance(pitCounter.sample(p,irq,PitDivisor),hal::ClockHz /* 10 ns */,PitInputHz);
     }
-    restoreInterrupts(flags);return result;
+    clockLock.unlock();restoreInterrupts(flags);return result;
 }
 void pitClockInterrupt(){
     // Sample the fallback at least once per delivered tick, even while idle.

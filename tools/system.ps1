@@ -36,6 +36,7 @@ function Get-SystemArtifacts([string]$Build,[switch]$HddOnly) {
             !(Select-String -LiteralPath "$Build\artifacts.sha256" -Pattern '  guest\\ASSOC\.APP$' -Quiet)){continue}
         if($spec.Name -ceq 'DIALOG.APP' -and !(Test-Path -LiteralPath "$Build\guest\DIALOG.APP") -and !(Select-String -LiteralPath "$Build\artifacts.sha256" -Pattern '  guest\\DIALOG\.APP$' -Quiet -ErrorAction SilentlyContinue)){continue}
         if($spec.Name -ceq 'CLIPBRD.APP' -and (Test-PreClipboardBuild "$Build\guest")){continue}
+        if($spec.Name -ceq 'SYSTEM.LIB' -and (Test-PreSystemLibBuild "$Build\guest")){continue}
         if($spec.Name -ceq 'CLIPBRD.LIB' -and (Test-PreClipboardLibBuild "$Build\guest")){continue}
         if($spec.Name -ceq 'FILEOPS.APP' -and (Test-PreFileOpsBuild "$Build\guest")){continue}
         if($spec.Name -ceq 'TRANSFER.APP' -and (Test-PreTransferBuild "$Build\guest")){continue}

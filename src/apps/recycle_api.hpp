@@ -47,16 +47,17 @@ inline uint32_t entry(const Path& slot,Path& payload,Path& origin){
        app::file_open::same(origin.text(),"C:\\Desktop"))return Invalid;
     FileInfo f{};return fileops::tree::stat(payload,f);
 }
-// Unique directories are allocated exclusively, never reusing occupied names.
+// Pick a free name. The kernel creates the directory exclusively together
+// with the origin and payload mutation; this lookup reserves no disk state.
 inline uint32_t reserve(char drive,Path& slot,Path& payload,Path& metadata,uint32_t start){
     Path base;auto rc=ensureStore(drive,base);if(rc!=Ok)return rc;
     const char hex[]="0123456789ABCDEF";
     for(unsigned i=0;i<1024;++i){uint32_t n=(start+i)&0x0fffffffu;char name[]="R0000000";
         for(unsigned j=0;j<7;++j){name[7-j]=hex[n&15];n>>=4;}
         if(base.child(name,slot)!=Error::ok)return BadArgument;
-        rc=fileops::tree::pathCall(Call::FileMkdir,slot);
-        if(rc==uint32_t(Error::exists))continue;
-        if(rc!=Ok)return rc;
+        FileInfo existing{};rc=fileops::tree::stat(slot,existing);
+        if(rc==Ok)continue;
+        if(rc!=fileops::tree::missing)return rc;
         if(slot.child("ITEM",payload)!=Error::ok || slot.child("ORIGIN.TXT",metadata)!=Error::ok)return BadArgument;
         return Ok;
     }

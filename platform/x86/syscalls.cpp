@@ -1,5 +1,6 @@
 #include "core/hal.hpp"
 #include "core/user_policy.hpp"
+#include "core/smp_syscall.hpp"
 #include "core/clipboard_protocol.hpp"
 #include "core/fileops_protocol.hpp"
 #include "core/drag_drop.hpp"
@@ -7,6 +8,8 @@
 #include "window_runtime.hpp"
 #include "document_runtime.hpp"
 #include "task_runtime.hpp"
+#include "smp_runtime.hpp"
+#include "machine.h"
 #include "physical.hpp"
 #include "device_runtime.hpp"
 #include "power_runtime.hpp"
@@ -19,6 +22,7 @@
 #include "library_runtime.hpp"
 #include "core/user_calls.hpp"
 #include "core/session.hpp"
+#include "storage/block.h"
 #include "apps/desktop.hpp"
 #include "apps/desktop_items.hpp"
 #include "core/associations.hpp"
@@ -72,6 +76,127 @@ bool entry(void* context,const Entry& e) {
     ++c.count;
     return true;
 }
+// Only kernel bounce buffers and a copied Path cross the AP boundary.
+// The BSP keeps the calling task's continuation and publishes GUI changes.
+struct RemoteFile {
+    Call call;const Path* path;void* buffer;size_t bytes,done;FileSize offset;
+    Error result=Error::internal,primary=Error::ok;
+};
+void remoteFile(void* context){
+    auto& q=*static_cast<RemoteFile*>(context);auto* disk=kernelFiles();
+    if(!disk)return;
+    if(q.call==Call::FileRead)q.result=disk->read(*q.path,q.buffer,q.bytes,q.done,q.offset,true);
+    else if(q.call==Call::FileCreate)q.result=disk->create(*q.path,q.buffer,q.bytes);
+    else q.result=disk->save(*q.path,q.buffer,q.bytes,&q.primary);
+}
+enum class SaveWorkPhase { Begin,Prepare,PublishAppend,Commit,Abort };
+struct SaveWork {
+    SaveWorkPhase phase;SaveTransaction* tx;const Path* path;const uint8_t* data;size_t bytes;
+    const FileVersion* expected;
+    Error result=Error::internal;
+};
+void saveWork(void* context){
+    auto& q=*static_cast<SaveWork*>(context);auto* disk=kernelFiles();if(!disk)return;
+    switch(q.phase){
+    case SaveWorkPhase::Begin:q.result=disk->beginSave(*q.path,q.data,q.bytes,*q.tx,q.expected);break;
+    case SaveWorkPhase::Prepare:q.result=disk->prepareSaveStep(*q.tx,q.data,q.bytes);break;
+    case SaveWorkPhase::PublishAppend:q.result=disk->finishSaveStep(*q.tx);break;
+    case SaveWorkPhase::Commit:q.result=disk->commitSave(*q.tx);break;
+    case SaveWorkPhase::Abort:q.result=disk->abortSave(*q.tx);break;
+    }
+}
+Error concurrentSave(const Path& p,const uint8_t* data,size_t bytes,Error& primary,const FileVersion* expected=nullptr,FileVersion* next=nullptr){
+    SaveTransaction tx{};
+    auto run=[&](SaveWorkPhase phase,const uint8_t* src,size_t n){
+        SaveWork q{phase,&tx,&p,src,n,expected};
+        if(!runStorageWork(p.drive(),saveWork,&q))saveWork(&q);
+        return q.result;
+    };
+    auto retry=[&](SaveWorkPhase phase,const uint8_t* src,size_t n){
+        // Bounded admission/claim retries; do not retry I/O, unknown commit
+        // outcomes, or document-version conflicts. Abort is a drain operation,
+        // not a best-effort retry: it must release our bank before returning.
+        constexpr unsigned RetryBudget=128;
+        for(unsigned attempt=0;;++attempt){
+            if(phase!=SaveWorkPhase::Abort&&storageCancellationRequested())return Error::busy;
+            const auto rc=run(phase,src,n);
+            if(rc!=Error::busy)return rc;
+            if(phase!=SaveWorkPhase::Abort&&attempt+1>=RetryBudget)return rc;
+            if(!storageTransactionYield())return rc;
+        }
+    };
+    auto e=retry(SaveWorkPhase::Begin,data,bytes);
+    tx.owner=currentTask();
+    for(size_t offset=0;e==Error::ok&&offset<bytes;){
+        if(storageCancellationRequested()){e=Error::busy;break;}
+        const size_t n=bytes-offset<CopyBuffer?bytes-offset:CopyBuffer;
+        e=retry(SaveWorkPhase::Prepare,data+offset,n);
+        if(e==Error::ok&&tx.prepared.transaction.token){
+            // No physical gate, active FIL, or selected disk overlay survives
+            // this point. Other tasks may prepare or read committed contents.
+            storageTransactionYield();
+            e=retry(SaveWorkPhase::PublishAppend,nullptr,0);
+        }
+        if(e==Error::ok)offset+=n;
+    }
+    if(e==Error::ok)e=retry(SaveWorkPhase::Commit,nullptr,0);
+    if(tx.active){
+        const auto abort=retry(SaveWorkPhase::Abort,nullptr,0);
+        if(abort!=Error::ok){primary=e;e=Error::recovery;}
+    }
+    if(tx.primary!=Error::ok)primary=tx.primary;
+    if(e==Error::ok&&next)*next=tx.next;
+    // The record remains authoritative if a phase cannot reacquire a gate.
+    // No reference to tx persists in the filesystem.
+    return e;
+}
+struct CacheReadJob {BlockSnapshot* snapshot;void* buffer;};
+void copyCache(void* context){auto& q=*static_cast<CacheReadJob*>(context);block_cache_copy(q.snapshot,q.buffer);}
+bool remoteEligible(const Path& p,size_t bytes){
+    return bytes>=4096&&smpCanSchedule()&&p.drive()>='C'&&p.drive()<='Z'&&block_remote_safe(p.drive()-'C');
+}
+// Independent syscall preparation, with the existing revision guard around
+// commit + notification. FileOps already holds that guard and uses the
+// synchronous mutation path instead of yielding while guarded.
+Error concurrentMutation(const Mutation& mutation,bool& handled){
+    handled=false;auto* disk=kernelFiles();if(!disk)return Error::ok;
+    PreparedMutation tx{};const auto owner=currentTask();
+    auto e=Error::busy;
+    for(unsigned attempt=0;attempt<128;++attempt){
+        if(storageCancellationRequested()){handled=true;return Error::busy;}
+        bool supported=false;
+        e=disk->prepareMutation(mutation,owner,tx,supported);
+        if(!supported&&e==Error::ok)return Error::ok;
+        handled=true;
+        if(e!=Error::busy||tx.bank.transaction.token)break;
+        if(!storageTransactionYield())break;
+    }
+    if(e==Error::ok&&tx.bank.transaction.token){
+        storageTransactionYield();
+        for(unsigned attempt=0;attempt<128;++attempt){
+            if(storageCancellationRequested()){e=Error::busy;break;}
+            if(acquireStorageGuard()){
+                if(storageCancellationRequested()){
+                    releaseStorageGuard();e=Error::busy;break;
+                }
+                e=disk->finishMutation(tx,owner,true);
+                if(!tx.bank.transaction.token)publishConcurrentFileChange(*mutation.path,e);
+                releaseStorageGuard();
+                if(e!=Error::busy||!tx.bank.transaction.token)break;
+            }else e=Error::busy;
+            if(!storageTransactionYield())break;
+        }
+    }
+    // The scheduler retains this stack until storageCall(false). An accepted
+    // termination never abandons an unpublished private bank.
+    while(tx.bank.transaction.token){
+        const auto abort=disk->finishMutation(tx,owner,false);
+        if(abort==Error::ok)break;
+        if(abort!=Error::busy){e=Error::recovery;break;}
+        if(!storageTransactionYield()){e=Error::recovery;break;}
+    }
+    return e;
+}
 uint32_t files(Call call,uint32_t arg,const app::Storage& fs,bool fileOps) {
     auto protectedWrite=[&](const Path& p){return app::systemPath(p) || (app::recyclePath(p) && !fileOps);};
     switch (call) {
@@ -118,7 +243,34 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs,bool fileOps) {
         if (!span(r.buffer,r.bytes,true) || !output<uint32_t>(r.count)) return BadAddress;
         Path p; if (auto e=path(r.path,p)) return e;
         size_t done=0;
-        auto e=fs.read(p,reinterpret_cast<void*>(r.buffer),r.bytes,done,(uint64_t(r.offsetHigh)<<32)|r.offsetLow);
+        const FileSize offset=(uint64_t(r.offsetHigh)<<32)|r.offsetLow;
+        if(r.bytes>=4096 && p.drive()>='C' && p.drive()<='Z' && block_remote_safe(p.drive()-'C') && (smpCanSchedule()||block_cache_enabled()))if(auto* buffer=allocate(r.bytes,memory::Owner::Kernel)){
+            BlockSnapshot snapshot{};
+            auto* disk=kernelFiles();
+            if(disk&&disk->cachedRead(p,offset,r.bytes,snapshot)){
+                CacheReadJob q{&snapshot,buffer};
+                if(!runCacheWork(copyCache,&q))copyCache(&q);
+                const auto n=snapshot.bytes;block_cache_unpin(&snapshot);
+                const bool valid=span(r.buffer,n,true)&&output<uint32_t>(r.count);
+                if(valid){memcpy(reinterpret_cast<void*>(r.buffer),buffer,n);put(r.count,n);}
+                release(buffer,memory::Owner::Kernel);return valid?Ok:BadAddress;
+            }
+            RemoteFile q{call,&p,buffer,r.bytes,0,offset};
+            if(runStorageWork(p.drive(),remoteFile,&q)){
+                const bool valid=q.done<=r.bytes&&span(r.buffer,uint32_t(q.done),true)&&output<uint32_t>(r.count);
+                if(valid){memcpy(reinterpret_cast<void*>(r.buffer),buffer,q.done);put(r.count,uint32_t(q.done));}
+                release(buffer,memory::Owner::Kernel);
+                return valid?code(q.result):BadAddress;
+            }
+            if(disk){
+                auto e=disk->read(p,buffer,r.bytes,done,offset,true);
+                const bool valid=done<=r.bytes&&span(r.buffer,uint32_t(done),true)&&output<uint32_t>(r.count);
+                if(valid){memcpy(reinterpret_cast<void*>(r.buffer),buffer,done);put(r.count,uint32_t(done));}
+                release(buffer,memory::Owner::Kernel);return valid?code(e):BadAddress;
+            }
+            release(buffer,memory::Owner::Kernel);
+        }
+        auto e=fs.read(p,reinterpret_cast<void*>(r.buffer),r.bytes,done,offset);
         put(r.count,uint32_t(done)); return code(e);
     }
     case Call::FileVersion: {
@@ -160,6 +312,14 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs,bool fileOps) {
         Path p;if(auto e=path(r.path,p))return e;
         if(protectedWrite(p))return code(Error::denied);
         Error primary=Error::ok;
+        if(r.expected&&remoteEligible(p,r.bytes))if(auto* buffer=allocate(r.bytes,memory::Owner::Kernel)){
+            memcpy(buffer,reinterpret_cast<const void*>(r.buffer),r.bytes);
+            const auto result=concurrentSave(p,static_cast<const uint8_t*>(buffer),r.bytes,primary,&expected,&next);
+            release(buffer,memory::Owner::Kernel);
+            const auto e=publishConcurrentFileChange(p,result);
+            if(!output<FileVersion>(r.next)||(r.primary&&!output<uint32_t>(r.primary)))return BadAddress;
+            if(e==Error::ok)put(r.next,next);if(r.primary)put(r.primary,code(primary));return code(e);
+        }
         auto e=documentSaveVersion(p,reinterpret_cast<const void*>(r.buffer),r.bytes,r.expected?&expected:nullptr,next,&primary);
         if(e==Error::ok)put(r.next,next);if(r.primary)put(r.primary,code(primary));return code(e);
     }
@@ -172,6 +332,31 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs,bool fileOps) {
         auto* data=reinterpret_cast<const void*>(r.buffer);
                 if(r.primary && !output<uint32_t>(r.primary))return BadAddress;
         Error primary=Error::ok;
+        if(call==Call::FileCreate&&!fileOps&&r.bytes<=CopyBuffer){
+            bool handled=false;
+            const auto result=concurrentMutation({MutationKind::Create,&p,nullptr,data,r.bytes},handled);
+            if(handled){if(r.primary)put(r.primary,code(result));return code(result);}
+        }
+        if(remoteEligible(p,r.bytes))if(auto* buffer=allocate(r.bytes,memory::Owner::Kernel)){
+            memcpy(buffer,data,r.bytes);
+            // Each durable phase has its own device reservation. The journal
+            // protects only the target between phases, not an entire volume.
+            if(call==Call::FileSave){
+                const auto result=concurrentSave(p,static_cast<const uint8_t*>(buffer),r.bytes,primary);
+                release(buffer,memory::Owner::Kernel);
+                const auto rc=publishConcurrentFileChange(p,result);
+                if(r.primary){if(!output<uint32_t>(r.primary))return BadAddress;put(r.primary,code(primary));}
+                return code(rc);
+            }
+            RemoteFile q{call,&p,buffer,r.bytes,0,0};
+            if(runStorageWork(p.drive(),remoteFile,&q)){
+                release(buffer,memory::Owner::Kernel);
+                const auto rc=publishConcurrentFileChange(p,q.result);
+                if(r.primary){if(!output<uint32_t>(r.primary))return BadAddress;put(r.primary,code(q.primary));}
+                return code(rc);
+            }
+            release(buffer,memory::Owner::Kernel);
+        }
         auto rc=call==Call::FileCreate ? fs.create(p,data,r.bytes) : fs.save(p,data,r.bytes,&primary);
         if(r.primary)put(r.primary,code(primary));
         return code(rc);
@@ -193,10 +378,14 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs,bool fileOps) {
     case Call::FileMutation: {
         FileMutationRequest r{};if(!fileOps)return Denied;
         if(!request(arg,r))return BadAddress;
-        if(r.flags&~uint32_t(Directory))return BadArgument;
+        const auto mode=r.flags&uint32_t(MutationTrash|MutationRestore|MutationPurge);
+        if(r.flags&~uint32_t(Directory|MutationTrash|MutationRestore|MutationPurge)||
+           (mode&&(mode&(mode-1))))return BadArgument;
         Path a,b;if(auto e=path(r.source,a))return e;
         if(r.destination){if(auto e=path(r.destination,b))return e;}
-        return code(fileMutation(a,r.destination?&b:nullptr,(r.flags&Directory)!=0,uint64_t(r.sizeHigh)<<32|r.sizeLow));
+        const auto intent=mode==MutationTrash?MutationIntent::Trash:mode==MutationRestore?MutationIntent::Restore:
+                          mode==MutationPurge?MutationIntent::Purge:MutationIntent::Ordinary;
+        return code(fileMutation(a,r.destination?&b:nullptr,(r.flags&Directory)!=0,uint64_t(r.sizeHigh)<<32|r.sizeLow,intent));
     }
     case Call::FileTransfer: {
         FileTransferRequest r{};TransferState state{};
@@ -209,6 +398,11 @@ uint32_t files(Call call,uint32_t arg,const app::Storage& fs,bool fileOps) {
     case Call::FileMkdir: case Call::FileRemove: {
         Path p; if (auto e=path(arg,p)) return e;
         if (protectedWrite(p) || p.root()) return code(Error::denied);
+        if(!fileOps){
+            bool handled=false;
+            const auto e=concurrentMutation({call==Call::FileMkdir?MutationKind::MakeDirectory:MutationKind::Remove,&p},handled);
+            if(handled)return code(e);
+        }
         const auto rc=call==Call::FileMkdir ? fs.mkdir(p) : fs.remove(p);
         return code(rc);
     }
@@ -530,7 +724,15 @@ uint32_t applicationCalls(Call call,uint32_t arg) {
         if (!request(arg,r)) return BadAddress;
         if (r.bytes>AppMaxArguments) return BadArgument;
         if (!span(r.arguments,r.bytes,false)) return BadAddress;
-        return launchApplication(static_cast<module::Id>(r.program),r.flags,reinterpret_cast<const void*>(r.arguments),r.bytes);
+        storageCall(true);uint32_t rc=Busy;
+        if(acquireStorageGuard()){
+            // Wait for the storage reservation before touching the application registry.
+            // Publishing the new task remains one non-suspending BSP transaction.
+            storageLoaderCritical(true);
+            rc=span(r.arguments,r.bytes,false)?launchApplication(static_cast<module::Id>(r.program),r.flags,reinterpret_cast<const void*>(r.arguments),r.bytes):BadAddress;
+            storageLoaderCritical(false);releaseStorageGuard();
+        }
+        storageCall(false);return rc;
     }
     case Call::AppInfo: {
         AppInfoRequest r; if (!request(arg,r) || !output<AppRecord>(r.out)) return BadAddress;
@@ -673,6 +875,8 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
     // and exchange its bounded RPC records. It cannot sleep inside a request,
     // allocate arbitrary memory, load libraries or open unrelated endpoints.
     if(cap==Basic && !serviceBasicAllowed(ctx.caps,call,(ctx.caps&PanelService) && panelDrawActive()))return Denied;
+    uint32_t scalar=0;
+    if(smp::localScalar(call,{currentTask(),ctx.caps,hal::ticks(),smpBspId()},scalar))return scalar;
     switch (call) {
     case Call::DragControl: {
         if(!(ctx.caps&(Documents|Windows|SystemUI)) || !ctx.session || !ctx.session->mode.width)return Denied;
@@ -741,6 +945,12 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
     }
     case Call::SettingsHosted:return settingsHosted();
     case Call::SettingsSelect:return selectSettingsPage(arg);
+    case Call::SmpInfo: {if(!output<smp::Info>(arg))return BadAddress;auto r=smpInfo();put(arg,r);return Ok;}
+    case Call::SmpCpuStats: {if(!output<smp::CpuStats>(arg))return BadAddress;smp::CpuStats r{};smpCpuStats(r);put(arg,r);return Ok;}
+    case Call::SmpCompute: {
+        smp::Compute r{};if(!request(arg,r)||!output<smp::Compute>(arg))return BadAddress;
+        uint32_t result=smpCompute(currentTask(),r);if(result==Ok){put(arg,r);logNumber("SMP JOB pid=",currentTask());logNumber(" cpu=",r.cpu);serial("\r\n");}return result;
+    }
     case Call::Current: return currentTask();
     case Call::Allocate: return reinterpret_cast<uint32_t>(appMemory.allocate(arg));
     case Call::Release: return appMemory.release(reinterpret_cast<void*>(arg));

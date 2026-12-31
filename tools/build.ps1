@@ -1,4 +1,4 @@
-﻿param([switch]$HostOnly, [switch]$Test32, [switch]$GuestOnly, [switch]$IdeTrace,[switch]$UsbDiagnostics,[string]$BuildRoot)
+param([switch]$HostOnly, [switch]$Test32, [switch]$GuestOnly, [switch]$IdeTrace,[switch]$UsbDiagnostics,[string]$BuildRoot)
 $ErrorActionPreference = 'Stop'
 function Run-Tool([string]$exe, [string[]]$arguments) {
     & $exe @arguments
@@ -58,12 +58,12 @@ try {
     $flags = @('/nologo','/c','/X','/U_WIN32','/GS-','/Gs262144','/Zl','/O1','/Oi-',
                '/arch:IA32','/utf-8','/Iplatform/x86/include','/Iplatform/x86',
                '/Isrc','/Ithird_party/fatfs',"/Fo$out/")
-    $c = @('third_party/fatfs/ff.c','third_party/fatfs/ffunicode.c','src/storage/diskio.c',
+    $c = @('third_party/fatfs/ff.c','third_party/fatfs/ffunicode.c','src/storage/diskio.c','src/storage/block_io.c','src/storage/metadata_lock.c','src/storage/wal3.c',
            'platform/x86/ata.c','platform/x86/machine.c','platform/x86/runtime.c','src/libs/gdi_backend.c')
     $cpp = @('src/fs/files.cpp','src/fs/path.cpp','src/fs/fat.cpp','src/core/session.cpp','src/core/memory.cpp','src/core/hal.cpp','src/core/kernel_boot.cpp','platform/x86/boot_info.cpp','platform/x86/clock_runtime.cpp','platform/x86/physical.cpp','platform/x86/kernel.cpp','src/libs/gui_backend.cpp')
     $cpp+='src/storage/partition.cpp'
     $modules=@(Get-ModuleSpecs)
-    $cpp+='platform/x86/interrupts.cpp','platform/x86/device_runtime.cpp','platform/x86/ahci.cpp','platform/x86/power_runtime.cpp'
+    $cpp+='platform/x86/interrupts.cpp','platform/x86/apic_runtime.cpp','platform/x86/smp_runtime.cpp','platform/x86/device_runtime.cpp','platform/x86/ahci.cpp','platform/x86/nvme.cpp','platform/x86/power_runtime.cpp'
     $cpp+='platform/x86/task_runtime.cpp'
     $cpp+='platform/x86/virtual.cpp'
     $cpp+='platform/x86/syscalls.cpp'
@@ -86,6 +86,7 @@ try {
     Run-Tool "$bin\ml.exe" @('/nologo','/c','/coff','/Iplatform/x86',"/Fo$out/diskboot.obj",'platform/x86/diskboot.asm')
     Run-Tool "$bin\ml.exe" @('/nologo','/c','/coff',"/Fo$out/isr.obj",'platform/x86/isr.asm')
     Run-Tool "$bin\ml.exe" @('/nologo','/c','/coff',"/Fo$out/context.obj",'platform/x86/context.asm')
+    Run-Tool "$bin\ml.exe" @('/nologo','/c','/coff',"/Fo$out/smp_start.obj",'platform/x86/smp_start.asm')
     # Keep the freestanding runtime helpers non-LTCG; MSVC cannot handle its
     # own memcpy/memset/_aulldiv implementations as whole-program IR.
     Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/std:c11','/GL','/Gw') + @($c | Where-Object {$_ -ne 'platform/x86/runtime.c'}))
@@ -111,7 +112,7 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
     # Place kernel constants after code to avoid an extra 4 KiB alignment gap.
     Run-Tool "$bin\link.exe" (@('/nologo','/nodefaultlib','/entry:start','/fixed','/base:0x100000','/merge:.rdata=.text',
              '/subsystem:native','/safeseh:no','/incremental:no','/opt:ref','/opt:icf','/EMITVOLATILEMETADATA:NO','/LTCG',
-             "/map:$out/kernel.map","/out:$out/kernel.exe","$out/isr.obj","$out/context.obj") + $objects)
+             "/map:$out/kernel.map","/out:$out/kernel.exe","$out/isr.obj","$out/context.obj","$out/smp_start.obj") + $objects)
     Run-Tool "$build\x64\Release\mkiso.exe" @("$out/boot.obj","$out/kernel.exe","$out/os.iso",
         "$out/diskboot.obj","$out/diskboot.bin","$out/kernel.bin")
     $efiBin=Join-Path $toolset.FullName 'bin\Hostx64\x64'
@@ -148,7 +149,7 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
     [string[]]$version=@('OS x86 BIOS / UEFI x64 loader / FAT32 modular system v33 (layout 3)',"Build $id ($profile)",
         "Built UTC $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))",
         "KERNEL.BIN $((Get-Item "$out/kernel.bin").Length) bytes, base 0x100000",
-        'SHA-256',$digest,'','Module ABI 38 / syscall ABI 33','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 3.0 / backends GDI 2.0, GUI 2.0','Clipboard API: CLIPBRD 2.0','Clipboard History: 1.0','Context Menu API: 1.0','Context Menu Extensions: 1.0','File Clipboard UI: 1.0','Editor Clipboard UI: 1.0','File Selection UI: 1.0','Recursive File Operations: 1.0','File Transfer Manager: 1.0','Recycle Bin Manager: 1.0','Undo / Redo Manager: 1.0','Drag & Drop API: 1.0','File Properties API: 1.0','File Search API: 1.0','Application Registry: 1.0','Device Manager: 1.2','Driver Manager: 1.1','Plug & Play Manager: 1.0','Hardware Resource Manager: 1.0','USB Controller API: 2.0','USB Hub Manager: 1.0','USB HID Driver: 1.0','UHCI Driver: 1.0','OHCI Driver: 1.0','EHCI Driver: 1.0','xHCI Driver: 1.0','ACPI Power Manager: 1.0','Hardware Abstraction Layer: 1.0','Program image span: 96 KiB')
+        'SHA-256',$digest,'','Module ABI 38 / syscall ABI 36','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 3.0 / backends GDI 2.0, GUI 2.0','Unified System API: SYSTEM 1.0','Clipboard API: CLIPBRD 2.0','Clipboard History: 1.0','Context Menu API: 1.0','Context Menu Extensions: 1.0','File Clipboard UI: 1.0','Editor Clipboard UI: 1.0','File Selection UI: 1.0','Recursive File Operations: 1.0','File Transfer Manager: 1.0','Recycle Bin Manager: 1.0','Undo / Redo Manager: 1.0','Drag & Drop API: 1.0','File Properties API: 1.0','File Search API: 1.0','Application Registry: 1.0','Device Manager: 1.2','Driver Manager: 1.1','Plug & Play Manager: 1.0','Hardware Resource Manager: 1.0','USB Controller API: 2.0','USB Hub Manager: 1.0','USB HID Driver: 1.0','UHCI Driver: 1.0','OHCI Driver: 1.0','EHCI Driver: 1.0','xHCI Driver: 1.0','ACPI Power Manager: 1.0','APIC / IOAPIC Manager: 1.0','SMP Manager: 3.0 (AP run queues and local syscalls)','Hardware Abstraction Layer: 1.0','Program image span: 96 KiB')
     foreach ($spec in $modules) {
         $version+="$($spec.Name) $((Get-Item -LiteralPath "$out/$($spec.Name)").Length) bytes"
     }
