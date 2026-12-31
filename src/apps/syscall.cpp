@@ -17,6 +17,7 @@
 #include "core/devices.h"
 #include "fs/files.hpp"
 #include "core/smp.hpp"
+#include "core/preview.hpp"
 #include <string.h>
 
 namespace {
@@ -220,10 +221,16 @@ bool awaitGone(uint32_t peer) {
 }
 bool localIpc() {
     using namespace os::ipc_demo;
+    // Even a foreground diagnostics process with ReadFiles is not Files.
+    if(invoke(Call::PreviewConnect)!=Denied || ipcOpen(preview::Endpoint)!=Denied)return false;
     if (ipcFind(Client)!=NoPeer || ipcOpen("bad name")!=BadArgument || ipcOpen(Client)!=Ok) return false;
     const auto self=current();
     IpcMessage m{};
-    bool ok=ipcFind(Client)==self && ipcOpen(Client)==Busy &&
+    const bool gated=ipcSend(self,preview::RequestType,1)==Denied &&
+        ipcReply(self,preview::RequestType,1,nullptr,0)==Denied &&
+        ipcCall(self,preview::RequestType,1,nullptr,0,Ping,m,1)==Denied;
+    if(gated)log("PREVIEW ACCESS DENIED PASS\r\n");
+    bool ok=gated && ipcFind(Client)==self && ipcOpen(Client)==Busy &&
         ipcReceive(m,0)==Empty && ipcSend(0,Ping,0)==NoPeer &&
         ipcSend(self,Ping,0,nullptr,IpcPayload+1)==BadArgument &&
         ipcSend(self,Ping,0,reinterpret_cast<void*>(0x10000),1)==BadAddress &&

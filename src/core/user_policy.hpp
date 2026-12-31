@@ -11,6 +11,7 @@ inline uint32_t programCapabilities(module::Id id,bool foreground) {
     if(module::displayProgram(id))return Basic|DisplayService;
     if(module::wmProgram(id))return Basic|WmService;
     if(module::clipboardProgram(id))return Basic|Ipc|Shared;
+    if(id==Id::Preview)return Basic|Ipc|Shared|ReadFiles;
     if(module::fileOpsProgram(id))return Basic|Ipc|Shared|ReadFiles|WriteFiles;
     if(foreground && id==Id::Syscall)return ForegroundCaps;
     if(module::systemProgram(id)) {

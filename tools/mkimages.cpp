@@ -56,6 +56,7 @@ static std::string installedPath(const os::module::Spec& spec) {
     case os::module::Folder::SYSTEM:path+="System";break;
     case os::module::Folder::TOOLS:path+="Tools";break;
     case os::module::Folder::LIBS:path+="Libs";break;
+    case os::module::Folder::FILETYPES:path+="Libs/FileTypes";break;
     default:throw std::runtime_error("invalid module folder");
     }
     char name[13];os::module::diskFilename(spec.id,name);
@@ -104,7 +105,7 @@ struct SystemFiles {
             f_chmod("0:/OS/KERNEL.BIN",flags,flags)==FR_OK &&
             f_chmod("0:/OS/VERSION.TXT",AM_SYS|AM_RDO,flags)==FR_OK &&
             f_chmod("0:/OS",AM_SYS|AM_HID,flags)==FR_OK)) return false;
-        for (auto dir : {"0:/OS/Drivers","0:/OS/Apps","0:/OS/System","0:/OS/Tools","0:/OS/Libs","0:/OS/Configs"}) {
+        for (auto dir : {"0:/OS/Drivers","0:/OS/Apps","0:/OS/System","0:/OS/Tools","0:/OS/Libs","0:/OS/Libs/FileTypes","0:/OS/Configs"}) {
             if (f_mkdir(dir)!=FR_OK || f_chmod(dir,AM_SYS,flags)!=FR_OK) return false;
         }
         size_t i=0;bool settingsDir=false;
@@ -366,6 +367,7 @@ int main(int argc, char** argv) try {
         std::strcmp(fs::path(argv[3]).filename().string().c_str(),"DISPLAY.APP")==0?os::module::Id::DisplayServer:
         std::strcmp(fs::path(argv[3]).filename().string().c_str(),"WINMGR.APP")==0?os::module::Id::WindowManager:
         std::strcmp(fs::path(argv[3]).filename().string().c_str(),"DIALOG.APP")==0?os::module::Id::Dialog:
+        std::strcmp(fs::path(argv[3]).filename().string().c_str(),"PREVIEW.APP")==0?os::module::Id::Preview:
         std::strcmp(fs::path(argv[3]).filename().string().c_str(),"EDITOR.APP")==0?os::module::Id::Editor:os::module::Id(0)):nullptr;
     if(failing && !service)return 2;
     const auto source=failing?fs::absolute(argv[3]):fs::path{};

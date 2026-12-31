@@ -9,6 +9,7 @@
 #include "core/device_inventory.hpp"
 #include <cstddef>
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 #define CHECK(v) do { if(!(v)){std::fprintf(stderr,"api_contract.cpp:%d %s\n",__LINE__,#v);std::exit(1);} } while(0)
 using namespace os::user;
@@ -34,6 +35,8 @@ void numbers(){
     CHECK(Abi==36 && os::module::Abi==38 && unsigned(Call::Capabilities)==10);
     uint32_t hash=2166136261u;
     for(auto e:entries){
+        if(e.call==Call::DocRefreshTimer){CHECK(uint32_t(e.call)==0x0a15u && e.capability==Documents);continue;}
+        if(e.call==Call::PreviewConnect){CHECK(uint32_t(e.call)==0x1202u && e.capability==Ipc);continue;}
         if(e.call==Call::FileRemovableMask){CHECK(uint32_t(e.call)==0x0119u&&e.capability==ReadFiles);continue;}
         if(e.call==Call::SmpInfo||e.call==Call::SmpCompute){CHECK(uint32_t(e.call)==(e.call==Call::SmpInfo?0x30du:0x30eu)&&e.capability==Basic);continue;}
         if(e.call==Call::SmpCpuStats){CHECK(uint32_t(e.call)==0x30fu&&e.capability==Basic);continue;}
@@ -75,7 +78,7 @@ void numbers(){
         CHECK(requiredCapability(e.call)==e.capability);
         CHECK(e.capability && !(e.capability&(e.capability-1)));
     }
-    CHECK(sizeof(entries)/sizeof(entries[0])==149 && hash==0x467275cfu);
+    CHECK(sizeof(entries)/sizeof(entries[0])==151 && hash==0x467275cfu);
     for(uint32_t n=0;n<=0x1300;++n){
         uint32_t mask=0;unsigned matches=0;
         for(auto e:entries)if(uint32_t(e.call)==n){++matches;mask=e.capability;}
@@ -94,6 +97,13 @@ void policy(){
     CHECK(programCapabilities(Id::Home,false)==Basic && programCapabilities(Id::Desktop,false)==Basic);
     CHECK(programCapabilities(Id::Syscall,true)==ForegroundCaps && programCapabilities(Id::Syscall,false)==Basic);
     CHECK(programCapabilities(Id::Manager,true)==(Basic|ReadFiles|WriteFiles|Documents|Surfaces|Ipc|Shared));
+    CHECK(programCapabilities(Id::Preview,false)==(Basic|ReadFiles|Ipc|Shared));
+    CHECK(os::module::lazyService(Id::Preview) && !os::module::foregroundProgram(Id::Preview) && !os::module::independentProgram(Id::Preview));
+    unsigned slot=6;
+    for(auto id:{Id::Format,Id::FmtTxt,Id::FmtBmp,Id::FmtPng,Id::FmtJpeg}){
+        CHECK(os::module::userLibrary(id) && !os::module::residentLibrary(id));
+        CHECK(os::module::userLibrarySlot(id)==slot++ && os::module::location(id)==os::module::Folder::FILETYPES);
+    }
     CHECK(programCapabilities(Id::Editor,false)==programCapabilities(Id::Manager,true));
     CHECK(programCapabilities(Id::Window,false)==(Basic|Windows|Shared|Surfaces));
     CHECK(programCapabilities(Id::TransferManager,false)==(Basic|Ipc|Shared|Windows|Surfaces));

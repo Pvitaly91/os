@@ -75,11 +75,16 @@ Error desktopChanged(const Path& path,Error rc) {
     windowCursor(true);
     return rc;
 }
-Error fileChanged(const Path& path,Error rc){
+// Invalidate idle previews too. Config writes and uncertain commits need
+// the same drive revision as ordinary documents, without invoking the compositor.
+void notifyFileChange(const Path& path,Error rc){
     if(rc==Error::ok || rc==Error::io || rc==Error::recovery){
         publishFileChange(path.drive());
         if(current && current->mode.width)gui_backend_file_changed();
     }
+}
+Error fileChanged(const Path& path,Error rc){
+    notifyFileChange(path,rc);
     return desktopChanged(path,rc);
 }
 // Compositing can suspend the caller in a Display Server RPC. Do not
@@ -305,6 +310,10 @@ int nextEvent(Pointer* pointer) {
         if (k==K_POINTER) {
             pointerPosition(p);
 #ifdef OS_KERNEL_GUI
+            // A drop can raise a covered window and blit its entire frame
+            // inside drag::input, before normal GUI event routing hides the
+            // software cursor. raster_blit rejects a visible cursor.
+            if(!(p.buttons&1))d.cursor(-1,-1);
             const int dragEvent=drag::input(k,p,managed);
             if(dragEvent<0)continue;
             if(dragEvent==K_DROP){if(pointer)*pointer=p;return K_DROP;}
@@ -608,6 +617,7 @@ uint32_t os::configureDriver(const driver::SetRequest& q){
         auto rc=files->save(path,data,n);
         if(rc==Error::notFound)rc=files->create(path,data,n);
         if(rc==Error::ok)rc=files->sync('C');
+        notifyFileChange(path,rc);
         machine->log(rc==Error::ok?"DRIVER CONFIG SAVED\r\n":"DRIVER CONFIG SAVE FAILED\r\n");
         return rc==Error::ok?user::Ok:user::Unavailable;
     });
@@ -622,8 +632,9 @@ uint32_t os::saveAppRegistry(const user::AppRegistrySnapshot& next){
     auto rc=files->save(p,next.text,strlen(next.text));
     if(rc==Error::notFound)rc=files->create(p,next.text,strlen(next.text));
     if(rc==Error::ok)rc=files->sync('C');
+    notifyFileChange(p,rc);
     if(rc!=Error::ok)return user::Unavailable;
-    publishFileChange(p.drive());appRegistryState=next;++appRegistryState.revision;
+    appRegistryState=next;++appRegistryState.revision;
     machine->log("APP REGISTRY SAVE OK\r\n");return user::Ok;
 }
 static app::associations::Catalog associationIndex{};
@@ -637,7 +648,7 @@ uint32_t os::saveAssociations(const user::AssociationSnapshot& next){
     auto rc=files->save(p,next.text,strlen(next.text));
     if(rc==Error::notFound)rc=files->create(p,next.text,strlen(next.text));
     if(rc==Error::ok)rc=files->sync('C');
-    if(rc!=Error::ok){line("ASSOCIATION SAVE ",message(rc));return user::Unavailable;}
+    if(rc!=Error::ok){notifyFileChange(p,rc);line("ASSOCIATION SAVE ",message(rc));return user::Unavailable;}
     publishFileChange(p.drive());
     associationState=next;++associationState.revision;associationIndex=index;
     // Publish the new metadata once after a durable commit. The shell's
@@ -687,7 +698,8 @@ Error os::fileTransfer(const Path& a,const Path& b,TransferPhase phase,bool move
     if(app::systemPath(b) || (move && app::systemPath(a)))return Error::denied;
     const auto e=files->fileTransfer(a,b,phase,move,replace,state);
     if(phase==TransferPhase::Commit && state.committed){fileChanged(b,Error::ok);if(move)fileChanged(a,Error::ok);}
-    if(phase==TransferPhase::RemoveEmptyDir && e==Error::ok)fileChanged(a,e);
+    else if(phase==TransferPhase::Commit && (e==Error::io || e==Error::recovery))notifyFileChange(b,e);
+    if(phase==TransferPhase::RemoveEmptyDir)fileChanged(a,e);
     return e;
 }
 
@@ -705,7 +717,8 @@ bool os::persistPreferences(const app::Preferences& p,bool retry) {
             Error e=files->save(path,data,bytes);
             if(e==Error::notFound)e=files->create(path,data,bytes);
             if(e==Error::ok)e=files->sync('C');
-            if(e==Error::ok){publishFileChange(path.drive());pendingConfig&=~(1u<<i);}else pendingConfig|=1u<<i;
+            notifyFileChange(path,e);
+            if(e==Error::ok)pendingConfig&=~(1u<<i);else pendingConfig|=1u<<i;
             line("SETTINGS SAVE ",e==Error::ok?"OK":message(e));
             line("SETTINGS CONFIG WRITE ",names[i]);
         }
@@ -724,7 +737,7 @@ bool os::persistPreferences(const app::Preferences& p,bool retry) {
         if(e==Error::ok || e==Error::exists)e=files->create(path,data,bytes);
     }
     if(e==Error::ok)e=files->sync('C');
-    if(e==Error::ok)publishFileChange(path.drive());
+    notifyFileChange(path,e);
     configurationFailed=e!=Error::ok;
     line("SETTINGS SAVE ",configurationFailed?message(e):"OK");
     return !configurationFailed;

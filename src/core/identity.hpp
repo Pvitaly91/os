@@ -4,7 +4,7 @@
 namespace os::module {
 constexpr uint32_t Abi = OS_MODULE_ABI;
 enum class Role : uint32_t { Driver=1, Program, Panel, Library };
-enum class Folder : uint8_t { Unknown, DRIVERS, LIBS, APPS, SYSTEM, TOOLS, SETTINGS };
+enum class Folder : uint8_t { Unknown, DRIVERS, LIBS, APPS, SYSTEM, TOOLS, SETTINGS, FILETYPES };
 enum class Id : uint32_t {
 #define OS_MODULE(id,symbol,name,role,address,folder) symbol=id,
 #include "modules.def"
@@ -22,8 +22,26 @@ constexpr Folder location(Id id) {
 }
 // Only these libraries have a user-safe callback ABI and preserved fixups.
 // Stable slots are architecture-local virtual addresses, never caller-supplied.
-constexpr unsigned UserLibraryCount=6;
-constexpr unsigned userLibrarySlot(Id id) {return id==Id::Conio?0u:id==Id::Tui?1u:id==Id::Gdi?2u:id==Id::Gui?3u:id==Id::ClipboardLib?4u:id==Id::SystemLib?5u:UserLibraryCount;}
+constexpr unsigned UserLibraryCount=11;
+constexpr unsigned userLibrarySlot(Id id) {
+    switch(id) {
+    case Id::Conio:return 0;
+    case Id::Tui:return 1;
+    case Id::Gdi:return 2;
+    case Id::Gui:return 3;
+    case Id::ClipboardLib:return 4;
+    case Id::SystemLib:return 5;
+    case Id::Format:return 6;
+    case Id::FmtTxt:return 7;
+    case Id::FmtBmp:return 8;
+    case Id::FmtPng:return 9;
+    case Id::FmtJpeg:return 10;
+    default:return UserLibraryCount;
+    }
+}
+constexpr bool formatLibrary(Id id){return userLibrarySlot(id)>=6 && userLibrarySlot(id)<UserLibraryCount;}
+// Only these two legacy interfaces also have a supervisor entry point.
+constexpr bool residentLibrary(Id id){return id==Id::Conio || id==Id::Tui;}
 constexpr bool userLibrary(Id id) {return userLibrarySlot(id)<UserLibraryCount;}
 // Independent programs never receive the foreground Session or display pointers.
 inline bool windowProgram(Id id) {return id==Id::Window || id==Id::External || id==Id::Dialog || id==Id::TransferManager || id==Id::RecycleBin || id==Id::Search || id==Id::AppManager;}
@@ -33,7 +51,7 @@ inline bool displayProgram(Id id) { return id==Id::DisplayServer; }
 inline bool wmProgram(Id id) { return id==Id::WindowManager; }
 inline bool clipboardProgram(Id id) { return id==Id::Clipboard; }
 inline bool fileOpsProgram(Id id) { return id==Id::FileOps; }
-inline bool lazyService(Id id) {return clipboardProgram(id) || fileOpsProgram(id);}
+inline bool lazyService(Id id) {return clipboardProgram(id) || fileOpsProgram(id) || id==Id::Preview;}
 // System service is not a publicly launchable independent application.
 inline bool backgroundProgram(Id id) { return independentProgram(id) || panelProgram(id) || displayProgram(id) || wmProgram(id) || lazyService(id); }
 inline bool documentProgram(Id id) {return id==Id::Manager || id==Id::Editor;}
@@ -70,6 +88,7 @@ inline constexpr AppMetadata metadata(Id id){
 inline const char* settingsTitle(Id id){const auto m=metadata(id);return m.name?m.name:"Settings";}
 #define OS_FOLDER_DRIVERS "DRIVERS"
 #define OS_FOLDER_LIBS "LIBS"
+#define OS_FOLDER_FILETYPES "LIBS\\FILETYPES"
 #define OS_FOLDER_APPS "APPS"
 #define OS_FOLDER_SYSTEM "SYSTEM"
 #define OS_FOLDER_TOOLS "TOOLS"

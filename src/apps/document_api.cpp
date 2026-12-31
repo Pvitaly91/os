@@ -218,6 +218,15 @@ void openDocumentGui() {
 
 }
 const menu::Api* contextMenuApi(){return gui.contextMenu;}
+uint32_t* documentPixels(const GuiWindow& w,GdiRect r,uint32_t& stride) {
+    if(!surfaceActive || !surfaceView.token || r.w<=0 || r.h<=0)return nullptr;
+    const int x=r.x-w.frame.x-1,y=r.y-w.frame.y-28;
+    if(x<0 || y<0 || unsigned(x)>=surfaceView.width || unsigned(y)>=surfaceView.height ||
+       unsigned(r.w)>surfaceView.width-unsigned(x) || unsigned(r.h)>surfaceView.height-unsigned(y))return nullptr;
+    // surfaceAt has already checked the binding's pitch and capacity.
+    stride=surfaceView.stride;
+    return reinterpret_cast<uint32_t*>(surfaceView.address)+unsigned(y)*stride+unsigned(x);
+}
 int chooseFileDialog(GuiWindow& w,const user::FileDialogRequest& q,user::FileDialogResult& r) {
     uint32_t rc;const int normal=user::showFileDialog(q,r,&rc);
     if(normal!=FileDialogError || !dialogFallbackAllowed(rc) || !gui.fileDialog)return normal;

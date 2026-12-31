@@ -3,6 +3,7 @@
 #include "core/smp_syscall.hpp"
 #include "core/clipboard_protocol.hpp"
 #include "core/fileops_protocol.hpp"
+#include "core/preview.hpp"
 #include "core/drag_drop.hpp"
 #include "syscalls.hpp"
 #include "window_runtime.hpp"
@@ -572,7 +573,9 @@ bool transferMonitorRequest(uint32_t buffer,uint32_t bytes){
         r.command!=fileops::PasteKeepBoth && r.command!=fileops::PasteInteractive && r.command!=fileops::RecycleGroup && r.command!=fileops::DeleteGroup && r.command!=fileops::RenameItem && r.command!=fileops::RestoreItem && r.command!=fileops::PurgeItem;
 }
 uint32_t messaging(Call call,uint32_t arg,module::Id program) {
+    const auto previewClient=[&](){return program==module::Id::Manager && userTarget(currentTask(),ReadFiles);};
     switch (call) {
+    case Call::PreviewConnect: return arg?BadArgument:previewClient()?connectService(module::Id::Preview):Denied;
     case Call::ClipboardConnect: return arg?BadArgument:connectService(module::Id::Clipboard);
     case Call::FileOpsConnect: return arg?BadArgument:(!userTarget(currentTask(),WriteFiles) && program!=module::Id::TransferManager && program!=module::Id::RecycleBin)?Denied:connectService(module::Id::FileOps);
     case Call::IpcOpen: case Call::IpcFind: {
@@ -581,6 +584,7 @@ uint32_t messaging(Call call,uint32_t arg,module::Id program) {
         if (!string(arg,name,sizeof(name))) return BadAddress;
         if(call==Call::IpcOpen && !strcmp(name,clipboard::Endpoint) && !module::clipboardProgram(program))return Denied;
         if(call==Call::IpcOpen && !strcmp(name,fileops::Endpoint) && !module::fileOpsProgram(program))return Denied;
+        if(call==Call::IpcOpen && !strcmp(name,preview::Endpoint) && program!=module::Id::Preview)return Denied;
         if(call==Call::IpcOpen && !strcmp(name,fileops::TransferUiEndpoint) && program!=module::Id::TransferManager)return Denied;
         if(call==Call::IpcOpen && !strcmp(name,"os.recycleui") && program!=module::Id::RecycleBin)return Denied;
         return call==Call::IpcOpen ? ipcOpen(name) : ipcFind(name);
@@ -588,6 +592,7 @@ uint32_t messaging(Call call,uint32_t arg,module::Id program) {
     case Call::IpcSend: case Call::IpcReply: {
         IpcSendRequest r;
         if (!request(arg,r)) return BadAddress;
+        if(r.type==preview::RequestType && !previewClient())return Denied;
         if(r.type==fileops::RequestType && !userTarget(currentTask(),WriteFiles) && (program!=module::Id::TransferManager || !transferMonitorRequest(r.buffer,r.bytes)) && (program!=module::Id::RecycleBin || !recycleRequest(r.buffer,r.bytes)))return Denied;
         if (r.bytes>IpcPayload) return BadArgument;
         if (!span(r.buffer,r.bytes,false)) return BadAddress;
@@ -598,6 +603,7 @@ uint32_t messaging(Call call,uint32_t arg,module::Id program) {
     case Call::IpcCall: {
         IpcCallRequest r{};
         if(!request(arg,r) || !output<IpcMessage>(r.out))return BadAddress;
+        if(r.type==preview::RequestType && !previewClient())return Denied;
         if(r.type==fileops::RequestType && !userTarget(currentTask(),WriteFiles) && (program!=module::Id::TransferManager || !transferMonitorRequest(r.buffer,r.bytes)) && (program!=module::Id::RecycleBin || !recycleRequest(r.buffer,r.bytes)))return Denied;
         if(r.bytes>IpcPayload)return BadArgument;
         if(!span(r.buffer,r.bytes,false))return BadAddress;

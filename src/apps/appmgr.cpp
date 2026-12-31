@@ -18,6 +18,7 @@ constexpr const char* builtinPaths[]={
 #define APP_PATH_TOOLS(name)
 #define APP_PATH_SETTINGS(name)
 #define APP_PATH_LIBS(name)
+#define APP_PATH_FILETYPES(name)
 #define APP_PATH_DRIVERS(name)
 #define OS_MODULE(value,symbol,name,role,address,folder) APP_PATH_##folder(name)
 #include "core/modules.def"

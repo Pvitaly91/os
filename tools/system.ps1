@@ -16,7 +16,7 @@ function Find-SystemBuild([string]$Project,[string]$Marker,[string]$BuildRoot) {
         $mark=Join-Path $item.FullName $Marker
         if (Test-Path -LiteralPath $mark -PathType Leaf) {
             Assert-PlainPath $mark $false
-            if ([IO.File]::ReadAllText($mark) -cin @(if($Marker -ne 'modules-host-layout3.ok'){'OS-MODULES-v33-layout3';'OS-MODULES-v34-layout3'};'OS-MODULES-v36-dynamic1';'OS-MODULES-v37-pnp1','OS-MODULES-v38-resources1')) { Get-Item -LiteralPath $mark }
+            if ([IO.File]::ReadAllText($mark) -cin @(if($Marker -ne 'modules-host-layout3.ok'){'OS-MODULES-v33-layout3';'OS-MODULES-v34-layout3'};'OS-MODULES-v36-dynamic1';'OS-MODULES-v37-pnp1','OS-MODULES-v38-resources1','OS-MODULES-v38-filetypes1')) { Get-Item -LiteralPath $mark }
         }
     }
     $last=$complete | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
@@ -54,7 +54,7 @@ function Get-SystemArtifacts([string]$Build,[switch]$HddOnly) {
     if(Test-Path -LiteralPath "$Build\guest\PHOTO.APP" -PathType Leaf) {
         foreach($name in 'PHOTO.APP','Lake.bmp','Mountain-lake.png','Wildflowers.jpg') { $names+="guest\$name" }
     }
-    foreach ($fixture in 'TASKBAR.APP','DISPLAY.APP','WINMGR.APP','DIALOG.APP','EDITOR.APP') { if (Test-Path -LiteralPath "$Build\test-services\$fixture" -PathType Leaf) { $names+="test-services\$fixture" } }
+    foreach ($fixture in 'TASKBAR.APP','DISPLAY.APP','WINMGR.APP','DIALOG.APP','EDITOR.APP','PREVIEW.APP') { if (Test-Path -LiteralPath "$Build\test-services\$fixture" -PathType Leaf) { $names+="test-services\$fixture" } }
     foreach ($name in $names) {
         if ($HddOnly -and $name -eq 'guest\os.iso') { continue }
         $path=$Build
@@ -86,7 +86,7 @@ function New-SystemPair([string]$Build,[string]$Parent,[string]$Leaf,[switch]$Gp
     if (Test-Path -LiteralPath $target) { throw "Refusing to reuse $target" }
     Push-Location -LiteralPath $Parent
     try {
-        $profile=if ($Leaf -eq 'seed' -and ($env:OS_QEMU_PHOTO -eq '1' -or $env:OS_QEMU_ASSOC -eq '1' -or $env:OS_QEMU_ASSOC_ICONS -eq '1' -or $env:OS_QEMU_FILE_DIALOG -eq '1' -or $env:OS_QEMU_STABILIZATION -eq '1' -or $env:OS_QEMU_STOCK_GROUP -in @('context-menu','app-registry','launcher-grid'))) { 'system-photo-test' } elseif ($Leaf -eq 'seed' -and (Test-Path -LiteralPath "$Build\guest\SETTINGS.CFG")) { 'system-test' } else { 'system' }
+        $profile=if ($Leaf -eq 'seed' -and ($env:OS_QEMU_PHOTO -eq '1' -or $env:OS_QEMU_ASSOC -eq '1' -or $env:OS_QEMU_ASSOC_ICONS -eq '1' -or $env:OS_QEMU_FILE_DIALOG -eq '1' -or $env:OS_QEMU_STABILIZATION -eq '1' -or $env:OS_QEMU_STOCK_GROUP -in @('context-menu','app-registry','launcher-grid','formats'))) { 'system-photo-test' } elseif ($Leaf -eq 'seed' -and (Test-Path -LiteralPath "$Build\guest\SETTINGS.CFG")) { 'system-test' } else { 'system' }
         if($Gpt){$profile=if($Leaf -eq 'seed'){'system-gpt-test'}else{'system-gpt'}}
         & "$Build\x64\Release\mkimages.exe" $profile $Leaf "$Build\guest"
         if ($LASTEXITCODE) { throw "System pair creation failed ($LASTEXITCODE)" }

@@ -3,7 +3,16 @@
 using namespace os::user;
 extern "C" void app_main(unsigned) {
     if(invoke(Call::Version)!=Abi)exit(1);
-#if defined(TEST_PANEL_FAULT)
+#if defined(TEST_PREVIEW_FAULT)
+    if(ipcOpen("os.preview")!=Ok)exit(2);
+    IpcMessage msg{};
+    if(ipcReceive(msg,500)!=Ok)exit(3);
+    log("FIXTURE PREVIEW FAULT\r\n");
+    __asm {
+        _emit 0x0f
+        _emit 0x0b
+    }
+#elif defined(TEST_PANEL_FAULT)
     PanelRequest q{};SurfaceView view{};
     if(invoke(Call::PanelReceive,address(&q))!=Ok || q.x>=0 ||
        surfaceAcquire(SurfacePanel,view)!=Ok || !view.token)exit(2);

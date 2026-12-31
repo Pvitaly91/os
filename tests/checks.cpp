@@ -595,7 +595,7 @@ static void systemTest(const char* folder, bool exported) {
         if (exported && entry.hidden) verify(f,path("D:/KERNEL.BIN"),expected);
         std::printf("FatFs C:/OS/%s matched %zu bytes\n",name,expected.size());
     }
-    for (auto directory : {"C:/OS/Drivers","C:/OS/Apps","C:/OS/System","C:/OS/Tools","C:/OS/Libs","C:/OS/Configs","C:/OS/Apps/Settings"}) {
+    for (auto directory : {"C:/OS/Drivers","C:/OS/Apps","C:/OS/System","C:/OS/Tools","C:/OS/Libs","C:/OS/Libs/FileTypes","C:/OS/Configs","C:/OS/Apps/Settings"}) {
         OK(f.stat(path(directory),entry));
         CHECK(entry.directory && entry.system);
         CHECK(!strcmp(entry.name,strrchr(directory,'/')+1));
@@ -626,6 +626,10 @@ static void systemTest(const char* folder, bool exported) {
         std::string expected(std::istreambuf_iterator<char>(in), {});
         CHECK(os::module::valid(spec,reinterpret_cast<const uint8_t*>(expected.data()),expected.size()));
         Path file=path(spec.path);
+        if(os::module::formatLibrary(spec.id)){
+            const auto legacy=path(std::string("C:/OS/Libs/")+spec.name);
+            CHECK(f.stat(legacy,entry)==Error::notFound);
+        }
         OK(f.stat(file,entry));
         CHECK(entry.readOnly && entry.system && entry.archive && !entry.hidden);
         char actual[13];os::module::diskFilename(spec.id,actual);CHECK(!strcmp(entry.name,actual));

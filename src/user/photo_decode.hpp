@@ -15,13 +15,13 @@ inline uint32_t be32(const uint8_t* p){return uint32_t(be16(p))<<16|be16(p+2);}
 inline bool dimensions(unsigned w,unsigned h){return w && h && w<=MaxSide && h<=MaxSide && w<=MaxPixels/h;}
 inline uint32_t rgb(unsigned r,unsigned g,unsigned b){return (r<<16)|(g<<8)|b;}
 inline unsigned clamp(int n){return n<0?0u:n>255?255u:unsigned(n);}
-inline bool create(const Heap& heap,Image& im,unsigned w,unsigned h){
+template<class Allocator> inline bool create(const Allocator& heap,Image& im,unsigned w,unsigned h){
     if(!dimensions(w,h))return false;
     auto* pixels=static_cast<uint32_t*>(heap.allocate(w*h*4));
     if(!pixels)return false;im={pixels,w,h};return true;
 }
-inline void discard(const Heap& heap,Image& im){if(im.pixels)heap.release(im.pixels);im={};}
-inline bool bmp(const uint8_t* p,unsigned n,const Heap& heap,Image& im){
+template<class Allocator> inline void discard(const Allocator& heap,Image& im){if(im.pixels)heap.release(im.pixels);im={};}
+template<class Allocator> inline bool bmp(const uint8_t* p,unsigned n,const Allocator& heap,Image& im){
     if(n<54 || p[0]!='B' || p[1]!='M')return false;
     const auto off=le32(p+10),dib=le32(p+14),w=le32(p+18),rawH=le32(p+22);
     const bool top=(rawH&0x80000000u)!=0;const auto h=top?0u-rawH:rawH;
@@ -116,7 +116,7 @@ inline unsigned paeth(unsigned a,unsigned b,unsigned c){
     if(pa<0)pa=-pa;if(pb<0)pb=-pb;if(pc<0)pc=-pc;
     return pa<=pb && pa<=pc?a:pb<=pc?b:c;
 }
-inline bool png(const uint8_t* p,unsigned n,const Heap& heap,Image& im){
+template<class Allocator> inline bool png(const uint8_t* p,unsigned n,const Allocator& heap,Image& im){
     const uint8_t signature[]={137,80,78,71,13,10,26,10};
     if(n<33 || memcmp(p,signature,8))return false;
     unsigned w=0,h=0,channels=0,kind=0,used=0,offset=8;
@@ -254,7 +254,7 @@ inline bool jpegBlock(JBits& bits,JComp& c,const JHuff* huff,const uint16_t* qua
     }
     if(bits.bad)return false;idct(coeff,output);return true;
 }
-inline bool jpeg(const uint8_t* p,unsigned n,const Heap& heap,Image& im){
+template<class Allocator> inline bool jpeg(const uint8_t* p,unsigned n,const Allocator& heap,Image& im){
     if(n<4 || p[0]!=255 || p[1]!=216)return false;
     uint16_t quant[4][64]{};bool qReady[4]{};
     JHuff ht[8]{};JComp c[3]{};unsigned w=0,h=0,nc=0,mh=0,mv=0,restart=0,pos=2;

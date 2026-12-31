@@ -145,15 +145,15 @@ function Check-Memory([string]$name,[string]$seen,[int]$ramMiB) {
     Record-Result "PASS memory $name / $ramMiB MiB / managed=$total KiB / peak=$peak KiB / all blocks released"
 }
 function Check-Libraries([string]$name,[string]$seen) {
-    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0;5=0}; $opened=@{}
+    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0;5=0;6=0;7=0;8=0;9=0;10=0}; $opened=@{}
     foreach($event in ($seen -split '\r?\n')) {
         if($event -match '^LIB MAP pid=(\d+) slot=(\d+) code=(\d+) data=(\d+) ro=(\d+) rw=(\d+) users=(\d+)$') {
             $tid=[long]$Matches[1]; $slot=[int]$Matches[2];$code=[long]$Matches[3];$data=[long]$Matches[4]
             $ro=[long]$Matches[5];$rw=[long]$Matches[6];$users=[int]$Matches[7]
             $key="$slot/$tid"
-            if($slot -notin 0,1,2,3,4,5 -or $active.ContainsKey($key) -or
+            if($slot -notin 0,1,2,3,4,5,6,7,8,9,10 -or $active.ContainsKey($key) -or
                $code -lt 1MB -or ($rw -and $data -lt 1MB) -or $code%4096 -or $data%4096 -or $ro%4096 -or $rw%4096 -or
-               !$ro -or (!$rw -and ($slot -ne 5 -or $data)) -or ($rw -and $data -ge $code -and $data -lt $code+$ro)) {throw "Bad library map / $event"}
+               !$ro -or (!$rw -and ($slot -lt 5 -or $data)) -or ($rw -and $data -ge $code -and $data -lt $code+$ro)) {throw "Bad library map / $event"}
             if($loaded.ContainsKey($slot)) {
                 if($loaded[$slot].code -ne $code -or $loaded[$slot].ro -ne $ro) {throw "Library code is not shared / $event"}
             } else {$loaded[$slot]=@{code=$code;ro=$ro;users=0}}
@@ -189,7 +189,7 @@ function Check-Libraries([string]$name,[string]$seen) {
     if($name -eq 'windows' -and ($peak[0] -lt 3 -or $peak[1] -lt 3 -or $peak[2] -lt 3 -or $peak[3] -lt 3)){throw 'No simultaneous shared document libraries'}
     if($name -eq 'libraries' -and ($peak[0] -lt 2 -or $peak[1] -lt 2 -or $peak[2] -lt 2 -or $peak[3] -lt 2)){throw 'No shared library probe'}
     if($name -eq 'clipboard-library' -and $peak[4] -lt 2){throw 'No simultaneous Clipboard library users'}
-    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|CLIPBRD|SYSTEM)\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
+    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|CLIPBRD|SYSTEM|(?:FILETYPES\\)?(?:FORMAT|FMTTXT|FMTBMP|FMTPNG|FMTJPEG))\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
     foreach($m in [regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:SHELL|WINDOW)\.APP\r?$')) {
         $tid=$m.Groups[1].Value
         if(!$opened.ContainsKey("2/$tid")){throw "Graphics client $tid did not load GDI"}
@@ -261,12 +261,12 @@ function Check-Tasks([string]$name,[string]$seen) {
             $modal=$modalIds.ContainsKey($tid)
             if($modal -ne ($program -eq 'DIALOG.APP') -or ($modal -and (!$live.ContainsKey($modalIds[$tid]) -or $live[$modalIds[$tid]].State -ne 'running'))){throw 'Invalid modal owner'}
             $panel=$program -in 'TASKBAR.APP','DISPLAY.APP','WINMGR.APP'
-            $bg=$panel -or $win -or $modal -or $program -in 'WORKER.APP','CPU.APP','PROBE.APP','IPC.APP','FILEINFO.APP','WINDOW.APP','USER.APP','CLIPBRD.APP','FILEOPS.APP','TRANSFER.APP','RECYCLE.APP','SEARCH.APP','APPMGR.APP'
+            $bg=$panel -or $win -or $modal -or $program -in 'WORKER.APP','CPU.APP','PROBE.APP','IPC.APP','FILEINFO.APP','WINDOW.APP','USER.APP','CLIPBRD.APP','FILEOPS.APP','PREVIEW.APP','TRANSFER.APP','RECYCLE.APP','SEARCH.APP','APPMGR.APP'
             # Independent retained Files windows may outlive the foreground
             # shell/launcher and lazily start the clipboard service.
             $menuParent=if($appLaunchers.ContainsKey($tid)){$live[$appLaunchers[$tid]]}else{$null}
             $menuCaller=$program -in 'USER.APP','SEARCH.APP','APPMGR.APP' -and $menuParent -and $menuParent.State -eq 'running' -and ($menuParent.Program -eq 'APPMGR.APP' -or ($menuParent.Program -eq 'FILES.APP' -and $windowIds.ContainsKey($menuParent.Id)))
-            $managedCaller=$program -eq 'CLIPBRD.APP' -and @($live.Values | Where-Object {$_.Program -eq 'FILES.APP' -and $_.State -eq 'running' -and $windowIds.ContainsKey($_.Id)}).Count -gt 0
+            $managedCaller=$program -in 'CLIPBRD.APP','FILEOPS.APP','PREVIEW.APP' -and @($live.Values | Where-Object {$_.Program -eq 'FILES.APP' -and $_.State -eq 'running' -and $windowIds.ContainsKey($_.Id)}).Count -gt 0
             if ($pending -or $tid -le $last -or ($bg -and ($parent -or (!$panel -and !$win -and !$modal -and !$managedCaller -and !$menuCaller -and (!$top -or $top.State -ne 'running')))) -or
                 (!$bg -and ((!$top -and $parent) -or
                 ($top -and ($parent -ne $top.Id -or $top.State -ne 'waiting'))))) {
@@ -340,7 +340,7 @@ function Check-Tasks([string]$name,[string]$seen) {
     }
     if ($name -eq 'ram-reserve' -and ($editors -ne 5 -or $resumes -ne 4)) { throw "Repeated child test failed" }
     if ($seen -notmatch '(?m)^USER READY GDT TSS INT80 IOPL=0\r?$') { throw 'Missing Ring 3 initialization' }
-    $userStarts=[regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:WORKER|CPU|PROBE|SYSCALL|IPC|FILEINFO|WINDOW|USER|CLIPBRD|FILEOPS|SEARCH|APPMGR)\.APP\r?$')
+    $userStarts=[regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:WORKER|CPU|PROBE|SYSCALL|IPC|FILEINFO|WINDOW|USER|CLIPBRD|FILEOPS|PREVIEW|SEARCH|APPMGR)\.APP\r?$')
     $documentStarts=[regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:FILES|EDITOR)\.APP\r?$')
     foreach ($start in $documentStarts) {
         $uid=$start.Groups[1].Value
@@ -605,6 +605,11 @@ function Check-Tasks([string]$name,[string]$seen) {
             $seen.IndexOf('WM FOCUS') -ge $seen.IndexOf('R3 WINDOW RESUMED') -or
             $seen -notmatch '(?m)^IPC EXIT endpoints=0 queued=0\r?$') {throw 'Ring 3 window lifecycle failure'}
         Record-Result 'PASS User Mode Window API / CPL3 clients, shared pixels, input, resize, fault cleanup, launcher exit'
+    } elseif ($name -eq 'preview-fault') {
+        $worker=[regex]::Match($seen,'(?m)^TASK START id=(\d+) PREVIEW\.APP\r?$')
+        $faults=[regex]::Matches($seen,'(?m)^USER FAULT id=(\d+) vector=6 error=0 address=0\r?$')
+        if(!$worker.Success -or $faults.Count -ne 1 -or $faults[0].Groups[1].Value -ne $worker.Groups[1].Value -or
+           [regex]::Matches($seen,'(?m)^USER FAULT ').Count -ne 1){throw 'Expected exactly one fault in PREVIEW.APP'}
     } elseif ($name -in 'panel-fault','wm-fault') {
         $faults=[regex]::Matches($seen,'(?m)^USER FAULT id=(\d+) vector=6 error=0 address=0\r?$')
         $expectedPid=if($name -eq 'panel-fault'){$panelStarts[0].Groups[1].Value}else{$wmStarts[0].Groups[1].Value}
@@ -1568,7 +1573,7 @@ if($env:OS_QEMU_PHOTO -eq '1') {
         Start-Sleep -Milliseconds 250
         # A relocated system executable is NOT a portable user application.
         Send-Keys 'backspace backspace home ret' 'OPEN C:\'
-        Send-Keys 'home down down ret' 'OPEN C:\OS'
+        Send-Keys 'home down down down ret' 'OPEN C:\OS'
         Send-Keys 'home down down down ret' 'OPEN C:\OS\Apps'
         Send-Keys 'home f5' 'CLIPBOARD C:\OS\Apps\files.app'
         Send-Keys 'backspace backspace backspace down ret' 'OPEN D:\'
@@ -1713,6 +1718,11 @@ if($env:OS_QEMU_SETTINGS_MODULAR -eq '1') {
 }
 
 
+
+if($env:OS_QEMU_STOCK_GROUP -eq 'formats'){
+    . "$PSScriptRoot\formats-qemu.ps1"
+    return
+}
 
 # A selected group runs on a new private fixture; no skipped group reports PASS.
 if($env:OS_QEMU_STOCK_GROUP -and $env:OS_QEMU_STOCK_GROUP -notin @('preferences','defaults','desktop','many-windows','compact-windows','display','clock','icons','associations','services','window-api','low-ram','scheduler','ring3','task-manager','syscalls','memory','ipc','clipboard','clipboard-library','fileops','recursive-fileops','transfer-manager','recycle-manager','recycle-desktop','history-manager','drag-drop','file-properties','file-search','app-registry','launcher-grid','device-manager','acpi-power','hal','apic','smp','smp-kernel','smp-subsystems','smp-shared','smp-shared-lifetime','smp-ipc','smp-sync','smp-sync-lifetime','smp-vmm','smp-files','smp-cache','system-api','smp-budget','uefi','ahci','nvme','driver-manager','dynamic-loader','plug-and-play','usb-controller','uhci-driver','ohci-driver','ehci-driver','ehci-transfers','xhci-driver','xhci-transfers','usb-hub','usb-hid','usb-storage','usb-iso','usb-storage-multi','usb-storage-gui','partitions','context-menu','files-context','multi-selection','desktop-selection','selection-pages','applications','editor','editor-clipboard','editor-clipboard-large','clipboard-history','double-click','windows','cache','storage','desktop-folder','negative','pages')){throw "Unknown stock acceptance group"}
@@ -4224,7 +4234,8 @@ if($env:OS_QEMU_STOCK_GROUP -eq 'file-properties'){
         Send-Keys 'tab';Screenshot 'properties-module';Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'READY'
         Send-Keys 'backspace' 'OPEN C:\OS'
         Send-Keys 'end up ret' 'OPEN C:\OS\Libs'
-        Move-To 250 132;Right-Click;Wait-Serial 'FILES CONTEXT MENU OPEN'
+        $libraryY=if(Select-String -LiteralPath "$guest\version.txt" -SimpleMatch 'File types folder: LIBS\FileTypes' -Quiet){158}else{132}
+        Move-To 250 $libraryY;Right-Click;Wait-Serial 'FILES CONTEXT MENU OPEN'
         Send-Keys 'end up up up ret' 'FILE PROPERTIES READY'
         if(([regex]::Matches((Read-Serial),'(?m)^PROPERTIES MODULE HEADER\r?$')).Count -lt 2){throw 'OSM1 library header not read'}
         Send-Keys 'tab';Screenshot 'properties-library';Send-Keys 'esc' 'WM CLOSE';Wait-Serial 'READY'
@@ -4946,7 +4957,8 @@ Invoke-Guest 'double-click' {
     Wait-Serial 'FILES DOUBLE CLICK'
     Wait-Serial 'OPEN C:\'
     Screenshot 'double-click-drive'
-    Move-To 220 184
+    # Current test system volume has EFI before OS and Desktop.
+    Move-To 220 210
     Click-Left
     Start-Sleep -Milliseconds 75
     Click-Left
@@ -4954,7 +4966,7 @@ Invoke-Guest 'double-click' {
     Wait-Serial 'OPEN C:\OS'
     Screenshot 'double-click-folder'
     Send-Keys 'backspace' 'OPEN C:\'
-    Move-To 220 210
+    Move-To 220 236
     Click-Left
     Start-Sleep -Milliseconds 75
     Click-Left
@@ -5097,7 +5109,9 @@ Invoke-Guest '01-forward' {
     Send-Keys 'backspace' 'OPEN C:\OS'
     Send-Keys 'down' 'SELECT LIBS'
     Send-Keys 'ret' 'OPEN C:\OS\LIBS'
-    Send-Keys 'up' 'SELECT CONIO.LIB'
+    if(Select-String -LiteralPath "$guest\version.txt" -SimpleMatch 'File types folder: LIBS\FileTypes' -Quiet){
+        Send-Keys 'home down' 'SELECT CONIO.LIB'
+    }else{Send-Keys 'up' 'SELECT CONIO.LIB'}
     Screenshot 'console-library'
     Send-Keys 'f2' 'INFO C:\OS\LIBS\CONIO.LIB'
     Wait-Serial 'ATTR -SRA'

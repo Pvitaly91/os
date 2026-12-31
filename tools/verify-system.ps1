@@ -1,5 +1,6 @@
 # Read-only, independent of FatFs. Only our unpartitioned 128 MiB FAT32 fixture
-# with one 512-byte sector per cluster and 8.3 system names is supported.
+# with one 512-byte sector per cluster is supported. The FileTypes directory
+# also requires one validated VFAT long-name entry.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Directory,
       [Parameter(Mandatory)][string]$Guest,
@@ -37,16 +38,37 @@ function Read-Cluster([long]$Cl) {
 function Get-NextCluster([long]$Cl) {
     return ([BitConverter]::ToUInt32($fat,[int]($Cl*4)) -band 0x0fffffff)
 }
+# FileTypes needs exactly one LFN entry. Keep the rest of the verifier's
+# short-name checks unchanged, and authenticate the LFN against its SFN.
+function Get-SingleLongName([byte[]]$Long,[byte[]]$Short) {
+    if(!$Long -or $Long[0] -ne 0x41 -or $Long[11] -ne 0x0f -or
+        $Long[12] -ne 0 -or [BitConverter]::ToUInt16($Long,26) -ne 0){return ''}
+    $checksum=0
+    for($j=0;$j -lt 11;++$j){
+        $checksum=((($checksum -band 1)*128+($checksum -shr 1)+$Short[$j]) -band 0xff)
+    }
+    if($Long[13] -ne $checksum){return ''}
+    $chars=foreach($offset in 1,3,5,7,9,14,16,18,20,22,24,28,30){[char][BitConverter]::ToUInt16($Long,$offset)}
+    $name=-join $chars
+    $end=$name.IndexOf([char]0)
+    if($end -ge 0){$name=$name.Substring(0,$end)}
+    return $name
+}
 function Get-ShortEntries([long]$First) {
-    $count=0
+    $count=0;$lfn=$null
     for ($cl=$First;$cl -lt 0x0ffffff8;$cl=(Get-NextCluster $cl)) {
         if (++$count -gt 128) { throw 'Directory too large for BIOS loader' }
         $b=Read-Cluster $cl
         for ($i=0;$i -lt 512;$i+=32) {
             if (!$b[$i]) { return }
             $attr=$b[$i+11]
-            if ($b[$i] -eq 0xe5 -or ($attr -band 8) -or $b[$i] -eq 46) { continue }
+            if($b[$i] -eq 0xe5){$lfn=$null;continue}
+            if($attr -eq 0x0f){$lfn=if($b[$i] -eq 0x41){[byte[]]$b[$i..($i+31)]}else{$null};continue}
+            if(($attr -band 8) -or $b[$i] -eq 46){$lfn=$null;continue}
+            $longName=Get-SingleLongName $lfn ([byte[]]$b[$i..($i+10)])
+            $lfn=$null
             [pscustomobject]@{
+                LongName=$longName
                 SFN=[Text.Encoding]::ASCII.GetString($b,$i,11)
                 Attr=$attr
                 First=(([long][BitConverter]::ToUInt16($b,$i+20)*65536+
@@ -217,6 +239,10 @@ try {
         ($_.Name -cne 'SYSTEM.LIB' -or !(Test-PreSystemLibBuild $Guest)) -and
         ($_.Name -cne 'CLIPBRD.LIB' -or !$preClipboardLib) -and
         ($_.Name -cne 'FILEOPS.APP' -or !$preFileOps) -and ($_.Name -cne 'TRANSFER.APP' -or !(Test-PreTransferBuild $Guest)) -and ($_.Name -cne 'RECYCLE.APP' -or !(Test-PreRecycleBuild $Guest)) -and ($_.Name -cne 'SEARCH.APP' -or !(Test-PreSearchBuild $Guest)) -and ($_.Name -cne 'APPMGR.APP' -or !(Test-PreAppManagerBuild $Guest)) -and ($_.Name -cne 'DEVICES.APP' -or !(Test-PreDeviceBuild $Guest)) })
+    # Previous immutable builds installed the same format images in LIBS.
+    # Require the nested directory when the current version advertises it.
+    $nestedFormats=Select-String -LiteralPath "$Guest\version.txt" -SimpleMatch 'File types folder: LIBS\FileTypes' -Quiet
+    if(!$nestedFormats){foreach($item in $modules){if($item.Folder -ceq 'FILETYPES'){$item.Folder='LIBS'}}}
     foreach ($folder in 'DRIVERS','APPS','SYSTEM','TOOLS','LIBS') {
         $entry=@($osFiles | Where-Object SFN -CEQ ($folder.PadRight(11)))
         if ($entry.Count -ne 1 -or $entry[0].Attr -ne 0x14) { throw "Invalid OS\$folder" }
@@ -229,6 +255,19 @@ try {
             if($providers.Count -ne $expectedProviders.Count){throw 'Unexpected settings provider entries'}
             foreach($provider in $expectedProviders){$parts=$provider.Name.Split('.');Compare-SystemFile ($parts[0].PadRight(8)+$parts[1]) $provider.Name 0x25 $providers}
             $children=@($children | Where-Object SFN -CNE 'SETTINGS   ')
+        }
+        if($folder -ceq 'LIBS' -and $nestedFormats){
+            $formatDir=@($children|Where-Object LongName -CEQ 'FileTypes')
+            if($formatDir.Count -ne 1 -or $formatDir[0].Attr -ne 0x14){throw 'Invalid OS\Libs\FileTypes directory'}
+            $formats=@(Get-ShortEntries $formatDir[0].First)
+            $expectedFormats=@($modules|Where-Object Folder -CEQ FILETYPES)
+            if($formats.Count -ne $expectedFormats.Count){throw 'Unexpected FileTypes entries'}
+            foreach($item in $expectedFormats){
+                $parts=$item.Name.Split('.')
+                Compare-SystemFile ($parts[0].PadRight(8)+$parts[1]) $item.Name 0x25 $formats
+            }
+            $children=@($children|Where-Object SFN -CNE $formatDir[0].SFN)
+            'PASS OS\Libs\FileTypes long name, system attributes and format library contents'
         }
         if ($children.Count -ne $expectedModules.Count) { throw "Unexpected OS\$folder entries" }
         foreach ($item in $expectedModules) {

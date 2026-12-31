@@ -12,6 +12,7 @@
 #include "core/smp_syscall.hpp"
 #include "core/hal_clock.h"
 #include "core/fileops_protocol.hpp"
+#include "core/preview.hpp"
 #include "core/session.hpp"
 #include "ipc_runtime.hpp"
 #include "shared_runtime.hpp"
@@ -205,9 +206,9 @@ bool subsystemCall(Core& c,RemoteJob& j,UserFrame& f){
     case Call::IpcSend:case Call::IpcReply:{
         IpcSendRequest r{};
         if(readUser(f.ebx,r)){
-            // The BSP broker also validates the program-specific FileOps
+            // The BSP broker also validates the program-specific IPC
             // permissions. Do not skip that policy on AP.
-            if(r.type==fileops::RequestType){++c.ipcDeferred;return false;}
+            if(r.type==fileops::RequestType || r.type==preview::RequestType){++c.ipcDeferred;return false;}
             if(r.bytes>IpcPayload)result=BadArgument;
             else if(!r.bytes||vm::userRange(r.buffer,r.bytes,false)){
                 uint8_t data[IpcPayload]{};

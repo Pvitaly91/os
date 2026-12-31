@@ -191,6 +191,10 @@ uint32_t documentCall(user::Call call,uint32_t arg,const UserContext& ctx) {
         if(r.x<0||r.x>=80||r.y<0||r.y>=25||r.width<1||r.width>80-r.x||r.attr>255)return BadArgument;
         a.conio->field(r.x,r.y,r.width,r.attr,text);return Ok;
     }
+    case Call::DocRefreshTimer:
+        if(!files || !c || c->pid!=currentTask())return Denied;
+        if(arg>1)return BadArgument;
+        return runtime.api.monitor(arg!=0)?Ok:Unavailable;
     case Call::DocInput: {
         if(!c && graphic(ctx))return Denied;
         if(arg && !out<Pointer>(arg))return BadAddress;

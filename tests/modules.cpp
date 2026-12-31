@@ -155,15 +155,15 @@ void moduleTests() {
         Pointer right=up;right.buttons=right.pressed=2;clicks.observe(right);
         REQUIRE(!clicks.press(0,down,12)); // interrupted by another button
     }
-    unsigned folders[7]{};
+    unsigned folders[8]{};
     for (const auto& spec:m::all) {
         const auto folder=m::location(spec.id);
         REQUIRE(folder!=m::Folder::Unknown);
         ++folders[unsigned(folder)];
-        const char* names[]={"","DRIVERS","LIBS","APPS","SYSTEM","TOOLS","APPS\\SETTINGS"};
+        const char* names[]={"","DRIVERS","LIBS","APPS","SYSTEM","TOOLS","APPS\\SETTINGS","LIBS\\FILETYPES"};
         REQUIRE(std::string(spec.path)==std::string("C:\\OS\\")+names[unsigned(folder)]+"\\"+spec.name);
     }
-    REQUIRE(folders[1]==8 && folders[2]==6 && folders[3]==4 && folders[4]==11 && folders[5]==7 && folders[6]==9);
+    REQUIRE(folders[1]==8 && folders[2]==6 && folders[3]==4 && folders[4]==12 && folders[5]==7 && folders[6]==9 && folders[7]==5);
     {
         using namespace os::user;
         PanelRequest q{1,800,600,PIXEL_XRGB8888,0,0,uint32_t(Action::Shell),-1,-1};
@@ -566,6 +566,8 @@ Code load(Files&,Id id) {
     case Id::Gui: return nullptr; // user library is not loaded as a resident module
     case Id::ClipboardLib: return nullptr;
     case Id::SystemLib: return nullptr;
+    case Id::Format: case Id::FmtTxt: case Id::FmtBmp: case Id::FmtPng: case Id::FmtJpeg:
+    case Id::Preview: return nullptr;
     case Id::Home: return reinterpret_cast<Code>(desktop_main);
     case Id::Manager: return reinterpret_cast<Code>(manager_main);
     case Id::Editor: return reinterpret_cast<Code>(editor_main);
@@ -594,6 +596,7 @@ void sessionTest(bool write) {
             REQUIRE(Path::parse("C:/OS/SYSTEM",p)==Error::ok && fs.mkdir(p)==Error::ok);
             REQUIRE(Path::parse("C:/OS/TOOLS",p)==Error::ok && fs.mkdir(p)==Error::ok);
             REQUIRE(Path::parse("C:/OS/LIBS",p)==Error::ok && fs.mkdir(p)==Error::ok);
+            REQUIRE(Path::parse("C:/OS/LIBS/FileTypes",p)==Error::ok && fs.mkdir(p)==Error::ok);
             for (const auto& spec:module::all) if (spec.role!=module::Role::Driver) {
                 REQUIRE(Path::parse(spec.path,p)==Error::ok && fs.create(p,"x",1)==Error::ok);
             }

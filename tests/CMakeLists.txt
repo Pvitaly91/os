@@ -99,6 +99,18 @@ add_test(NAME file_operations_crash_recovery COMMAND ${CMAKE_COMMAND}
 add_test(NAME filesystem_case_preservation COMMAND ${CMAKE_COMMAND}
     -DMODE=pair -DCASE_NAMES=ON -DMAKER=$<TARGET_FILE:mkimages> -DCHECK=$<TARGET_FILE:fs_checks>
     -P ${CMAKE_CURRENT_SOURCE_DIR}/run.cmake)
+add_executable(files_preview_checks files_preview.cpp)
+target_include_directories(files_preview_checks PRIVATE ../src ../platform)
+add_test(NAME files_preview_paint COMMAND files_preview_checks)
+add_executable(preview_checks preview.cpp ../src/fs/path.cpp)
+target_include_directories(preview_checks PRIVATE ../src ../platform)
+add_test(NAME preview_protocol COMMAND preview_checks)
+add_executable(format_checks formats.cpp)
+target_include_directories(format_checks PRIVATE ../src ../platform)
+add_test(NAME shared_format_api COMMAND format_checks
+    "${CMAKE_SOURCE_DIR}/assets/demo-photos/Lake.bmp"
+    "${CMAKE_SOURCE_DIR}/assets/demo-photos/Mountain-lake.png"
+    "${CMAKE_SOURCE_DIR}/assets/demo-photos/Wildflowers.jpg")
 add_executable(photo_checks photo.cpp)
 target_include_directories(photo_checks PRIVATE ../src ../platform)
 add_test(NAME portable_photo_decoders COMMAND photo_checks

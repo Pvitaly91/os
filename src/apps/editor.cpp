@@ -7,6 +7,7 @@
 #include <string.h>
 #ifdef OS_USER_DOCUMENT
 #include "document_api.hpp"
+#include "apps/format_library.hpp"
 #include "apps/context_menu_api.hpp"
 #include "apps/drag_drop_api.hpp"
 #else
@@ -16,6 +17,20 @@
 namespace {
 using namespace os;
 using namespace os::app;
+// Only complete, versioned bytes can enter editable storage. The read-only
+// pager below intentionally handles continuation at page boundaries itself.
+const char* validateDocument(const TextBuffer& text) {
+    if(text.length>text.capacity)return "Invalid document size";
+#ifdef OS_USER_DOCUMENT
+    format::Api codec{};
+    if(!user::openFormat(codec))return "Format library unavailable";
+    const auto source=format::memory(text.data,uint32_t(text.length));
+    const auto result=codec.validateText(&source);
+    if(result==format::Status::Missing || result==format::Status::Incompatible)return "UTF-8 library unavailable";
+    if(result!=format::Status::Ok)return "Not a UTF-8 text file";
+#endif
+    return text.valid()?nullptr:"Not a UTF-8 text file";
+}
 struct Editor {
     const Services& api;
     Session& session;
@@ -249,6 +264,7 @@ size_t locate(const TextBuffer& text,int width,int x,int y) {
 
 #ifdef OS_USER_DOCUMENT
 #include "document_api.hpp"
+#include "apps/format_library.hpp"
 static os::app::Action documentMain(
 #else
 extern "C" os::app::Action app_main(
@@ -309,7 +325,7 @@ const os::app::Services* api,os::app::Session& session) {
     if(file.drive()) {
         rc=documentReadVersion(file,text.data,text.capacity,text.length,version);
         if (rc!=Error::ok) return ed.failure(api->fs.describe(rc));
-        if (!text.valid()) return ed.failure("Not a UTF-8 text file");
+        if (const auto* problem=validateDocument(text)) return ed.failure(problem);
         text.cursor=text.length;
         ed.bind(file);
     } else api->log("EDITOR NEW\r\n");
@@ -490,7 +506,7 @@ const os::app::Services* api,os::app::Session& session) {
             FileVersion loadedVersion{};
             rc=documentReadVersion(next,loaded.data,loaded.capacity,loaded.length,loadedVersion);
             if(rc!=Error::ok){status=api->fs.describe(rc);continue;}
-            if(!loaded.valid()){status="Not a UTF-8 text file";continue;}
+            if(const auto* problem=validateDocument(loaded)){status=problem;continue;}
             loaded.cursor=loaded.length;
             storage.swap(replacement);
             text=loaded;

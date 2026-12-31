@@ -10,7 +10,7 @@ constexpr bool kernelAliasAddress(uint32_t va){return va>=KernelAliasBase && va<
 constexpr uint32_t ImageBase=PrivateBase, StackBase=PrivateBase+os::module::ProgramImageLimit+Page,
                    HeapBase=PrivateBase+0x40000, SharedBase=0xcc000000u, LibraryBase=SharedBase-0x400000u,
                    HeapEnd=LibraryBase;
-constexpr uint32_t LibraryStride=0x10000, LibrarySlots=6;
+constexpr uint32_t LibraryStride=0x10000, LibrarySlots=module::UserLibraryCount;
 constexpr uint32_t Present=1, Write=2, User=4, Uncached=0x18,
                    BlockFirst=0x200, BlockLast=0x400, AddressMask=0xfffff000u;
 constexpr unsigned directoryIndex(uint32_t va) { return va>>22; }

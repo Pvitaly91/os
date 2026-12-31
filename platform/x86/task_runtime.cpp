@@ -409,9 +409,14 @@ uint32_t terminateTask(uint32_t pid) {
     }
     return user::NoPeer;
 }
+// Files opts in only during a pending preview. Keep the Task Manager's
+// configured interval independent from the interactive document timer.
+unsigned refreshInterval(unsigned slot){
+    return state->table.at(slot)->program==module::Id::Manager?5u:taskRefreshTicks();
+}
 bool monitorTask(bool enable) {
     auto& c=state->contexts[state->table.current()];
-    c.monitoring=enable;c.refreshDeadline=hal::ticks()+taskRefreshTicks();return true;
+    c.monitoring=enable;c.refreshDeadline=hal::ticks()+refreshInterval(state->table.current());return true;
 }
 bool refreshTaskMonitor(bool consume) {
     const auto slot=state->table.current();
@@ -422,7 +427,7 @@ bool refreshTaskMonitor(bool consume) {
         if(revision!=c.pnpSeen){if(consume)c.pnpSeen=revision;return true;}
     }
     if(!c.monitoring || !task::due(hal::ticks(),c.refreshDeadline))return false;
-    if(consume)c.refreshDeadline=hal::ticks()+taskRefreshTicks();
+    if(consume)c.refreshDeadline=hal::ticks()+refreshInterval(slot);
     return true;
 }
 bool canLaunchWindow() {
@@ -1263,7 +1268,7 @@ uint32_t createTask(module::Id id,uint8_t* image,uint32_t bytes,Code entry,Sessi
     const bool background=module::backgroundProgram(id),user=module::userProgram(id);
     const bool panel=module::panelProgram(id),display=module::displayProgram(id),manager=module::wmProgram(id);
     if((panel && state->panelSlot!=task::None) || (display && state->displaySlot!=task::None) || (manager && state->wmSlot!=task::None))return 0;
-    const unsigned kernelBytes=user ? (background && !module::fileOpsProgram(id) ? ((module::windowProgram(id)||id==module::Id::FileInfo)?WindowKernelBytes:UserKernelBytes) : ForeKernelBytes) : 0;
+    const unsigned kernelBytes=user ? (background && !module::fileOpsProgram(id) && id!=module::Id::Preview ? ((module::windowProgram(id)||id==module::Id::FileInfo)?WindowKernelBytes:UserKernelBytes) : ForeKernelBytes) : 0;
     const unsigned bytesStack=(panel || display || manager)?24*1024:user ? StackBytes+kernelBytes-UserKernelBytes : StackBytes;
     auto* stack=static_cast<uint32_t*>(allocateBuffer(bytesStack,Owner::Stack));
     if (!stack) return false;

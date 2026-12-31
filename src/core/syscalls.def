@@ -125,6 +125,8 @@ OS_SYSCALL(IpcCall, 0x0505, Ipc)
 OS_SYSCALL(IpcReply, 0x0506, Ipc)
 // ABI 27: lazy file-job service and its bounded filesystem transaction step.
 OS_SYSCALL(FileOpsConnect, 0x1201, Ipc)
+// Additive, restricted to the built-in Files client.
+OS_SYSCALL(PreviewConnect, 0x1202, Ipc)
 OS_SYSCALL(FileTransfer, 0x0116, WriteFiles)
 OS_SYSCALL(FileMutation, 0x0117, WriteFiles)
 OS_SYSCALL(FileGuarded, 0x0118, WriteFiles)
@@ -136,6 +138,8 @@ OS_SYSCALL(SystemProperties, 0x0c0f, SystemUI)
 OS_SYSCALL(DocSearch, 0x0a13, Documents)
 OS_SYSCALL(SearchReveal, 0x0905, Windows)
 OS_SYSCALL(DocStartMenu, 0x0a14, Documents)
+// Opt-in 50 ms event during asynchronous work in a Files window.
+OS_SYSCALL(DocRefreshTimer, 0x0a15, Documents)
 OS_SYSCALL(AppRegistryRead, 0x0c10, Basic)
 OS_SYSCALL(AppRegistryDetails, 0x0c11, Basic)
 OS_SYSCALL(AppRegistryControl, 0x0c12, Basic)

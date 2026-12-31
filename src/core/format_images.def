@@ -1,0 +1,5 @@
+// Image formats advertised by Photo. Keep the signature as a byte string.
+// Format ID, library ID, magic, semicolon-separated extensions.
+OS_IMAGE_FORMAT(Bmp, FmtBmp, "BM", "bmp")
+OS_IMAGE_FORMAT(Png, FmtPng, "\x89PNG\r\n\x1a\n", "png")
+OS_IMAGE_FORMAT(Jpeg, FmtJpeg, "\xff\xd8", "jpg;jpeg")

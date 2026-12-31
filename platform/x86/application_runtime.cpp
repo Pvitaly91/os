@@ -35,8 +35,8 @@ Code loadImage(Files& fs,Id id,uint32_t* pid,uint32_t& status,app::Session* wind
     const auto* spec=portable && id==Id::External?&module::external:module::find(id);
     if (!spec) { status=BadArgument; return nullptr; }
     const bool program=spec->role==module::Role::Program;
-    // GDI.LIB and GUI.LIB have no supervisor entry: only LibraryOpen may map it.
-    if(id==Id::Gdi || id==Id::Gui || id==Id::ClipboardLib || id==Id::SystemLib) {status=Denied;return nullptr;}
+    // Never run the user-only library entry points, even during boot.
+    if(spec->role==module::Role::Library && !module::residentLibrary(id)) {status=Denied;return nullptr;}
     if (windowSession ? ((!module::documentProgram(id) && !module::settingsClient(id) && id!=Id::Syscall) || !pid) : (module::independentProgram(id) || module::lazyService(id))!=bool(pid)) { status=Denied; return nullptr; }
     if (program && !pid) if (Code resumed=resumeEntry(id)) { status=Ok; return resumed; }
     Resident* resident=program?nullptr:&residents[spec-module::all];
@@ -120,10 +120,11 @@ uint32_t readUserLibrary(Id id,uint8_t*& image,uint32_t& bytes) {
     if(file.directory || !file.system || !file.readOnly || file.size<=4096 || file.size>spec->capacity())return BadArgument;
     const auto n=uint32_t(file.size);
     auto* backing=static_cast<uint8_t*>(allocateBuffer(n,Owner::Library));
-    if(!backing)return Unavailable;
+    if(!backing)return module::formatLibrary(id)?OutOfMemory:Unavailable;
     size_t got=0;
-    if(mountedFiles->read(p,backing,n,got)!=Error::ok || got!=n || !module::valid(*spec,backing,n)) {
-        releaseBuffer(backing,Owner::Library);return BadArgument;
+    const bool complete=mountedFiles->read(p,backing,n,got)==Error::ok && got==n;
+    if(!complete || !module::valid(*spec,backing,n)) {
+        releaseBuffer(backing,Owner::Library);return !complete && module::formatLibrary(id)?Unavailable:BadArgument;
     }
     image=backing;bytes=n;return Ok;
 }

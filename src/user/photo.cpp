@@ -4,12 +4,16 @@
 #include "apps/file_open.hpp"
 #include "apps/context_menu_api.hpp"
 #include "apps/drag_drop_api.hpp"
-#include "user/photo_decode.hpp"
+#include "apps/format_file.hpp"
+#include "apps/format_library.hpp"
+#include "core/format_images.hpp"
+#include "core/file_search.hpp"
 
 namespace {
 using namespace os;
 using namespace os::user;
-using namespace os::photo;
+using format::Heap;
+using format::Image;
 SystemMemoryAdapter systemMemory{};
 void* photoAllocate(uint32_t bytes){return systemMemory.allocate(bytes);}
 int photoRelease(void* p){return systemMemory.release(p);}
@@ -40,20 +44,41 @@ struct Viewer {
         const GdiSurface s{reinterpret_cast<uint32_t*>(surface.address),surface.width,surface.height,surface.stride,surface.bytes/4};
         return surface.width==win.width && surface.height==win.height && gdi.surface(&s);
     }
+    static format::Status decode(const format::Source& source,Image& next){
+        using Result=format::Status;
+        if(source.bytes>format::MaxFile)return Result::Limit;
+        format::Api api{};
+        const auto opened=formatOpenStatus(api);
+        if(opened!=Result::Ok)return opened;
+        format::Session session{};
+        auto rc=api.open(&source,&session);
+        if(rc!=Result::Ok)return rc;
+        rc=api.decodeImage(&session,&heap,&next);
+        api.close(&session);
+        if(rc==Result::Ok && (!next.pixels || !next.width || !next.height ||
+             next.stride<next.width || next.height>next.capacity/next.stride))rc=Result::Invalid;
+        if(rc!=Result::Ok)discard(heap,next);
+        return rc;
+    }
     bool load(const Path& path){
-        FileInfo f{};const StatRequest st{address(path.text()),address(&f)};
-        if(invoke(Call::FileStat,address(&st))!=Ok || (f.flags&Directory)){status="File not found";return false;}
-        if(f.size<2 || f.size>MaxFile){status="File exceeds limit or is empty";return false;}
-        const unsigned bytes=unsigned(f.size);
-        auto* data=static_cast<uint8_t*>(photoAllocate(bytes));if(!data){status="Not enough memory";return false;}
-        bool ok=true;unsigned pos=0;
-        while(pos<bytes){
-            const unsigned count=bytes-pos>MaxTransfer?MaxTransfer:bytes-pos;
-            uint32_t got=0;const ReadRequest r{address(path.text()),address(data+pos),count,address(&got),pos,0};
-            if(invoke(Call::FileRead,address(&r))!=Ok || got!=count){ok=false;break;}pos+=got;
+        using Result=format::Status;
+        FormatFile input;
+        Image next{};
+        auto rc=input.open(path.text());
+        if(rc==Result::Ok)rc=decode(input.source,next);
+        if(rc==Result::Ok)rc=input.check();
+        if(rc!=Result::Ok){
+            discard(heap,next);
+            switch(rc){
+            case Result::Limit:status="Image exceeds viewer limits";break;
+            case Result::NoMemory:status="Not enough memory";break;
+            case Result::Stale:status="File changed. Open again";break;
+            case Result::Missing: case Result::Incompatible:status="Image library unavailable";break;
+            case Result::Io:status="Cannot read image file";break;
+            default:status="Unsupported or damaged image";break;
+            }
+            log("PHOTO DECODE REJECTED\r\n");return false;
         }
-        Image next{};if(ok)ok=decode(data,bytes,heap,next);photoRelease(data);
-        if(!ok){status="Unsupported or damaged image (BMP / PNG / JPEG)";log("PHOTO DECODE REJECTED\r\n");return false;}
         discard(heap,image);image=next;file=path;status=nullptr;panX=panY=0;
         log("PHOTO OPEN ");log(path.text());log("\r\n");return true;
     }
@@ -68,7 +93,7 @@ struct Viewer {
             const ListRequest r{address(folder.text()),index,address(rows),MaxEntries,address(&result)};
             if(invoke(Call::FileList,address(&r))!=Ok || result.count>MaxEntries){status="Cannot read photo folder";return false;}
             for(unsigned i=0;i<result.count;++i){
-                if((rows[i].flags&Directory) || !app::file_open::image(rows[i].name))continue;
+                if((rows[i].flags&Directory) || !search::extensionMatches(rows[i].name,format::ImageExtensions))continue;
                 Path candidate;if(folder.child(rows[i].name,candidate)!=Error::ok)continue;
                 if(!first.drive())first=candidate;
                 if(found && !next.drive())next=candidate;
@@ -105,9 +130,9 @@ struct Viewer {
             for(int y=y0;y<y1;++y){
                 const unsigned sy=unsigned(y-top)*image.height/sh;
                 uint32_t* row=dest+unsigned(y)*surface.stride;
-                for(int x=x0;x<x1;++x)row[x]=image.pixels[sy*image.width+unsigned(x-left)*image.width/sw];
+                for(int x=x0;x<x1;++x)row[x]=image.pixels[sy*image.stride+unsigned(x-left)*image.width/sw];
             }
-        }else if(!image.pixels)d.caption(10,90,w-20,0xc6d8e5,"Open a BMP, PNG or JPEG photo");
+        }else if(!image.pixels)d.caption(10,90,w-20,0xc6d8e5,"Open a photo");
         d.fill(0,h-24,w,24,0xe5edf3);
         char dims[80]{};char* end=dims;
         if(image.pixels){number(end,image.width);*end++=' ';*end++='x';*end++=' ';number(end,image.height);*end++=' ';*end++=' ';copyText(end,fit?"Fit":"100%",sizeof dims-unsigned(end-dims));}
@@ -118,7 +143,7 @@ struct Viewer {
     void openInput(){
         Path folder;if(file.drive())file.child("..",folder);
         const FileDialogRequest request{FileOpen,folder.drive()?folder.text():"D:\\Photos",nullptr,
-                                         "Images (*.bmp;*.png;*.jpg)","bmp;png;jpg;jpeg"};
+                                         "Images",format::ImageExtensions};
         FileDialogResult result{};log("PHOTO FILE DIALOG\r\n");
         int rc=showFileDialog(gui,gdi,win,surface,request,result);
         if(rc==FileDialogPower){closing=true;return;}
@@ -145,7 +170,7 @@ struct Viewer {
         const uint32_t bytes=54+row*image.height;auto* data=static_cast<uint8_t*>(photoAllocate(bytes));if(!data){status="Not enough memory";return;}
         memset(data,0,bytes);auto put=[&](unsigned pos,uint32_t v){for(unsigned j=0;j<4;++j)data[pos+j]=uint8_t(v>>(8*j));};
         data[0]='B';data[1]='M';put(2,bytes);put(10,54);put(14,40);put(18,image.width);put(22,image.height);data[26]=1;data[28]=24;put(34,row*image.height);
-        for(unsigned y=0;y<image.height;++y){auto* dest=data+54+(image.height-1-y)*row;const auto* src=image.pixels+y*image.width;for(unsigned x=0;x<image.width;++x){const uint32_t v=src[x];*dest++=uint8_t(v);*dest++=uint8_t(v>>8);*dest++=uint8_t(v>>16);}}
+        for(unsigned y=0;y<image.height;++y){auto* dest=data+54+(image.height-1-y)*row;const auto* src=image.pixels+y*image.stride;for(unsigned x=0;x<image.width;++x){const uint32_t v=src[x];*dest++=uint8_t(v);*dest++=uint8_t(v>>8);*dest++=uint8_t(v>>16);}}
         const auto rc=clipboardApi.setData(clipboard::Bmp,data,bytes,nullptr,nullptr);photoRelease(data);
         status=rc==Ok?"Image copied":"Cannot copy image";if(rc==Ok)log("PHOTO IMAGE COPY PASS\r\n");
     }
@@ -154,7 +179,7 @@ struct Viewer {
         if(expected)snap=*expected;else if(clipboardApi.query(&snap)!=Ok){status="Cannot read clipboard";return;}
         if(!imageFormat(snap.info.format)||!snap.info.bytes){status="Clipboard does not contain an image";return;}
         auto* data=static_cast<uint8_t*>(photoAllocate(snap.info.bytes));if(!data){status="Not enough memory";return;}
-        const auto rc=clipboardApi.readData(&snap,data,snap.info.bytes,nullptr);Image next{};const bool ok=rc==Ok&&decode(data,snap.info.bytes,heap,next);photoRelease(data);
+        const auto rc=clipboardApi.readData(&snap,data,snap.info.bytes,nullptr);Image next{};const bool ok=rc==Ok && decode(format::memory(data,snap.info.bytes),next)==format::Status::Ok;photoRelease(data);
         if(!ok){status=rc==clipboard::Stale?"Clipboard changed":"Cannot decode clipboard image";return;}
         discard(heap,image);image=next;file={};panX=panY=0;status="Image pasted";log("PHOTO IMAGE PASTE PASS\r\n");
     }
@@ -191,7 +216,7 @@ struct Viewer {
         }else if(command==menu::Paste){
             char text[MaxPath]{};Path next;
             const auto rc=menu::pasteText(clipboardApi,commands.snapshot,text,sizeof text);
-            if(rc==Ok && Path::parse(text,next)==Error::ok && app::file_open::image(next.name()) && load(next)){
+            if(rc==Ok && Path::parse(text,next)==Error::ok && load(next)){
                 log("CONTEXT MENU PASTE PASS\r\n");
             }else status=rc==clipboard::Stale?"Clipboard changed; open menu again":"Clipboard does not contain a readable photo path";
         }
