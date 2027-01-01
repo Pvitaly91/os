@@ -512,6 +512,19 @@ uint32_t systemUI(Call call,uint32_t arg,const UserContext& ctx) {
         if(s.notice)for(unsigned i=0;i+1<sizeof r.notice && s.notice[i];++i)r.notice[i]=s.notice[i];
         put(arg,r);return Ok;
     }
+    case Call::ThemeSelect: {
+        if(ctx.program!=module::Id::OtherConfig)return Denied;
+        if(arg&~ThemeMask)return BadArgument;
+        auto prefs=s.prefs;
+        const bool startup=(arg&ThemeStartup)!=0;
+        auto& value=startup?prefs.startupTheme:prefs.theme;
+        if(value!=(arg&ThemeAurora)){
+            value=arg&ThemeAurora;
+            updatePreferences(prefs);
+            if(!startup)refreshTheme();
+        }
+        return (startup?!persistPreferences(prefs):preferencesSaveFailed())?Unavailable:Ok;
+    }
     case Call::SystemUpdate: {
         SystemPreferences r;if(!request(arg,r))return BadAddress;
         if(r.accent>2 || r.pointerSpeed<1 || r.pointerSpeed>2 || r.startupGraphics>1 || r.videoMode>=(count?count:1))return BadArgument;
@@ -532,7 +545,8 @@ uint32_t systemUI(Call call,uint32_t arg,const UserContext& ctx) {
             return persistPreferences(p)?Ok:Unavailable;
         }
         s.homeCursor=r.homeCursor;s.launchModule=module::Id(r.launchModule);
-        s.prefs={r.accent,r.pointerSpeed,r.videoMode,r.startupGraphics};
+        s.prefs.accent=r.accent;s.prefs.pointerSpeed=r.pointerSpeed;
+        s.prefs.videoMode=r.videoMode;s.prefs.startupGraphics=r.startupGraphics;
         if(!home && !shell)updatePreferences(s.prefs);
         return !home && !persistPreferences(s.prefs)?Unavailable:Ok;
     }
@@ -974,6 +988,7 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
     }
     case Call::Ticks: return hal::ticks();
     case Call::StopRequested: return userStopping();
+    case Call::ThemeState: return arg?BadArgument:themeState();
     case Call::Version: return Abi;
     case Call::Capabilities: return ctx.caps;
     case Call::DriverCatalog:

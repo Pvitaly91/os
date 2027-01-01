@@ -4,6 +4,9 @@
 #include "context_menu.hpp"
 #include "apps/ui_theme.hpp"
 #include <stddef.h>
+#if defined(_M_IX86) && !defined(_WIN32)
+#include "apps/user_api.hpp"
+#endif
 
 namespace {
 using namespace os::user;
@@ -12,6 +15,11 @@ using Rect=GdiRect;
 const OsGdi* g;
 GuiClientHost host{};
 bool broker,modalPainted;
+void syncTheme(){
+#if defined(_M_IX86) && !defined(_WIN32)
+    os::app::theme::select(activeTheme(invoke(Call::ThemeState)));
+#endif
+}
 int minOf(int a,int b){return a<b?a:b;}
 int maxOf(int a,int b){return a>b?a:b;}
 
@@ -45,7 +53,7 @@ int input(GuiWindow* w,int,const Pointer*) {
     if(rc>GUI_RESTORED || (d.w && !apply(*w,d)))return GUI_HANDLED;
     return int(rc);
 }
-void begin(GuiWindow* w){transfer(GuiBegin,w);modalPainted=false;}
+void begin(GuiWindow* w){syncTheme();transfer(GuiBegin,w);modalPainted=false;}
 void present(GuiWindow* w){transfer(GuiPresent,w);}
 void overlay(GuiWindow* w){transfer(GuiOverlay,w);}
 void button(Rect r,const char* text,int active) {
@@ -161,6 +169,7 @@ extern "C" int gui_main(const OsGdi* graphics,const GuiClientHost* h,UserGui* ou
     if(!gdi_valid(graphics) || !out || (!legacy && !v2 && (out->abi!=OS_USER_GUI_ABI || out->bytes!=sizeof(*out))) ||
        (h && ((h->abi!=1 && h->abi!=2 && h->abi!=OS_USER_GUI_ABI) || h->bytes!=sizeof(*h) || !h->geometry || !h->clip ||
               !h->event || !h->count || !h->close)))return 0;
+    syncTheme();
     g=graphics;host=h?*h:GuiClientHost{};broker=h!=nullptr;modalPainted=false;
     const UserGui table{OS_USER_GUI_ABI,sizeof(*out),
         {OS_GUI_ABI,sizeof(OsGui),open,input,begin,present,button,dialog,readDialog,noHost,

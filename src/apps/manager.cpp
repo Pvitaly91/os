@@ -6,6 +6,7 @@
 #include "apps/double_click.hpp"
 #include "apps/scroll_api.hpp"
 #include "apps/file_icons.hpp"
+#include "apps/files_toolbar.hpp"
 #include "apps/ui_theme.hpp"
 #include "core/api_error.hpp"
 #include <string.h>
@@ -251,11 +252,27 @@ struct FileLayout {
         }
 #endif
         list={header.x,header.y+header.h,header.w,rowHeight*int(rows)};
+        if(theme::aurora())sidebar.h=header.h+list.h;
         status={r.x+9,r.y+r.h-30,r.w-18,22};
     }
-    Rect tool(int i) const { int step=toolbar.w/7; return {toolbar.x+i*step,toolbar.y,step-4,toolbar.h}; }
-    Rect searchButton() const {return {location.x+location.w-108,location.y,108,location.h};}
-    Rect previewButton() const {return {searchButton().x-108,location.y,104,location.h};}
+    Rect tool(int i) const {
+        if(theme::aurora()){
+            // Reserve the most room for New folder. Paint and hit testing
+            // share these edges down to the 480 px minimum window.
+            constexpr int edges[]={0,10,24,38,52,66,81,100};
+            const int left=toolbar.w*edges[i]/100;
+            return {toolbar.x+left,toolbar.y,toolbar.w*edges[i+1]/100-left,toolbar.h};
+        }
+        int step=toolbar.w/7;return {toolbar.x+i*step,toolbar.y,step-4,toolbar.h};
+    }
+    Rect searchButton() const {
+        const int width=theme::aurora()?124:108;
+        return {location.x+location.w-width,location.y,width,location.h};
+    }
+    Rect previewButton() const {
+        const int width=theme::aurora()?114:104;
+        return {searchButton().x-width-4,location.y,width,location.h};
+    }
     Rect scrollTrack()const{return {list.x+list.w,list.y,14,list.h};} Rect row(unsigned i) const {return {list.x,list.y+int(i)*rowHeight,list.w,rowHeight};}
     Rect nav(unsigned i) const {return {sidebar.x+5,sidebar.y+28+int(i)*navStep,sidebar.w-10,navStep-3};}
 };
@@ -348,8 +365,8 @@ void drawPreview(const Manager& m,Rect pane){
 #endif
 void drawGraphic(Manager& m) {
     const auto& d=*api->gdi; const auto& p=m.list; const auto& w=*m.window;
-    FileLayout l(m); const unsigned ink=theme::TextPrimary,muted=theme::TextMuted;
     api->gui->begin(m.window);
+    FileLayout l(m); const unsigned ink=theme::TextPrimary,muted=theme::TextMuted;
     const char* actions[]={"Up","Open","View","Edit","Copy","Paste","New folder"};
     const Entry* e=p.selection();
     Path selected;const bool app=e && !e->directory && p.path.child(e->name,selected)==Error::ok && desktop::launchable(selected);
@@ -367,56 +384,96 @@ void drawGraphic(Manager& m) {
         available[4]=n!=0;
     }
 #endif
-    // Toolbar strip background & subtle bottom rule.
-    theme::gradientV(d.fill,w.frame.x+1,w.frame.y+28,w.frame.w-2,36,theme::PanelBg,theme::HeaderBg);
-    theme::hline(d.fill,w.frame.x+1,w.frame.y+64,w.frame.w-2,theme::HeaderLine);
-    for(int i=0;i<7;++i) api->gui->button(l.tool(i),i==3 && app?"Link+":i==6 && l.tool(i).w<110?(l.tool(i).w<73?"New":"Folder+"):actions[i],available[i]);
-    d.paint(l.location,theme::InputBg);
-    theme::outline(d.fill,l.location.x,l.location.y,l.location.w,l.location.h,theme::BorderSoft);
+    const bool light=theme::aurora();
+    if(light){
+        for(int i=0;i<7;++i){
+            const auto b=l.tool(i);
+            const char* label=i==3 && app?(b.w<68?"Link":"Link+"):i==6 && b.w<116?"New":actions[i];
+            files_toolbar::command(d,b,i,label,available[i]);
+        }
+        auto path=l.location;
+#ifdef OS_USER_DOCUMENT
+        path.w=l.previewButton().x-path.x-4;
+#endif
+        files_toolbar::panel(d,path,theme::InputBg);
+    }else{
+        theme::gradientV(d.fill,w.frame.x+1,w.frame.y+28,w.frame.w-2,36,theme::PanelBg,theme::HeaderBg);
+        theme::hline(d.fill,w.frame.x+1,w.frame.y+64,w.frame.w-2,theme::HeaderLine);
+        for(int i=0;i<7;++i) api->gui->button(l.tool(i),i==3 && app?"Link+":i==6 && l.tool(i).w<110?(l.tool(i).w<73?"New":"Folder+"):actions[i],available[i]);
+        d.paint(l.location,theme::InputBg);
+        theme::outline(d.fill,l.location.x,l.location.y,l.location.w,l.location.h,theme::BorderSoft);
+    }
     d.caption(l.location.x+6,l.location.y+4,48,muted,"Path:");
  #ifdef OS_USER_DOCUMENT
     const auto toggle=l.previewButton();
     d.label(l.location.x+56,l.location.y+4,toggle.x-l.location.x-62,ink,p.atDrives()?"Drives":p.path.text());
-    theme::buttonBox(d.fill,toggle.x,toggle.y,toggle.w,toggle.h,true,m.previewEnabled);
-    d.text(toggle.x+11,toggle.y+4,ink,"Preview P");
-    if(m.previewEnabled)d.fill(toggle.x+3,toggle.y+toggle.h-4,toggle.w-6,2,theme::SelectedRowBar);
-    api->gui->button(l.searchButton(),"Search S",w.managed);
+    if(light){
+        files_toolbar::panel(d,toggle,m.previewEnabled?theme::SelectedNavBg:theme::InputBg);
+        d.text(toggle.x+7,toggle.y+4,m.previewEnabled?theme::SelectedText:ink,"Preview [P]");
+        files_toolbar::panel(d,l.searchButton(),theme::InputBg);
+        files_toolbar::command(d,l.searchButton(),7,"Search [S]",w.managed);
+    }else{
+        theme::buttonBox(d.fill,toggle.x,toggle.y,toggle.w,toggle.h,true,m.previewEnabled);
+        d.text(toggle.x+11,toggle.y+4,ink,"Preview P");
+        if(m.previewEnabled)d.fill(toggle.x+3,toggle.y+toggle.h-4,toggle.w-6,2,theme::SelectedRowBar);
+        api->gui->button(l.searchButton(),"Search S",w.managed);
+    }
  #else
     d.label(l.location.x+56,l.location.y+4,l.location.w-62,ink,p.atDrives()?"Drives":p.path.text());
  #endif
-    d.paint(l.sidebar,theme::SidebarBg);
-    theme::outline(d.fill,l.sidebar.x,l.sidebar.y,l.sidebar.w,l.sidebar.h,theme::SidebarEdge);
+    if(light){
+        files_toolbar::panel(d,l.sidebar,theme::PanelBg);
+        const auto q=l.nav(0);
+        if(p.atDrives())theme::rounded(d.fill,q.x,q.y,q.w,q.h,4,theme::SelectedRowBg);
+    }else{
+        d.paint(l.sidebar,theme::SidebarBg);
+        theme::outline(d.fill,l.sidebar.x,l.sidebar.y,l.sidebar.w,l.sidebar.h,theme::SidebarEdge);
+        theme::buttonBox(d.fill,l.nav(0).x,l.nav(0).y,l.nav(0).w,l.nav(0).h,true,p.atDrives());
+    }
     d.text(l.sidebar.x+8,l.sidebar.y+9,muted,"Locations");
-    theme::buttonBox(d.fill,l.nav(0).x,l.nav(0).y,l.nav(0).w,l.nav(0).h,true,p.atDrives());
     d.label(l.nav(0).x+6,l.nav(0).y+(l.nav(0).h-GUI_FONT_H)/2,l.nav(0).w-12,p.atDrives()?theme::TextPrimary:theme::TextMuted,"All drives");
     unsigned pos=1; uint32_t mask=m.fs.mountedMask();
     for(unsigned i=0;i<26 && pos<=4;++i) if(mask&(uint32_t(1)<<i)) {
         char name[4]; driveName(char('A'+i),name); name[2]=0;
         Rect q=l.nav(pos++);
         const bool isCurrent=p.path.drive()==char('A'+i);
-        if(isCurrent){
+        if(light){
+            if(isCurrent)theme::rounded(d.fill,q.x,q.y,q.w,q.h,4,theme::SelectedRowBg);
+        }else if(isCurrent){
             theme::gradientV(d.fill,q.x,q.y,q.w,q.h,theme::SelectedNavHi,theme::SelectedNavBg);
             theme::outline(d.fill,q.x,q.y,q.w,q.h,theme::SelectedNavBorder);
         }else{
             theme::buttonBox(d.fill,q.x,q.y,q.w,q.h,true,false);
         }
-        const unsigned tcol=isCurrent?theme::SelectedText:theme::TextPrimary;
-        const unsigned mcol=isCurrent?0xdff2f8:muted;
+        const unsigned tcol=isCurrent&&!light?theme::SelectedText:theme::TextPrimary;
+        const unsigned mcol=isCurrent&&!light?0xdff2f8:muted;
         d.label(q.x+6,q.y+(q.h-GUI_FONT_H)/2,24,tcol,name);
         if(i==2) d.text(q.x+30,q.y+(q.h-GUI_FONT_H)/2,mcol,"System");
         else if(p.removableMask&(1u<<i)) d.text(q.x+30,q.y+(q.h-GUI_FONT_H)/2,mcol,"USB");
     }
-    api->gui->button(l.nav(5),"Desktop",1);
+    if(light){
+        const auto q=l.nav(5);d.text(q.x+6,q.y+(q.h-GUI_FONT_H)/2,ink,"Desktop");
+    }else api->gui->button(l.nav(5),"Desktop",1);
     api->gui->button(l.nav(6),"Prev page",p.top!=0);
     api->gui->button(l.nav(7),"Next page",p.top+p.rows<p.count);
-    theme::gradientV(d.fill,l.header.x,l.header.y,l.header.w,l.header.h,theme::PanelBg,theme::HeaderBg);
-    theme::outline(d.fill,l.header.x,l.header.y,l.header.w,l.header.h,theme::HeaderLine);
-    d.paint(l.list,theme::ListBg);
-    theme::outline(d.fill,l.list.x,l.list.y,l.list.w,l.list.h,theme::HeaderLine);
+    if(light){
+        const Rect content={l.header.x,l.header.y,l.header.w+14,l.sidebar.h};
+        files_toolbar::panel(d,content,theme::ListBg);
+        theme::rounded(d.fill,content.x,content.y,content.w,l.header.h,6,theme::HeaderBg);
+        d.fill(content.x,l.list.y-6,content.w,5,theme::HeaderBg);
+        d.fill(content.x,l.list.y-1,content.w,1,theme::HeaderLine);
+    }else{
+        theme::gradientV(d.fill,l.header.x,l.header.y,l.header.w,l.header.h,theme::PanelBg,theme::HeaderBg);
+        theme::outline(d.fill,l.header.x,l.header.y,l.header.w,l.header.h,theme::HeaderLine);
+        d.paint(l.list,theme::ListBg);
+        theme::outline(d.fill,l.list.x,l.list.y,l.list.w,l.list.h,theme::HeaderLine);
+    }
     int x=l.list.x, end=x+l.list.w;
     const bool details=l.list.w>=380,showSize=l.list.w>=308;
     int sizeX=details?end-188:showSize?end-104:end,attrX=end-42;
     int fsX=x+112,totalX=end-180,freeX=end-86;
+    const bool wideDrives=light && l.list.w>=430;
+    if(wideDrives){totalX=end-224;freeX=end-119;}
     d.text(x+7,l.header.y+4,muted,p.atDrives()?"Drive":"Name");
     if(p.atDrives()) {
         d.text(fsX,l.header.y+4,muted,"Type");
@@ -432,8 +489,13 @@ void drawGraphic(Manager& m) {
 #ifdef OS_USER_DOCUMENT
         if(!p.atDrives() && m.selection.active){Path path;selected=p.path.child(p.entries[i].name,path)==Error::ok && m.selection.contains(path);}
 #endif
-        d.paint(r,selected?theme::SelectedRowBg:i%2?theme::RowOdd:theme::RowEven);
-        if(selected) d.fill(r.x,r.y,3,r.h,theme::SelectedRowBar);
+        if(light){
+            if(selected)theme::rounded(d.fill,r.x+2,r.y+1,r.w-2,r.h-2,4,theme::SelectedRowBg);
+            if(p.atDrives() && i+1<p.rows)d.fill(r.x+6,r.y+r.h-1,r.w-12,1,theme::PanelBg);
+        }else{
+            d.paint(r,selected?theme::SelectedRowBg:i%2?theme::RowOdd:theme::RowEven);
+            if(selected) d.fill(r.x,r.y,3,r.h,theme::SelectedRowBar);
+        }
         int y=r.y+(r.h-GUI_FONT_H)/2, iy=r.y+(r.h-22)/2;
         char n[21];
         if(p.atDrives()) {
@@ -443,6 +505,26 @@ void drawGraphic(Manager& m) {
                 d.text(fsX,y,ink,drive.space.type);
                 if(!details)continue;
                 const FileSize capMiB=drive.space.capacity>>20,freeMiB=drive.space.free>>20;
+                if(light){
+                    decimal(n,capMiB);
+                    d.caption(totalX,y,freeX-totalX-5,ink,n);
+                    if(wideDrives && strlen(n)<=7)d.text(totalX+int(strlen(n))*GUI_FONT_W,y,ink," MiB");
+                    decimal(n,freeMiB);
+                    d.caption(freeX,y-2,end-freeX-3,ink,n);
+                    if(wideDrives && strlen(n)<=3)d.text(freeX+int(strlen(n))*GUI_FONT_W,y-2,ink," MiB free");
+                    // One thin used-space indicator under the free count.
+                    // Scale both operands together, including on multi-TiB media.
+                    auto cap=drive.space.capacity,free=drive.space.free;
+                    if(cap && free<=cap){
+                        const int barW=end-freeX-6,barY=y+GUI_FONT_H;
+                        auto used=cap-free;
+                        while(cap>0xffffffffu){cap>>=1;used>>=1;}
+                        const auto px=ScrollBar::scale(uint32_t(used),unsigned(barW),uint32_t(cap));
+                        d.fill(freeX,barY,barW,3,theme::BarTrack);
+                        if(free<drive.space.capacity)d.fill(freeX,barY,px?int(px):1,3,theme::BarFill);
+                    }
+                    continue;
+                }
                 decimal(n,capMiB); d.caption(totalX,y,40,ink,n);
                 decimal(n,freeMiB); d.caption(freeX,y,40,ink,n);
                 // Inline teal capacity bars matching the design mockup.
@@ -473,8 +555,10 @@ void drawGraphic(Manager& m) {
     char count[21]; decimal(count,p.count); d.text(l.sidebar.x+8,l.sidebar.y+l.sidebar.h-15,muted,count);
     d.text(l.sidebar.x+58,l.sidebar.y+l.sidebar.h-15,muted,p.count==1?"item":"items");
     ScrollBar{}.draw(d,l.scrollTrack(),p.count,p.rows,p.top);
-    d.paint(l.status,theme::PanelBg);
-    theme::outline(d.fill,l.status.x,l.status.y,l.status.w,l.status.h,theme::HeaderLine);
+    if(!light){
+        d.paint(l.status,theme::PanelBg);
+        theme::outline(d.fill,l.status.x,l.status.y,l.status.w,l.status.h,theme::HeaderLine);
+    }
 #ifdef OS_USER_DOCUMENT
     if(l.pane.w)drawPreview(m,l.pane);
     if(m.previewEnabled && !l.pane.w && !*m.status){

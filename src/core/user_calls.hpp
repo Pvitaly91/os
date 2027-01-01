@@ -96,6 +96,11 @@ struct AssociationSetRequest { uint32_t name,program; };
 struct AssociationTarget { char path[AssociationTargetCapacity]; };
 struct SettingsEmbedRequest { uint32_t path,index; };
 struct SystemMode { uint32_t width,height,format; };
+// ThemeState returns bit 0 = active theme, bit 1 = startup theme.
+// ThemeSelect writes just one of those fields: bit 1 selects the startup field.
+constexpr uint32_t ThemeAurora=1, ThemeStartup=2, ThemeMask=ThemeAurora|ThemeStartup;
+// A failed query can also have bit 0 set. Keep the default theme on error.
+constexpr uint32_t activeTheme(uint32_t state){return state<=ThemeMask ? state&ThemeAurora : 0u;}
 struct SystemPreferences { uint32_t homeCursor,launchModule,accent,pointerSpeed,videoMode,startupGraphics; };
 struct SystemSnapshot {
     SystemPreferences prefs;

@@ -1,4 +1,5 @@
 #include "document_api.hpp"
+#include "apps/ui_theme.hpp"
 #include "user_libraries.hpp"
 #include "system_memory.hpp"
 #include "file_dialog_api.hpp"
@@ -19,7 +20,25 @@ UserGdi gdi{};
 UserGui gui{};
 SurfaceView surfaceView{};
 bool surfaceActive,atlasReady;
-uint8_t glyphAtlas[SurfaceFontBytes];
+// Allocate the optional atlas only in graphical clients. This also keeps
+// the document image within its 96 KiB slot as toolbar artwork grows.
+uint8_t* glyphAtlas;
+bool loadAtlas(){
+    if(!glyphAtlas)glyphAtlas=static_cast<uint8_t*>(unifiedAllocate(SurfaceFontBytes));
+    return glyphAtlas && invoke(Call::SurfaceFont,address(glyphAtlas))==Ok &&
+           gdi.fontRows(glyphAtlas,SurfaceFontBytes);
+}
+void finish(uint32_t result){
+    if(glyphAtlas)unifiedRelease(glyphAtlas);
+    user::exit(result);
+}
+void readTheme(){
+    const auto state=invoke(Call::ThemeState);
+    if(state>ThemeMask)return;
+    session.prefs.theme=state&ThemeAurora;
+    session.prefs.startupTheme=(state&ThemeStartup)!=0;
+    theme::select(session.prefs.theme);
+}
 char notice[128];
 bool systemClient=false,systemGraphics=false,systemNavigation=false;
 Error status(uint32_t r) {return fileError(r);}
@@ -36,7 +55,7 @@ bool loadState() {
     if(r.selected[0])Path::parse(r.selected,session.browser.selected);
     if(r.clipboard[0])Path::parse(r.clipboard,session.browser.clipboard);
     session.browser.cursor=r.cursor;session.caller=Action(r.caller);
-    session.mode={r.width,r.height,r.format};session.prefs={r.accent,r.pointerSpeed,r.videoMode};
+    session.mode={r.width,r.height,r.format};session.prefs={r.accent,r.pointerSpeed,r.videoMode};readTheme();
     session.viewOnly=r.viewOnly==1;session.openAssociated=r.viewOnly==2;
     session.desktop=r.desktop;
     strcopy(notice,r.notice,sizeof notice);session.notice=*notice?notice:nullptr;
@@ -113,14 +132,14 @@ void field(int x,int y,int width,unsigned attr,const char* text) {
 }
 uint8_t glyph(uint8_t a,uint8_t b){return uint8_t(invoke(systemClient?Call::SystemGlyph:Call::DocGlyph,(uint32_t(a)<<8)|b));}
 int event(Pointer* p){
-    if(systemNavigation && !storeSystem())exit(uint32_t(Action::Rejected));
+    if(systemNavigation && !storeSystem())finish(uint32_t(Action::Rejected));
     const int key=int(invoke(systemClient && !systemGraphics?Call::InputEvent:Call::DocInput,address(p)));
     // A section may be open standalone and hosted at once. Read the current
     // broker values before acting on input, so a second instance never edits
     // a stale pointer speed, mode, accent or startup value.
     if(systemClient && !systemNavigation && (key!=K_POINTER || (p && p->pressed))){
         SystemSnapshot r{};
-        if(call(Call::SystemState,r)==Ok){session.prefs={r.prefs.accent,r.prefs.pointerSpeed,r.prefs.videoMode,r.prefs.startupGraphics};session.prefsSaveFailed=r.prefsSaveFailed!=0;}
+        if(call(Call::SystemState,r)==Ok){session.prefs={r.prefs.accent,r.prefs.pointerSpeed,r.prefs.videoMode,r.prefs.startupGraphics};readTheme();session.prefsSaveFailed=r.prefsSaveFailed!=0;}
     }
     return key;
 }
@@ -140,23 +159,24 @@ uint32_t guiGeometry(GuiClientOp op,DocumentGeometry* out) {
         const bool changed=gdi.damage(&damage)!=0;
         gdi.surface(nullptr);surfaceActive=false;
         if(changed && surfaceSubmit(0,surfaceView,damage)!=Ok) {
-            logText("DOCUMENT SURFACE COMMIT ERROR\r\n");exit(uint32_t(Action::Rejected));
+            logText("DOCUMENT SURFACE COMMIT ERROR\r\n");finish(uint32_t(Action::Rejected));
         }
     }
     const auto rc=invoke(code,address(out));
     if(rc==Ok && (op==GuiBegin || op==GuiOverlay)) {
+        readTheme();
         gdi.surface(nullptr);surfaceActive=false;
         SurfaceView next{};
         if(out->cached && out->managed && surfaceAcquire(0,next)==Ok) {
             surfaceView=next;
-            if(!atlasReady)atlasReady=invoke(Call::SurfaceFont,address(glyphAtlas))==Ok && gdi.fontRows(glyphAtlas,sizeof glyphAtlas);
+            if(!atlasReady)atlasReady=loadAtlas();
             const GdiSurface target{reinterpret_cast<uint32_t*>(next.address),next.width,next.height,next.stride,next.bytes/4};
             surfaceActive=atlasReady && gdi.surfaceAt(&target,out->x+1,out->y+28);
             if(surfaceActive && op==GuiBegin) {
-                gdi.draw.fill(out->x+1,out->y+28,next.width,next.height,0xf4f7fa);
+                gdi.draw.fill(out->x+1,out->y+28,next.width,next.height,theme::aurora()?unsigned(theme::WindowBody):0xf4f7fa);
                 // Match the backend's initial client background, including the
                 // resize grip drawn inside (rather than outside) the client.
-                if(!out->maximized)for(int i=3;i<=11;i+=4)
+                if(!theme::aurora() && !out->maximized)for(int i=3;i<=11;i+=4)
                     gdi.draw.line(out->x+out->w-i-2,out->y+out->h-3,
                                   out->x+out->w-3,out->y+out->h-i-2,0x596f85);
             }
@@ -185,7 +205,7 @@ void screenText(int x,int y,unsigned rgb,const char* s){call(Call::VideoText,Tex
 int panel(const Services*,Bar& bar){
     if(surfaceActive) {
         GdiRect damage{};
-        if(gdi.damage(&damage) && surfaceSubmit(SurfaceDesktop,surfaceView,damage)!=Ok)exit(uint32_t(Action::Rejected));
+        if(gdi.damage(&damage) && surfaceSubmit(SurfaceDesktop,surfaceView,damage)!=Ok)finish(uint32_t(Action::Rejected));
     }
     return int(call(Call::SystemPanel,SystemPanelRequest{bar.selected,bar.clickX,bar.clickY}));
 }
@@ -209,10 +229,10 @@ bool monitor(bool on){return invoke(Call::TaskMonitor,on)==Ok;}
 const TaskApi systemTasks{current,taskList,nullptr,taskStart,nullptr,nullptr,taskSnapshot,terminate,monitor};
 void openDocumentGui() {
         const GdiHost graphics{OS_USER_GDI_ABI,sizeof(GdiHost),docFill,docText};
-        if(!openGdi(&graphics,gdi)){logText("GDI USER ERROR\r\n");exit(uint32_t(Action::Rejected));}
+        if(!openGdi(&graphics,gdi)){logText("GDI USER ERROR\r\n");finish(uint32_t(Action::Rejected));}
         api.gdi=&gdi.draw;logText("GDI USER READY\r\n");
         const GuiClientHost widgets{OS_USER_GUI_ABI,sizeof(GuiClientHost),guiGeometry,guiClip,event,guiCount,guiClose};
-        if(!openGui(gdi.draw,&widgets,gui)){logText("GUI USER ERROR\r\n");exit(uint32_t(Action::Rejected));}
+        if(!openGui(gdi.draw,&widgets,gui)){logText("GUI USER ERROR\r\n");finish(uint32_t(Action::Rejected));}
         api.gui=&gui.ui;logText("GUI USER READY\r\n");
 }
 
@@ -292,22 +312,22 @@ uint32_t executePath(const Path& exe,const Path& document) {
 void runDocument(ProgramMain main) {
     const ConioHost host{OS_CONIO_ABI,sizeof(ConioHost),field,glyph,event};
     if(invoke(Call::Version)!=Abi || !openConio(host,conio) || !openTui(conio,tui)) {
-        logText("DOCUMENT LIBRARY ERROR\r\n");exit(uint32_t(Action::Rejected));
+        logText("DOCUMENT LIBRARY ERROR\r\n");finish(uint32_t(Action::Rejected));
     }
     api={};api.abi=OS_MODULE_ABI;api.bytes=sizeof api;api.event=event;api.log=logText;
     api.fs={mountedMask,space,list,mkdir,read,stat,copyFile,save,message,create,removeFile};
     api.conio=&conio;api.tui=&tui;api.memory=&memory;api.tasks=&tasks;
     DocumentState wire{};
-    if(call(Call::DocState,wire)!=Ok || !loadState())exit(uint32_t(Action::Rejected));
+    if(call(Call::DocState,wire)!=Ok || !loadState())finish(uint32_t(Action::Rejected));
     if(wire.graphics) {
         openDocumentGui();
     } else {api.gui=nullptr;}
     if(invoke(Call::VideoFill,0)!=Denied || invoke(Call::InputEvent,0)!=Denied ||
-       invoke(Call::DocState,0)!=BadAddress || invoke(Call::DocDraw,0)!=Denied || invoke(Call::DocOverlay,0)!=Denied)exit(uint32_t(Action::Rejected));
+       invoke(Call::DocState,0)!=BadAddress || invoke(Call::DocDraw,0)!=Denied || invoke(Call::DocOverlay,0)!=Denied)finish(uint32_t(Action::Rejected));
     logText("DOCUMENT USER API READY\r\n");
     const auto result=main(&api,session);
     storeState(); // Files commits navigation; Editor binds each successfully opened/saved document.
-    exit(uint32_t(result));
+    finish(uint32_t(result));
 }
 bool commitSystemPreferences(){return storeSystem();}
 void runSystem(ProgramMain main,module::Id program) {
@@ -321,8 +341,8 @@ void runSystem(ProgramMain main,module::Id program) {
        r.count>SystemModeCount || invoke(Call::SystemState,0)!=BadAddress ||
        invoke(Call::DocState,0)!=Denied || invoke(Call::FileRemove,0)!=(shell?BadAddress:Denied) ||
        invoke(shell?Call::ConsoleField:Call::VideoFill,0)!=Denied ||
-       (!shell && invoke(Call::SystemPanel,0)!=Denied))exit(uint32_t(Action::Rejected));
-    session.prefs={r.prefs.accent,r.prefs.pointerSpeed,r.prefs.videoMode,r.prefs.startupGraphics};
+       (!shell && invoke(Call::SystemPanel,0)!=Denied))finish(uint32_t(Action::Rejected));
+    session.prefs={r.prefs.accent,r.prefs.pointerSpeed,r.prefs.videoMode,r.prefs.startupGraphics};readTheme();
     session.prefsSaveFailed=r.prefsSaveFailed!=0;
     session.homeCursor=r.prefs.homeCursor;session.launchModule=Id(r.prefs.launchModule);session.caller=Action(r.caller);
     session.mode={r.mode.width,r.mode.height,r.mode.format};
@@ -332,26 +352,26 @@ void runSystem(ProgramMain main,module::Id program) {
     auto forbidden=r.prefs;
     if(home || shell)forbidden.accent=(forbidden.accent+1)%3;
     else ++forbidden.homeCursor;
-    if(call(Call::SystemUpdate,forbidden)!=Denied)exit(uint32_t(Action::Rejected));
+    if(call(Call::SystemUpdate,forbidden)!=Denied)finish(uint32_t(Action::Rejected));
     api={};api.abi=OS_MODULE_ABI;api.bytes=sizeof api;api.event=event;api.log=logText;api.mouse=r.mouse!=0;
     for(unsigned i=0;i<r.count;++i)modes[i]={r.modes[i].width,r.modes[i].height,r.modes[i].format};
     systemDisplay.modes=modes;systemDisplay.count=r.count;api.display=&systemDisplay;
     if(shell) {
         const GdiHost graphics{OS_USER_GDI_ABI,sizeof(GdiHost),screenFill,screenText};
         if(!openGdi(&graphics,gdi) || !gdi.clip({0,0,int(r.mode.width),int(r.mode.height)})) {
-            logText("GDI USER ERROR\r\n");exit(uint32_t(Action::Rejected));
+            logText("GDI USER ERROR\r\n");finish(uint32_t(Action::Rejected));
         }
         SurfaceView view{};
-        if(surfaceAcquire(SurfacePanel,view)!=Denied)exit(uint32_t(Action::Rejected));
+        if(surfaceAcquire(SurfacePanel,view)!=Denied)finish(uint32_t(Action::Rejected));
         if(surfaceAcquire(SurfaceDesktop,view)==Ok) {
-            atlasReady=invoke(Call::SurfaceFont,address(glyphAtlas))==Ok && gdi.fontRows(glyphAtlas,sizeof glyphAtlas);
+            atlasReady=loadAtlas();
             const GdiSurface target{reinterpret_cast<uint32_t*>(view.address),view.width,view.height,view.stride,view.bytes/4};
             surfaceActive=atlasReady && gdi.surface(&target);
             if(surfaceActive) {
                 // A surface-capable shell cannot bypass its owned desktop.
                 const FillRequest blocked{0,0,1,1,0};
                 if(call(Call::VideoFill,blocked)!=Denied ||
-                   surfaceSubmit(SurfaceDesktop,view,{0,0,1,1})!=BadArgument)exit(uint32_t(Action::Rejected));
+                   surfaceSubmit(SurfaceDesktop,view,{0,0,1,1})!=BadArgument)finish(uint32_t(Action::Rejected));
                 surfaceView=view;
             }
             else {surfaceRelease(SurfaceDesktop,view.token);gdi.surface(nullptr);gdi.clip({0,0,int(r.mode.width),int(r.mode.height)});}
@@ -364,7 +384,7 @@ void runSystem(ProgramMain main,module::Id program) {
     } else {
         const ConioHost host{OS_CONIO_ABI,sizeof(ConioHost),field,glyph,event};
         if(!openConio(host,conio) || !openTui(conio,tui)) {
-            logText("SYSTEM LIBRARY ERROR\r\n");exit(uint32_t(Action::Rejected));
+            logText("SYSTEM LIBRARY ERROR\r\n");finish(uint32_t(Action::Rejected));
         }
         api.conio=&conio;api.tui=&tui;api.tasks=(caps&Tasks)?&systemTasks:nullptr;
         if(home)api.fs.list=list,api.fs.read=read,api.fs.stat=stat,api.fs.describe=message;
@@ -374,6 +394,6 @@ void runSystem(ProgramMain main,module::Id program) {
     if(shell)api.fs.list=list,api.fs.read=read,api.fs.stat=stat,api.fs.describe=message;
     logText("SYSTEM USER API READY\r\n");
     const auto result=main(&api,session);
-    exit(uint32_t(!systemNavigation || storeSystem()?result:Action::Rejected));
+    finish(uint32_t(!systemNavigation || storeSystem()?result:Action::Rejected));
 }
 }

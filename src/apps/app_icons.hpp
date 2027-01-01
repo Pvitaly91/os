@@ -1,5 +1,6 @@
 #pragma once
 #include "core/identity.hpp"
+#include "apps/ui_theme.hpp"
 
 namespace os::app::icons {
 using namespace module;
@@ -90,6 +91,36 @@ inline void art(void (*fill)(int,int,int,int,unsigned),int x,int y,int kind,int 
         if(r>l && bot>t)fill(x+l,y+t,r-l,bot-t,s.color);
     };
     if(kind<0 || kind>=ArtCount || size<=0)return;
+    if(kind==SettingsArt && theme::aurora()){
+        // Eight steel teeth and a recessed blue hub. Only filled runs are drawn.
+        for(int j=0;j<size;++j){
+            const int v=(2*j+1-size)*22/size;
+            int from=0;
+            unsigned last=0;
+            for(int i=0;i<=size;++i){
+                const int u=(2*i+1-size)*22/size;
+                const int a=u<0?-u:u,b=v<0?-v:v;
+                const int radius=u*u+v*v;
+                const bool tooth=a<=4 || b<=4 || (a-b<=5 && b-a<=5);
+                const unsigned c=i==size?0:radius<=43?0x205673:radius<=56?0x3e7d9a:
+                    radius<=98?0xe3e9ec:radius<=126?0x465d6b:radius<=288 || (tooth && radius<=441)?
+                    (v<0?0x637d8c:0x546b79):0;
+                if(c!=last){
+                    if(last)fill(x+from,y+j,i-from,1,last);
+                    from=i;last=c;
+                }
+            }
+        }
+        return;
+    }
+    if(kind==FilesArt && theme::aurora() && size>=20){
+        const int h=size*7/10,top=y+size/5;
+        theme::rounded(fill,x+2,top-3,size*2/5,8,3,0xf4a02a);
+        theme::rounded(fill,x+1,top,size-2,h,3,0xe49b2b);
+        fill(x+3,top+3,size-6,5,0xfff3d6);
+        theme::gradientV(fill,x+1,top+6,size-2,h-7,0xffda7b,0xffb537);
+        return;
+    }
     if(kind==PhotoArt){
         fill(x+1,y+2,size-2,size-4,0x335d76);fill(x+3,y+4,size-6,size-8,0x9fd9eb);
         fill(x+size*2/3,y+size/4,size/5,size/5,0xffd56b);

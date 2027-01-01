@@ -35,6 +35,8 @@ void numbers(){
     CHECK(Abi==36 && os::module::Abi==38 && unsigned(Call::Capabilities)==10);
     uint32_t hash=2166136261u;
     for(auto e:entries){
+        if(e.call==Call::ThemeState){CHECK(uint32_t(e.call)==0x0c13u && e.capability==Basic);continue;}
+        if(e.call==Call::ThemeSelect){CHECK(uint32_t(e.call)==0x0c14u && e.capability==SystemUI);continue;}
         if(e.call==Call::DocRefreshTimer){CHECK(uint32_t(e.call)==0x0a15u && e.capability==Documents);continue;}
         if(e.call==Call::PreviewConnect){CHECK(uint32_t(e.call)==0x1202u && e.capability==Ipc);continue;}
         if(e.call==Call::FileRemovableMask){CHECK(uint32_t(e.call)==0x0119u&&e.capability==ReadFiles);continue;}
@@ -78,7 +80,7 @@ void numbers(){
         CHECK(requiredCapability(e.call)==e.capability);
         CHECK(e.capability && !(e.capability&(e.capability-1)));
     }
-    CHECK(sizeof(entries)/sizeof(entries[0])==151 && hash==0x467275cfu);
+    CHECK(sizeof(entries)/sizeof(entries[0])==153 && hash==0x467275cfu);
     for(uint32_t n=0;n<=0x1300;++n){
         uint32_t mask=0;unsigned matches=0;
         for(auto e:entries)if(uint32_t(e.call)==n){++matches;mask=e.capability;}
@@ -114,6 +116,8 @@ void policy(){
     CHECK(programCapabilities(Id::Ipc,false)==(Basic|Ipc|Shared|Sync));
     CHECK(programCapabilities(Id::Clipboard,false)==(Basic|Ipc|Shared)); CHECK(programCapabilities(Id::FileOps,false)==(Basic|Ipc|Shared|ReadFiles|WriteFiles));
     CHECK(programCapabilities(Id::Worker,false)==Basic && programCapabilities(Id::Probe,false)==Basic && programCapabilities(Id::Cpu,false)==Basic);
+    CHECK(!activeTheme(Denied) && !activeTheme(BadArgument) && !activeTheme(ThemeStartup));
+    CHECK(activeTheme(ThemeAurora) && activeTheme(ThemeMask));
     const Id services[]={Id::Taskbar,Id::DisplayServer,Id::WindowManager};
     const uint32_t expected[]={Basic|PanelService|Surfaces,Basic|DisplayService,Basic|WmService};
     for(unsigned i=0;i<3;++i){
@@ -123,7 +127,7 @@ void policy(){
         for(auto e:entries)if(e.capability==Basic){
             bool safe=e.call==Call::Exit||e.call==Call::Current||e.call==Call::Log||e.call==Call::Version||e.call==Call::Capabilities;
             CHECK(serviceBasicAllowed(caps,e.call,false)==safe);
-            CHECK(serviceBasicAllowed(caps,e.call,true)==(safe||(i==0&&(e.call==Call::LibraryOpen||e.call==Call::LibraryInfo))));
+            CHECK(serviceBasicAllowed(caps,e.call,true)==(safe||(i==0&&(e.call==Call::LibraryOpen||e.call==Call::LibraryInfo||e.call==Call::ThemeState))));
         }
     }
 }

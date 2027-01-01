@@ -1719,6 +1719,10 @@ if($env:OS_QEMU_SETTINGS_MODULAR -eq '1') {
 
 
 
+if($env:OS_QEMU_STOCK_GROUP -eq 'themes'){
+    . "$PSScriptRoot\themes-qemu.ps1"
+    return
+}
 if($env:OS_QEMU_STOCK_GROUP -eq 'formats'){
     . "$PSScriptRoot\formats-qemu.ps1"
     return

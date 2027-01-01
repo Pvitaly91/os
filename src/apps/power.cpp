@@ -45,13 +45,14 @@ Action provider(const Services* api,Session& session){
             nav={frame.x+1,frame.y+28,145,frame.h-29};
             body=hosted?GdiRect{frame.x+158,frame.y+41,frame.w-172,frame.h-55}:GdiRect{frame.x+14,frame.y+41,frame.w-28,frame.h-55};
             api->gui->begin(&win);
+            if(theme::aurora())theme::panel(g.fill,body.x-9,body.y-10,body.w+17,body.h+17,theme::PanelBg);
             if(hosted){g.paint(nav,theme::SidebarBg);theme::vline(g.fill,nav.x+nav.w-1,nav.y,nav.h,theme::SidebarEdge);const unsigned slots=unsigned(nav.h>24?(nav.h-24)/35:1),first=active>=slots?active-slots+1:0;
                 for(unsigned i=first;i<sections.count&&i<first+slots;++i){GdiRect r{nav.x+6,nav.y+10+int(i-first)*35,nav.w-13,30};
-                    if(i==active){theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);}
+                    if(i==active){theme::navigation(g.fill,r.x,r.y,r.w,r.h);}
                     icons::application(g.fill,r.x+5,r.y+4,sections.rows[i].iconProgram,22);
                     g.caption(r.x+30,r.y+7,r.w-31,i==active?theme::SelectedText:theme::TextPrimary,sections.rows[i].name);
                 }}
-            theme::hline(g.fill,body.x,body.y,body.w,theme::HeaderLine);
+            if(!theme::aurora())theme::hline(g.fill,body.x,body.y,body.w,theme::HeaderLine);
             g.caption(body.x,body.y+9,body.w,0x20364a,"Power and firmware");
             for(int i=0;i<9&&body.y+32+i*21<body.y+body.h-75;++i)
                 g.caption(body.x,body.y+32+i*21,body.w,0x20364a,lines.v[i]);

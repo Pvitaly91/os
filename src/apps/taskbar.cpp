@@ -16,17 +16,18 @@ static int render(const Display& d,os::app::Bar& bar,uint32_t time=0,bool rich=t
     // IPC response. Render the same palette and hit geometry with solid fills
     // instead of sending a separate command for every gradient scanline.
     const auto drawBase=[&](){
-        if(rich){panelBase(l,bar.accent,d.fill,labelText,time);return;}
-        d.fill(0,l.barY,l.width,l.height-l.barY,theme::TaskbarMid);
-        d.fill(0,l.barY,l.width,1,theme::TaskbarHighlight);
+        if(rich){panelBase(l,bar.accent,d.fill,labelText,time,bar.program==Action::Shell?0u:1u);return;}
+        const bool light=theme::aurora();
+        d.fill(0,l.barY,l.width,l.height-l.barY,light?AuroraStrip:theme::TaskbarMid);
+        d.fill(0,l.barY,l.width,1,light?AuroraRim:theme::TaskbarHighlight);
         const auto b=l.desktopButton();
-        d.fill(b.x+2,b.y+2,b.w-4,b.h-4,theme::StartBtnBg);
+        if(!light)d.fill(b.x+2,b.y+2,b.w-4,b.h-4,theme::StartBtnBg);
         const int size=l.compact?5:7,gap=2;
         const int x=b.x+(b.w-2*size-gap)/2,y=b.y+(b.h-2*size-gap)/2;
         for(int row=0;row<2;++row)for(int col=0;col<2;++col)
-            d.fill(x+col*(size+gap),y+row*(size+gap),size,size,(row==0&&col==0)?0xe9fbff:color(bar.accent));
+            d.fill(x+col*(size+gap),y+row*(size+gap),size,size,light?AuroraInk:(row==0&&col==0)?0xe9fbff:color(bar.accent));
         const auto r=l.clockRect();char stamp[17];os::clock::format(time,stamp);
-        labelText(r.x+6,r.y+(r.h-GUI_FONT_H)/2,r.w-6,theme::TrayText,stamp);
+        labelText(r.x+6,r.y+(r.h-GUI_FONT_H)/2,r.w-6,light?AuroraInk:theme::TrayText,stamp);
     };
     if (bar.program!=Action::Shell) {
         WindowLayout window(bar.mode);
@@ -45,7 +46,14 @@ static int render(const Display& d,os::app::Bar& bar,uint32_t time=0,bool rich=t
         d.text(c.x+8,c.y+4,0xffffff,"X");
         drawBase();
         if(rich)panelTask(l,bar.accent,0,programName(bar.program),true,d.fill,labelText);
-        else {const auto b=l.taskButton(0);if(b.w>=6){d.fill(b.x+1,b.y+2,b.w-2,b.h-4,theme::TaskActiveBg);d.fill(b.x+1,b.y+2,b.w-2,1,theme::TaskActiveEdge);labelText(b.x+7,b.y+(b.h-GUI_FONT_H)/2,b.w-14,theme::SelectedText,programName(bar.program));}}
+        else {
+            const auto b=l.taskButton(0);
+            if(b.w>=6){
+                d.fill(b.x+1,b.y+2,b.w-2,b.h-4,theme::aurora()?AuroraActive:theme::TaskActiveBg);
+                d.fill(b.x+1,b.y+2,b.w-2,1,theme::aurora()?AuroraActiveEdge:theme::TaskActiveEdge);
+                labelText(b.x+7,b.y+(b.h-GUI_FONT_H)/2,b.w-14,theme::SelectedText,programName(bar.program));
+            }
+        }
         return -1;
     }
     if (bar.clickX>=0)return -1;
@@ -96,7 +104,7 @@ static int renderManaged(const PanelRequest& q) {
     auto& g=graphics.draw;
     using namespace os::app::desktop;
     const Layout l({q.width,q.height,q.format});
-    panelBase(l,q.accent,g.fill,g.label,q.clock);
+    panelBase(l,q.accent,g.fill,g.label,q.clock,q.slots);
     for(unsigned i=0;i<PanelSlots;++i)if(q.slots&(1u<<i))
         panelTaskIcon(l,q.accent,i,q.entries[i].title,i==q.focus,g.fill,g.label,q.slots,os::module::Id(q.entries[i].program));
     return -1;
@@ -117,6 +125,7 @@ extern "C" void app_main(unsigned) {
         auto rc=invoke(Call::PanelReceive,address(&q));
         if(rc==Interrupted)exit(0);
         if(rc!=Ok)exit(2);
+        if(q.x<0)theme::select(activeTheme(invoke(Call::ThemeState)));
         if(first) {
             response={};response.token=q.token+1;
             if(invoke(Call::PanelReply,address(&response))!=BadArgument)exit(4);

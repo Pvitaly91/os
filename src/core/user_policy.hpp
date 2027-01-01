@@ -35,6 +35,6 @@ inline bool serviceBasicAllowed(uint32_t caps,Call call,bool activePanelDraw) {
     if(!(caps&(PanelService|DisplayService|WmService)))return true;
     return call==Call::Exit || call==Call::Log || call==Call::Current ||
         call==Call::Version || call==Call::Capabilities ||
-        ((caps&PanelService) && activePanelDraw && (call==Call::LibraryOpen || call==Call::LibraryInfo));
+        ((caps&PanelService) && activePanelDraw && (call==Call::LibraryOpen || call==Call::LibraryInfo || call==Call::ThemeState));
 }
 }

@@ -170,3 +170,6 @@ OS_SYSCALL(SmpCompute, 0x030e, Basic)
 OS_SYSCALL(SmpCpuStats, 0x030f, Basic)
 // ABI 36: executing logical CPU, not a process affinity guarantee.
 OS_SYSCALL(CurrentCpu, 0x0310, Basic)
+// Additive UI calls. Keep the SystemPreferences and panel wire layouts intact.
+OS_SYSCALL(ThemeState, 0x0c13, Basic)
+OS_SYSCALL(ThemeSelect, 0x0c14, SystemUI)

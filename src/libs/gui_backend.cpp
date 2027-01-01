@@ -107,12 +107,25 @@ void taskbar() {
 }
 // Paint disjoint visible fragments, front to back. No clear-under-window
 // flash and no copying occluded pixels even when several windows overlap.
+// The display server plans rectangular blits. Resolve only the few pixels
+// outside a curved corner against the original z-order, including overlapping
+// corners. No framebuffer reads, alpha plane or wallpaper copies are needed.
+int cornerInset(const Rect& frame,int y){
+    if(frame.w==screenW && frame.h==barY)return 0;
+    const int d=minOf(y-frame.y,frame.y+frame.h-1-y);
+    return d==0?6:d==1?4:d==2?3:d==3?2:d==4||d==5?1:0;
+}
 void paintZone(Rect dirty,unsigned depth) {
     if(dirty.w<=0 || dirty.h<=0)return;
     while(depth) {
         unsigned i=windows.atZ(--depth); const auto& r=*windows.at(i);
         if(r.minimized || !r.painted)continue;
-        Rect q=os::window::intersect(dirty,r.frame);
+        auto visible=r.frame;
+        if(dirty.h==1 && theme::aurora()){
+            const int inset=cornerInset(visible,dirty.y);
+            visible.x+=inset;visible.w-=2*inset;
+        }
+        Rect q=os::window::intersect(dirty,visible);
         if(!q.w || !q.h)continue;
         g->blit(layer(i),r.source.x+q.x-r.frame.x,r.source.y+q.y-r.frame.y,q.w,q.h,q.x,q.y);
         paintZone({dirty.x,dirty.y,dirty.w,q.y-dirty.y},depth);
@@ -122,6 +135,24 @@ void paintZone(Rect dirty,unsigned depth) {
         return;
     }
     g->blit(SURFACE_BACKGROUND,dirty.x,dirty.y,dirty.w,dirty.h,dirty.x,dirty.y);
+}
+void repaintCorners(Rect dirty){
+    if(!theme::aurora())return;
+    for(unsigned n=0;n<windows.count();++n){
+        const auto& r=*windows.at(windows.atZ(n));
+        if(r.minimized || !r.painted)continue;
+        const Rect f=r.frame;
+        for(int k=0;k<6;++k){
+            const int cut=cornerInset(f,f.y+k);
+            if(!cut)break;
+            for(int side=0;side<4;++side){
+                const int x=side&1?f.x+f.w-cut:f.x;
+                const int y=side&2?f.y+f.h-1-k:f.y+k;
+                const auto q=os::window::intersect(dirty,{x,y,cut,1});
+                if(q.w && q.h)paintZone(q,windows.count());
+            }
+        }
+    }
 }
 void repaint(Rect dirty) {
     const Rect clipped=os::window::intersect(dirty,{0,0,screenW,barY});
@@ -157,12 +188,13 @@ void repaint(Rect dirty) {
             }
             if(!ok){complete=false;break;}
         }
-        if(complete)return;
+        if(complete){repaintCorners(clipped);return;}
         // A missing, faulting or unresponsive service cannot strand the GUI.
         if(!compositorFailed){log("DISPLAY COMPOSE FALLBACK\r\n");compositorFailed=true;}
         composer=nullptr;
     }
     paintZone(clipped,windows.count());
+    repaintCorners(clipped);
 }
 unsigned modalTarget(unsigned i) {return windows.modalTarget(i);}
 void activate(unsigned i) {
@@ -324,7 +356,7 @@ bool compose(GuiWindow& w) {
     const Rect r=w.frame;
     if(w.managed) {
         auto* row=windows.at(w.plane-SURFACE_WINDOW);if(!row)return false;
-        Rect old=row->frame;row->frame=r;row->source=w.source;row->painted=true;
+        Rect old=row->frame;row->frame=r;row->source=w.source;row->painted=true;row->frameless=!w.title;row->themeChanged=false;
         Rect overlap=os::window::intersect(old,r);
         if(!overlap.w || !overlap.h){repaint(old);repaint(r);}
         else {
@@ -344,6 +376,7 @@ bool compose(GuiWindow& w) {
     w.shown=r;
     return true;
 }
+void decorate(Rect r,const char* title,bool managed,bool maximized,unsigned color,bool frameOnly);
 void beginColor(GuiWindow* win,unsigned color) {
     GuiWindow& w=*win;
     if(w.cached && g->prepareWindow) {
@@ -363,23 +396,51 @@ void beginColor(GuiWindow* win,unsigned color) {
         }
     }
     desktopFresh=false;
-    Rect r=w.frame, m=maxBox(r), c=closeBox(r);
-    if(!w.title){g->paint(r,theme::WindowBorder);g->fill(r.x+1,r.y+1,r.w-2,r.h-2,color);return;}
+    decorate(w.frame,w.title,w.managed,w.placement->maximized,color,false);
+}
+void decorate(Rect r,const char* title,bool managed,bool maximized,unsigned color,bool frameOnly){
+    const Rect m=maxBox(r),c=closeBox(r);
+    if(!title){
+        theme::outline(g->fill,r.x,r.y,r.w,r.h,theme::WindowBorder);
+        if(!frameOnly)g->fill(r.x+1,r.y+1,r.w-2,r.h-2,color);
+        return;
+    }
+    if(theme::aurora()){
+        // Shared chrome for brokered documents and ordinary user windows.
+        const unsigned ink=0x333c49;
+        if(!frameOnly)g->fill(r.x,r.y+28,r.w,r.h-28,color);
+        theme::gradientV(g->fill,r.x,r.y,r.w,28,theme::WindowTitleTop,theme::WindowTitleBot);
+        theme::outline(g->fill,r.x,r.y,r.w,r.h,theme::WindowBorder);
+        theme::hline(g->fill,r.x+1,r.y+1,r.w-2,theme::WindowTitleLine);
+        g->label(r.x+10,r.y+7,r.w-(managed?110:80),theme::WindowTitleText,title);
+        if(managed){
+            const auto b=minBox(r);
+            g->fill(b.x+8,b.y+10,10,1,ink);
+        }
+        if(maximized){
+            theme::outline(g->fill,m.x+10,m.y+4,9,9,ink);
+            g->fill(m.x+7,m.y+7,9,9,theme::WindowTitleMid);
+            theme::outline(g->fill,m.x+7,m.y+7,9,9,ink);
+        }else theme::outline(g->fill,m.x+8,m.y+5,10,10,ink);
+        g->line(c.x+8,c.y+5,c.x+17,c.y+14,ink);
+        g->line(c.x+17,c.y+5,c.x+8,c.y+14,ink);
+        return;
+    }
     // Dusk glass-teal title bar gradient & crisp outer border.
     theme::gradientV(g->fill,r.x+1,r.y+1,r.w-2,27,theme::WindowTitleTop,theme::WindowTitleBot);
     theme::hline(g->fill,r.x+1,r.y+1,r.w-2,theme::WindowTitleLine);
     theme::hline(g->fill,r.x,r.y,r.w,theme::WindowBorder);
     theme::vline(g->fill,r.x,r.y,28,theme::WindowBorder);
     theme::vline(g->fill,r.x+r.w-1,r.y,28,theme::WindowBorder);
-    g->fill(r.x,r.y+28,r.w,r.h-28,color);
+    if(!frameOnly)g->fill(r.x,r.y+28,r.w,r.h-28,color);
     theme::vline(g->fill,r.x,r.y+28,r.h-28,theme::WindowBorder);
     theme::vline(g->fill,r.x+r.w-1,r.y+28,r.h-28,theme::WindowBorder);
     theme::hline(g->fill,r.x,r.y+r.h-1,r.w,theme::WindowBorder);
     // Subtle inner light frame for crisp depth.
-    theme::vline(g->fill,r.x+1,r.y+28,r.h-30,theme::WindowBorderHi);
-    theme::hline(g->fill,r.x+1,r.y+r.h-2,r.w-2,0xd3e2ea);
-    g->label(r.x+11,r.y+9,r.w-(w.managed?110:80),theme::WindowTitleText,w.title);
-    if(w.managed){
+    if(!frameOnly)theme::vline(g->fill,r.x+1,r.y+28,r.h-30,theme::WindowBorderHi);
+    if(!frameOnly)theme::hline(g->fill,r.x+1,r.y+r.h-2,r.w-2,0xd3e2ea);
+    g->label(r.x+11,r.y+9,r.w-(managed?110:80),theme::WindowTitleText,title);
+    if(managed){
         Rect b=minBox(r);
         theme::gradientV(g->fill,b.x+1,b.y+1,b.w-2,b.h-2,theme::WindowBtnHi,theme::WindowBtnBg);
         theme::outline(g->fill,b.x,b.y,b.w,b.h,theme::WindowBtnBorder);
@@ -389,10 +450,10 @@ void beginColor(GuiWindow* win,unsigned color) {
     theme::outline(g->fill,m.x,m.y,m.w,m.h,theme::WindowBtnBorder);
     theme::gradientV(g->fill,c.x+1,c.y+1,c.w-2,c.h-2,theme::CloseBtnHi,theme::CloseBtnBg);
     theme::outline(g->fill,c.x,c.y,c.w,c.h,theme::CloseBtnBorder);
-    if (w.placement->maximized){
+    if (maximized){
         g->fill(m.x+10,m.y+5,10,8,0xe6f3f8);
         g->fill(m.x+11,m.y+7,8,5,theme::WindowBtnBg);
-    }else for (int i=3;i<=11;i+=4) g->line(r.x+r.w-i-2,r.y+r.h-3,r.x+r.w-3,r.y+r.h-i-2,theme::BorderDark);
+    }else if(!frameOnly)for (int i=3;i<=11;i+=4) g->line(r.x+r.w-i-2,r.y+r.h-3,r.x+r.w-3,r.y+r.h-i-2,theme::BorderDark);
     g->fill(m.x+7,m.y+7,11,9,0xffffff); g->fill(m.x+8,m.y+9,9,6,theme::WindowBtnBg);
     g->line(c.x+9,c.y+6,c.x+16,c.y+13,0xffffff);
     g->line(c.x+16,c.y+6,c.x+9,c.y+13,0xffffff);
@@ -639,6 +700,30 @@ void os::app::gui_backend_desktop(void (*paint)(),bool fresh) {
     desktopPainter=paint;desktopFresh=fresh;desktopRetained=false;
 }
 void os::app::gui_backend_desktop_launch(bool (*launch)(int,const Pointer*,bool)) {desktopLauncher=launch;}
+void os::app::gui_backend_theme_changed(void (*paint)()){
+    if(!g || !paint)return;
+    // Restyle retained title bars even for minimized or non-document clients.
+    // The source plane may still have its pre-drag origin.
+    for(unsigned n=0;n<windows.count();++n){
+        const auto i=windows.atZ(n);auto& row=*windows.at(i);
+        row.themeChanged=true;
+        if(row.painted && g->target(layer(i)))
+            decorate(row.source,row.frameless?nullptr:row.title,true,
+                row.frame.w==screenW && row.frame.h==barY,0,true);
+    }
+    g->target(SURFACE_SCREEN);
+    if(desktopRetained)gui_backend_desktop_update(paint,{},{});
+    else {
+        g->target(SURFACE_SCREEN);
+        paint();
+    }
+    if(windows.count())taskbar();
+    else {
+        const desktop::Layout l({unsigned(screenW),unsigned(screenH),PIXEL_XRGB8888});
+        desktop::panelBase(l,panelAccent,g->fill,g->label,panelTime);
+    }
+    gui_backend_refresh();
+}
 void os::app::gui_backend_refresh(uint32_t except) {
     for(unsigned n=0;n<windows.count();++n)if(auto* r=windows.at(windows.atZ(n)))if(r->owner!=except)r->refresh=true;
 }
@@ -650,9 +735,13 @@ void os::app::gui_backend_file_changed(){
 bool os::app::gui_backend_file_pending(uint32_t owner){
     const auto* r=windows.at(windows.find(owner));return r && !r->minimized && r->fileChanged;
 }
-bool os::app::gui_backend_take_file_change(uint32_t owner){
-    if(!gui_backend_file_pending(owner))return false;
-    auto* r=windows.at(windows.find(owner));r->fileChanged=false;r->refresh=false;return true;
+bool os::app::gui_backend_theme_pending(uint32_t owner){
+    const auto* r=windows.at(windows.find(owner));return r && !r->minimized && r->themeChanged;
+}
+bool os::app::gui_backend_take_refresh(uint32_t owner){
+    auto* r=windows.at(windows.find(owner));
+    if(!r || r->minimized || (!r->fileChanged && !r->themeChanged))return false;
+    r->themeChanged=false;r->fileChanged=false;r->refresh=false;return true;
 }
 void os::app::gui_backend_desktop_update(void (*paint)(),GdiRect oldItem,GdiRect newItem) {
     if(!desktopRetained || !g->target(SURFACE_BACKGROUND))return;

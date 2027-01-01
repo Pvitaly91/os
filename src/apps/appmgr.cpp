@@ -44,7 +44,7 @@ struct Launcher {
     int w()const{return int(win.width);}int h()const{return int(win.height);}
     unsigned visible()const{int n=(h()-160)/34;return n>0?unsigned(n):1;}
     GdiRect button(unsigned i)const{int a=w()-16;return {8+int(i)*a/5,h()-31,int(i+1)*a/5-int(i)*a/5-4,25};}
-    GdiRect manageButton()const{return {12,h()-34,150,26};}
+    GdiRect manageButton()const{return {12,h()-34,158,26};}
     GdiRect prevButton()const{return {w()-156,h()-34,70,26};}
     GdiRect nextButton()const{return {w()-82,h()-34,70,26};}
     app::launcher::Grid grid()const{return {w()-16,h(),Builtins,count>=Builtins?count-Builtins:0};}
@@ -70,7 +70,10 @@ struct Launcher {
                 Path path;if(!at(i,path))continue;AppDetails item{};item.art=-1;
                 if(i==selected)item=details;else registryDetails(path,item);
                 const auto t=layout.tile(r,c,tileTop);
-                if(i==selected){
+                if(app::theme::aurora()){
+                    app::theme::panel(g.fill,t.x,t.y,t.w,t.h,i==selected?0xf6f8fb:0xebedf2);
+                    if(i==selected)app::theme::rounded(g.fill,t.x+t.w/2-13,t.y+t.h-4,26,2,1,app::theme::SelectedRowBar);
+                }else if(i==selected){
                     app::theme::gradientV(g.fill,t.x,t.y,t.w,t.h,0xd9edf5,app::theme::SelectedRowBg);
                     app::theme::outline(g.fill,t.x,t.y,t.w,t.h,app::theme::SelectedNavBorder);
                     app::theme::hline(g.fill,t.x+1,t.y+1,t.w-2,0xffffff);
@@ -86,20 +89,22 @@ struct Launcher {
             }
         }
         scroll.draw(g,scrollTrack(),layout.totalRows,layout.rows,tileTop);
-        app::theme::gradientV(g.fill,0,h()-42,w(),42,app::theme::PanelBg,app::theme::HeaderBg);
+        if(!app::theme::aurora())app::theme::gradientV(g.fill,0,h()-42,w(),42,app::theme::PanelBg,app::theme::HeaderBg);
         g.fill(0,h()-42,w(),1,app::theme::HeaderLine);
         gui.ui.button(manageButton(),"Manage apps [F2]",true);
         if(layout.totalRows>layout.rows){
             gui.ui.button(prevButton(),"Prev",tileTop>0);
             gui.ui.button(nextButton(),"Next",tileTop+layout.rows<layout.totalRows);
         }
-        if(status)label(170,h()-28,w()-182-(layout.totalRows>layout.rows?150:0),status,0x9a541e);
+        if(status)label(176,h()-28,w()-188-(layout.totalRows>layout.rows?150:0),status,0x9a541e);
     }
     bool paint(){
+        app::theme::select(activeTheme(invoke(Call::ThemeState)));
         if(surfaceAcquire(win.handle,surface)!=Ok)return false;
         const GdiSurface target{reinterpret_cast<uint32_t*>(surface.address),surface.width,surface.height,surface.stride,surface.bytes/4};if(!gdi.surface(&target))return false;
         auto& g=gdi.draw;
-        app::theme::gradientV(g.fill,0,0,w(),h(),0xf2f7fa,0xe3eef4);
+        if(app::theme::aurora())app::theme::gradientV(g.fill,0,0,w(),h(),0xd8dce6,0xcbd2dc);
+        else app::theme::gradientV(g.fill,0,0,w(),h(),0xf2f7fa,0xe3eef4);
         app::theme::hline(g.fill,0,0,w(),app::theme::WindowBorderHi);
         if(!management){tiles();return surfaceSubmit(win.handle,surface,{0,0,w(),h()})==Ok;}
         label(10,9,w()-118,"Manage applications");

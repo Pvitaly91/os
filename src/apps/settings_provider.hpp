@@ -7,6 +7,7 @@
 #include "apps/task_presentation.hpp"
 #include "apps/settings_units.hpp"
 #include "apps/ui_theme.hpp"
+#include <string.h>
 #ifdef OS_USER_DOCUMENT
 #include "apps/document_api.hpp"
 #include "apps/settings_api.hpp"
@@ -20,6 +21,26 @@ void saveNow(Session& session) {
 #else
     (void)session; // supervisor stores on return in the host/legacy path
 #endif
+}
+const char* themeName(unsigned id) {return id?"Aurora":"Dusk";}
+void chooseTheme(const Services& api,Session& session,bool startup,unsigned id) {
+    auto& choice=startup?session.prefs.startupTheme:session.prefs.theme;
+    if(choice==id)return;
+#ifdef OS_USER_DOCUMENT
+    const auto rc=os::user::invoke(os::user::Call::ThemeSelect,id|(startup?os::user::ThemeStartup:0));
+    session.prefsSaveFailed=rc!=os::user::Ok;
+    if(rc!=os::user::Ok && rc!=os::user::Unavailable)return;
+#endif
+    choice=id;
+    if(!startup)theme::select(id);
+    if(startup)api.log(id?"THEME STARTUP AURORA\r\n":"THEME STARTUP DUSK\r\n");
+    else api.log(id?"THEME NOW AURORA\r\n":"THEME NOW DUSK\r\n");
+}
+bool themeKey(const Services& api,Session& session,int key) {
+    if(key!='6' && key!='7')return false;
+    const bool startup=key=='7';
+    chooseTheme(api,session,startup,1-(startup?session.prefs.startupTheme:session.prefs.theme));
+    return true;
 }
 int showTasks(const Services& api,bool mouse) {
     using namespace settings;
@@ -93,6 +114,12 @@ struct SettingsLayout {
     GdiRect category(int i) const {return {nav.x+7,nav.y+12+i*35,nav.w-14,30};}
     GdiRect row(int i) const {return {body.x,listY+i*22,body.w,22};}
     GdiRect control(int n) const {return {body.x,body.y+60+n*42,body.w,30};}
+    GdiRect themeChoice(bool startup,unsigned id) const {
+        const auto r=control(startup?4:3);
+        const int left=18*GUI_FONT_W;
+        const int width=(r.w-left-6)/2;
+        return {r.x+left+int(id)*(width+6),r.y,width,r.h};
+    }
 };
 
 Action graphicalSettings(const Services& api,Session& session) {
@@ -133,6 +160,7 @@ Action graphicalSettings(const Services& api,Session& session) {
     auto draw=[&]() {
         const SettingsLayout l(win,hosted);const auto b=l.body;
         api.gui->begin(&win);
+        if(theme::aurora())theme::panel(g.fill,b.x-9,b.y-10,b.w+17,b.h+17,theme::PanelBg);
         if(hosted){
             const unsigned per=unsigned(l.nav.h>24?(l.nav.h-24)/35:1);
             const unsigned first=active>=per?active-per+1:0;
@@ -141,14 +169,13 @@ Action graphicalSettings(const Services& api,Session& session) {
             for(unsigned i=first;i<catalog.count && i<first+per;++i){
                 const auto r=l.category(int(i-first));
                 if(i==active){
-                    theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
-                    theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                    theme::navigation(g.fill,r.x,r.y,r.w,r.h);
                 }
                 icons::application(g.fill,r.x+5,r.y+4,catalog.rows[i].iconProgram,22);
                 text(r.x+30,r.y+7,r.w-31,catalog.rows[i].name,i==active?theme::SelectedText:theme::TextPrimary);
             }
         }
-        theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
+        if(!theme::aurora())theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
         text(b.x,b.y+14,b.w,pages[section],0x163b50);
         if(section==DisplayPage) {
             char current[32];desktop::describe(session.mode,current);
@@ -216,8 +243,23 @@ Action graphicalSettings(const Services& api,Session& session) {
             button(l.control(0),prefs.accent==0?"Accent color: Mint":prefs.accent==1?"Accent color: Blue":"Accent color: Amber");
             button(l.control(1),playing?"PC speaker: stop test":"PC speaker: test 440 Hz",api.tone!=nullptr);
             button(l.control(2),prefs.startupGraphics?"Startup: Graphical desktop":"Startup: Text desktop");
-            text(b.x,b.y+190,b.w,!api.link?"Ethernet: no adapter":api.link()?"Ethernet: link up":"Ethernet: link down");
-            text(b.x,b.y+218,b.w,session.prefsSaveFailed?"Settings not saved - check system disk.":"Changes saved automatically.",0x455c70);
+            for(int row=0;row<2;++row){
+                const bool startup=row==1;
+                const auto first=l.themeChoice(startup,0);
+                const int ty=first.y+(first.h-GUI_FONT_H)/2;
+                text(b.x,ty,first.x-b.x,startup?"Startup theme [7]":"Current theme [6]",theme::TextPrimary);
+                for(unsigned id=0;id<2;++id){
+                    const auto r=l.themeChoice(startup,id);
+                    const bool chosen=(startup?prefs.startupTheme:prefs.theme)==id;
+                    if(chosen)theme::pillBox(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBg,theme::SelectedNavBorder);
+                    else theme::buttonBox(g.fill,r.x,r.y,r.w,r.h,true);
+                    const int tx=r.x+(r.w-int(strlen(themeName(id)))*GUI_FONT_W)/2;
+                    text(tx,ty,r.x+r.w-tx,themeName(id),chosen?theme::SelectedText:theme::TextPrimary);
+                }
+            }
+            text(b.x,b.y+268,b.w,!api.link?"Ethernet: no adapter":api.link()?"Ethernet: link up":"Ethernet: link down");
+            text(b.x,b.y+291,b.w,session.prefsSaveFailed?"Settings not saved - check system disk.":"Startup theme is saved automatically.",
+                 session.prefsSaveFailed?theme::PillErrText:theme::TextMuted);
         } else if(api.tasks) {
             auto& m=taskMonitor;m.refresh(*api.tasks);
             const TaskColumns c(b);m.keepVisible(c.per);
@@ -283,6 +325,7 @@ Action graphicalSettings(const Services& api,Session& session) {
         if(section==MousePage && key=='2'){speed();draw();continue;}
         if(section==OtherPage && key=='3'){speaker();draw();continue;}
         if(section==OtherPage && key=='5'){startup();draw();continue;}
+        if(section==OtherPage && themeKey(api,session,key)){draw();continue;}
         if(section==DisplayPage && key=='4' && d.count){mode((prefs.videoMode+1)%d.count);selected=prefs.videoMode;filter=All;rebuild();draw();continue;}
         const SettingsLayout l(win,hosted);const auto b=l.body;
         const bool click=key==K_POINTER && (p.pressed&1);
@@ -326,7 +369,18 @@ Action graphicalSettings(const Services& api,Session& session) {
         else if(section==KeyboardPage && (key==K_F5 || (click && l.control(2).contains(p.x,p.y))))draw();
         else if(section==SystemPage && (key==K_ENTER || (click && l.control(4).contains(p.x,p.y)))){if(hosted){if(switchTo("Tasks"))return returnFromApp(session);}else settings::SettingsOpen("Tasks");draw();}
         else if(section==SystemPage && key==K_F5)draw();
-        else if(section==OtherPage && click){if(l.control(0).contains(p.x,p.y))accent();else if(l.control(1).contains(p.x,p.y))speaker();else if(l.control(2).contains(p.x,p.y))startup();else continue;draw();}
+        else if(section==OtherPage && click){
+            if(l.control(0).contains(p.x,p.y))accent();
+            else if(l.control(1).contains(p.x,p.y))speaker();
+            else if(l.control(2).contains(p.x,p.y))startup();
+            else {
+                const bool boot=l.control(4).contains(p.x,p.y);
+                if(l.themeChoice(boot,0).contains(p.x,p.y))chooseTheme(api,session,boot,0);
+                else if(l.themeChoice(boot,1).contains(p.x,p.y))chooseTheme(api,session,boot,1);
+                else continue;
+            }
+            draw();
+        }
         else if(section==TaskPage && api.tasks){
             auto& m=taskMonitor;const TaskColumns c(b);
             if(click && p.x>=b.x && p.x<b.x+b.w) {
@@ -388,9 +442,12 @@ static os::app::Action providerMain(const os::app::Services* api,os::app::Sessio
             screen(4,4,50,0x1f,"1  Accent color");screen(55,4,20,0x1e,prefs.accent==0?"Mint":prefs.accent==1?"Blue":"Amber");
             screen(4,6,50,0x1f,"3  PC speaker test");screen(55,6,20,0x1e,playing?"On":"Off");
             screen(4,8,50,0x1f,"5  Startup mode");screen(55,8,20,0x1e,prefs.startupGraphics?"Graphics":"Text");
-            screen(4,10,70,0x1f,!api->link?"Ethernet: no adapter":api->link()?"Ethernet: link up":"Ethernet: link down");
+            screen(4,10,50,0x1f,"6  Current theme");screen(55,10,20,0x1e,themeName(prefs.theme));
+            screen(4,12,50,0x1f,"7  Startup theme");screen(55,12,20,0x1e,themeName(prefs.startupTheme));
+            screen(4,14,70,0x1f,!api->link?"Ethernet: no adapter":api->link()?"Ethernet: link up":"Ethernet: link down");
         }
-        screen(0,22,80,0x17,session.prefsSaveFailed?"Settings not saved - check system disk.":"Changes saved automatically.");
+        screen(0,22,80,0x17,session.prefsSaveFailed?"Settings not saved - check system disk.":
+               PROVIDER_PAGE==OtherPage?"Current theme applies to this session only.":"Changes saved automatically.");
         screen(0,24,80,0x30,"  Esc Close   F5 Refresh   F10 Power off");
         Pointer p{};const auto key=api->conio->event(session.mode.width?&p:nullptr);
         if(key==K_ESC)return returnFromApp(session);if(key==K_F10)return Action::Shutdown;
@@ -399,6 +456,7 @@ static os::app::Action providerMain(const os::app::Services* api,os::app::Sessio
         }else if(PROVIDER_PAGE==MousePage && api->mouse && (key==K_ENTER||key=='2')){
             prefs.pointerSpeed=3-prefs.pointerSpeed;saveNow(session);
         }else if(PROVIDER_PAGE==OtherPage){
+            if(themeKey(*api,session,key))continue;
             if(key=='1'){prefs.accent=(prefs.accent+1)%3;saveNow(session);api->log("ACCENT CHANGED\r\n");}
             if(key=='3'&&api->tone){playing=!playing;api->tone(playing?440:0);}
             if(key=='5'){prefs.startupGraphics=1-prefs.startupGraphics;saveNow(session);api->log(prefs.startupGraphics?"STARTUP GRAPHICS\r\n":"STARTUP TEXT\r\n");}

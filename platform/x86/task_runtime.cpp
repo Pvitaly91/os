@@ -607,6 +607,11 @@ void wakeReady(uint32_t now) {
         }
         const bool filesRefresh=t->program==module::Id::Manager && !c.launchChild && !modalWaiting(t->id) &&
             gui_backend_file_pending(t->id);
+        // A successfully opened child can keep the owner blocked until focus
+        // returns. Let it repaint behind Settings without changing focus.
+        const bool themeRefresh=(t->state==TaskState::WaitingWindow || t->state==TaskState::WaitingInput) &&
+            (!c.launchChild || c.launchStatus==user::Ok) && !c.hostChild && !modalWaiting(t->id) &&
+            gui_backend_theme_pending(c.hostOwner?c.hostOwner:t->id);
         const bool pnpRefresh=c.pnpSeen&&c.pnpSeen!=pnpStatus().revision;
         if (((t->state==TaskState::Sleeping || t->state==TaskState::WaitingDisk) && (c.storageWork?c.storageWork->done!=0:(state->stopping || task::due(now,c.deadline)))) ||
             (t->state==TaskState::WaitingIpc && (state->stopping || ipcPending(t->id) ||
@@ -614,8 +619,8 @@ void wakeReady(uint32_t now) {
             (t->state==TaskState::WaitingFiles && (state->stopping || fileChangesSince(c.watchSince,c.watchMask) || (!c.ipcForever && task::due(now,c.deadline)))) ||
             (t->state==TaskState::WaitingApp && (state->stopping || applicationCompleted(t->id,c.waitPid) ||
                 (!c.ipcForever && task::due(now,c.deadline)))) ||
-            (t->state==TaskState::WaitingWindow && !c.hostChild && !modalWaiting(t->id) && !state->opening && state->services->gui && (c.wakeAfterLaunch || state->services->gui->focused(c.hostOwner?c.hostOwner:t->id) || filesRefresh || pnpRefresh || (c.monitoring && task::due(now,c.refreshDeadline)))) ||
-            (t->state==TaskState::WaitingInput && (filesRefresh || pnpRefresh || (c.monitoring && task::due(now,c.refreshDeadline)) || (c.ready && c.ready()))))
+            (t->state==TaskState::WaitingWindow && !c.hostChild && !modalWaiting(t->id) && !state->opening && state->services->gui && (c.wakeAfterLaunch || state->services->gui->focused(c.hostOwner?c.hostOwner:t->id) || filesRefresh || themeRefresh || pnpRefresh || (c.monitoring && task::due(now,c.refreshDeadline)))) ||
+            (t->state==TaskState::WaitingInput && (filesRefresh || themeRefresh || pnpRefresh || (c.monitoring && task::due(now,c.refreshDeadline)) || (c.ready && c.ready()))))
             if (!state->table.wake(i)) panic();
     }
 }

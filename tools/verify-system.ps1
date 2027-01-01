@@ -176,7 +176,7 @@ try {
                 MOUSE='\AVersion=1\r?\nMouseSpeed=[12]\r?\n\z';
                 KEYBOARD='\AVersion=1\r?\nLayout=US\r?\n\z';
                 SYSINFO='\AVersion=1\r?\nMemoryUnit=MiB\r?\n\z';
-                OTHER='\AVersion=1\r?\nAccent=[0-2]\r?\nStartGraphics=[01]\r?\n\z';
+                OTHER='\AVersion=1\r?\nAccent=[0-2]\r?\nStartGraphics=[01]\r?\n(?:StartupTheme=[01]\r?\n)?\z';
                 TASKMGR='\AVersion=1\r?\nRefreshMs=\d+\r?\n\z'
             }
             foreach($name in 'DISPLAY','MOUSE','KEYBOARD','SYSINFO','OTHER','TASKMGR'){
@@ -224,7 +224,7 @@ try {
             "SETTINGS CATALOG "+($cfgText.Trim() -replace '\r?\n',' ')
             "SETTINGS CONFIG Version=1 Accent=$($values.Accent) MouseSpeed=$($values.MouseSpeed) StartGraphics=$($values.StartGraphics) Width=$($values.Width) Height=$($values.Height) Format=$($values.Format) "+(($cfgText -replace '\AVersion=2\r?\n','').Trim() -replace '\r?\n',' ')
         } else {
-            if ($cfgText -cnotmatch '\AVersion=1\r?\nAccent=[0-2]\r?\nMouseSpeed=[12]\r?\nStartGraphics=[01]\r?\nWidth=\d+\r?\nHeight=\d+\r?\nFormat=[0-2]\r?\n(?:\z|\r?\n?\[Section\.)') { throw 'Invalid settings configuration' }
+            if ($cfgText -cnotmatch '\AVersion=1\r?\nAccent=[0-2]\r?\nMouseSpeed=[12]\r?\nStartGraphics=[01]\r?\nWidth=\d+\r?\nHeight=\d+\r?\nFormat=[0-2]\r?\n(?:StartupTheme=[01]\r?\n)?(?:\z|\r?\n?\[Section\.)') { throw 'Invalid settings configuration' }
             "SETTINGS CONFIG "+($cfgText.Trim() -replace '\r?\n',' ')
         }
     }

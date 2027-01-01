@@ -120,6 +120,7 @@ Action providerMain(const Services* api,Session& session){
         if(gui){
             const auto& g=*api->gdi;const auto b=body();const unsigned accent=desktop::color(session.prefs.accent);
             api->gui->begin(&win);
+            if(theme::aurora())theme::panel(g.fill,b.x-9,b.y-10,b.w+17,b.h+17,theme::PanelBg);
             if(hosted){
                 auto n=nav();g.paint(n,theme::SidebarBg);
                 theme::vline(g.fill,n.x+n.w-1,n.y,n.h,theme::SidebarEdge);
@@ -127,14 +128,13 @@ Action providerMain(const Services* api,Session& session){
                 for(unsigned i=first;i<sections.count&&i<first+slots;++i){
                     GdiRect r{n.x+6,n.y+10+int(i-first)*35,n.w-13,30};
                     if(i==active){
-                        theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
-                        theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                        theme::navigation(g.fill,r.x,r.y,r.w,r.h);
                     }
                     icons::application(g.fill,r.x+5,r.y+4,sections.rows[i].iconProgram,22);
                     g.caption(r.x+30,r.y+7,r.w-31,i==active?theme::SelectedText:theme::TextPrimary,sections.rows[i].name);
                 }
             }
-            theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
+            if(!theme::aurora())theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
             g.caption(b.x,b.y+12,b.w,0x20364a,"Default applications by file type");
             for(unsigned i=0;i<view::CategoryCount;++i){
                 auto t=tab(b,i);char label[24];char* p=label;

@@ -1,76 +1,87 @@
 #pragma once
 
-// Unified visual theme matching the dusk glass-teal desktop design.
-// Header-only, freestanding C++17, zero allocations and no ABI impact.
+// Each image refreshes its selection at paint boundaries. Widgets need no
+// system calls or palette allocations.
 namespace os::app::theme {
+inline bool lightTheme=false;
+// One relative call per lookup avoids a relocation per widget in IA-32 images.
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+inline bool aurora(){return lightTheme;}
+inline void select(unsigned id){lightTheme=id==1;}
+struct Tone {
+    unsigned dusk,light;
+    operator unsigned() const {return aurora()?light:dusk;}
+};
 // Window frame & title bar
-constexpr unsigned WindowBorder      = 0x2a5368;
-constexpr unsigned WindowBorderHi    = 0x7ba4b8;
-constexpr unsigned WindowTitleTop    = 0x254b60;
-constexpr unsigned WindowTitleMid    = 0x35647b;
-constexpr unsigned WindowTitleBot    = 0x457890;
-constexpr unsigned WindowTitleLine   = 0x5c8ea5;
-constexpr unsigned WindowTitleText   = 0xf4fafd;
+constexpr Tone WindowBorder{0x2a5368,0xb2b6c0};
+constexpr Tone WindowBorderHi{0x7ba4b8,0xf4f6fa};
+constexpr Tone WindowTitleTop{0x254b60,0xdbe0ea};
+constexpr Tone WindowTitleMid{0x35647b,0xd8dce6};
+constexpr Tone WindowTitleBot{0x457890,0xd6dae4};
+constexpr Tone WindowTitleLine{0x5c8ea5,0xeef1f6};
+constexpr Tone WindowTitleText{0xf4fafd,0x171c26};
 constexpr unsigned WindowBtnBg       = 0x4c798e;
 constexpr unsigned WindowBtnHi       = 0x80aabf;
 constexpr unsigned WindowBtnBorder   = 0x214152;
 constexpr unsigned CloseBtnBg        = 0xc35850;
 constexpr unsigned CloseBtnHi        = 0xe0837b;
 constexpr unsigned CloseBtnBorder    = 0x7a2d28;
-constexpr unsigned WindowBody        = 0xeef4f7;
+constexpr Tone WindowBody{0xeef4f7,0xd6dae4};
 
 // Surfaces & separators
-constexpr unsigned SidebarBg         = 0xdbe7ee;
-constexpr unsigned SidebarEdge       = 0x9ab5c4;
-constexpr unsigned PanelBg           = 0xe7f0f5;
-constexpr unsigned HeaderBg          = 0xd5e4ec;
-constexpr unsigned HeaderLine        = 0x9eb8c7;
-constexpr unsigned ListBg            = 0xf6fafc;
-constexpr unsigned RowEven           = 0xf4f8fb;
-constexpr unsigned RowOdd            = 0xe9f1f6;
+constexpr Tone SidebarBg{0xdbe7ee,0xd6dae4};
+constexpr Tone SidebarEdge{0x9ab5c4,0xd6dae4};
+constexpr Tone PanelBg{0xe7f0f5,0xebedf2};
+constexpr Tone HeaderBg{0xd5e4ec,0xe2e5ea};
+constexpr Tone HeaderLine{0x9eb8c7,0xc9cdd5};
+constexpr Tone ListBg{0xf6fafc,0xf2f3f7};
+constexpr Tone RowEven{0xf4f8fb,0xf2f3f7};
+constexpr Tone RowOdd{0xe9f1f6,0xf0f1f5};
 constexpr unsigned InputBg           = 0xffffff;
-constexpr unsigned BorderSoft        = 0x98b3c2;
-constexpr unsigned BorderDark        = 0x67879a;
+constexpr Tone BorderSoft{0x98b3c2,0xc9cdd5};
+constexpr Tone BorderDark{0x67879a,0x9fa7b3};
 
 // Selection & text
-constexpr unsigned SelectedNavBg     = 0x4d93af;
-constexpr unsigned SelectedNavHi     = 0x69afc8;
-constexpr unsigned SelectedNavBorder = 0x31708a;
-constexpr unsigned SelectedRowBg     = 0xc5e1ec;
-constexpr unsigned SelectedRowBar    = 0x3681a0;
+constexpr Tone SelectedNavBg{0x4d93af,0x248682};
+constexpr Tone SelectedNavHi{0x69afc8,0x329f99};
+constexpr Tone SelectedNavBorder{0x31708a,0x278c89};
+constexpr Tone SelectedRowBg{0xc5e1ec,0xd9dee6};
+constexpr Tone SelectedRowBar{0x3681a0,0x29958e};
 constexpr unsigned SelectedText      = 0xffffff;
-constexpr unsigned TextPrimary       = 0x1c3140;
-constexpr unsigned TextMuted         = 0x4e6b7d;
-constexpr unsigned TextDisabled      = 0x8298a6;
+constexpr Tone TextPrimary{0x1c3140,0x191e27};
+constexpr Tone TextMuted{0x4e6b7d,0x424c5a};
+constexpr Tone TextDisabled{0x8298a6,0x7e8791};
 
 // Buttons
-constexpr unsigned BtnTop            = 0xf6fafd;
-constexpr unsigned BtnBg             = 0xe2edf3;
-constexpr unsigned BtnBot            = 0xcfdde6;
-constexpr unsigned BtnBorder         = 0x7d9cae;
-constexpr unsigned BtnDisabledBg     = 0xecf2f6;
-constexpr unsigned BtnDisabledBorder = 0xb4c7d2;
-constexpr unsigned BtnActiveBg       = 0xd1e5ee;
+constexpr Tone BtnTop{0xf6fafd,0xfafafc};
+constexpr Tone BtnBg{0xe2edf3,0xf8f9fb};
+constexpr Tone BtnBot{0xcfdde6,0xeef0f5};
+constexpr Tone BtnBorder{0x7d9cae,0xc7cbd3};
+constexpr Tone BtnDisabledBg{0xecf2f6,0xe7e9ed};
+constexpr Tone BtnDisabledBorder{0xb4c7d2,0xd5d8df};
+constexpr Tone BtnActiveBg{0xd1e5ee,0xe0f2f0};
 
 // Status pills
-constexpr unsigned PillOkBg          = 0xcdebd3;
-constexpr unsigned PillOkBorder      = 0x8ec399;
-constexpr unsigned PillOkText        = 0x1d6631;
+constexpr Tone PillOkBg{0xcdebd3,0xc5ede1};
+constexpr Tone PillOkBorder{0x8ec399,0xc5ede1};
+constexpr Tone PillOkText{0x1d6631,0x164840};
 constexpr unsigned PillErrBg         = 0xf2d4d2;
 constexpr unsigned PillErrBorder     = 0xd29a96;
 constexpr unsigned PillErrText       = 0x8b2b27;
 constexpr unsigned PillWarnBg        = 0xf5e9cb;
 constexpr unsigned PillWarnBorder    = 0xd4be85;
 constexpr unsigned PillWarnText      = 0x7a5718;
-constexpr unsigned PillNeutralBg     = 0xdfe9ef;
-constexpr unsigned PillNeutralBorder = 0xaebfc9;
-constexpr unsigned PillNeutralText   = 0x4a6270;
+constexpr Tone PillNeutralBg{0xdfe9ef,0xdbe0e7};
+constexpr Tone PillNeutralBorder{0xaebfc9,0xdbe0e7};
+constexpr Tone PillNeutralText{0x4a6270,0x353e4a};
 
 // Capacity / progress bars
-constexpr unsigned BarTrack          = 0xd4e2ea;
-constexpr unsigned BarBorder         = 0x88a4b5;
-constexpr unsigned BarFill           = 0x4b99b5;
-constexpr unsigned BarFillHi         = 0x77b9d0;
+constexpr Tone BarTrack{0xd4e2ea,0xd7dbe0};
+constexpr Tone BarBorder{0x88a4b5,0xd7dbe0};
+constexpr Tone BarFill{0x4b99b5,0x648680};
+constexpr Tone BarFillHi{0x77b9d0,0x648680};
 
 // Taskbar & tray
 constexpr unsigned TaskbarHighlight  = 0x528098;
@@ -123,9 +134,46 @@ inline void gradientV(Fill fill,int x,int y,int w,int h,unsigned top,unsigned bo
         fill(x,y+j,w,1,rgb);
     }
 }
+// Paint just the corner scanlines and a single rectangle for the center.
+template<class Fill>
+inline void rounded(Fill fill,int x,int y,int w,int h,int radius,unsigned c) {
+    if(w<=0 || h<=0)return;
+    int r=radius;
+    if(r>w/2)r=w/2;
+    if(r>h/2)r=h/2;
+    if(r<=0){fill(x,y,w,h,c);return;}
+    int inset=r;
+    for(int i=0;i<r;++i){
+        const int dy=r-i-1;
+        while(inset>0 && (r-inset+1)*(r-inset+1)+dy*dy<=r*r)--inset;
+        if(w>2*inset){
+            fill(x+inset,y+i,w-2*inset,1,c);
+            fill(x+inset,y+h-1-i,w-2*inset,1,c);
+        }
+    }
+    if(h>2*r)fill(x,y+r,w,h-2*r,c);
+}
+template<class Fill>
+inline void panel(Fill fill,int x,int y,int w,int h,unsigned color) {
+    rounded(fill,x,y+1,w,h,7,BorderSoft);
+    rounded(fill,x,y,w,h-1,7,color);
+}
+template<class Fill>
+inline void navigation(Fill fill,int x,int y,int w,int h){
+    if(aurora())rounded(fill,x,y,w,h,6,SelectedNavBg);
+    else{
+        gradientV(fill,x,y,w,h,SelectedNavHi,SelectedNavBg);
+        outline(fill,x,y,w,h,SelectedNavBorder);
+    }
+}
 template<class Fill>
 inline void buttonBox(Fill fill,int x,int y,int w,int h,bool enabled,bool active=false) {
     if(w<4||h<4)return;
+    if(aurora()){
+        rounded(fill,x,y,w,h,5,!enabled?BtnDisabledBorder:active?SelectedNavBorder:BtnBorder);
+        rounded(fill,x+1,y+1,w-2,h-2,4,!enabled?BtnDisabledBg:active?BtnActiveBg:BtnBg);
+        return;
+    }
     if(!enabled){
         fill(x+1,y+1,w-2,h-2,BtnDisabledBg);
         outline(fill,x,y,w,h,BtnDisabledBorder);
@@ -145,6 +193,11 @@ inline void buttonBox(Fill fill,int x,int y,int w,int h,bool enabled,bool active
 template<class Fill>
 inline void pillBox(Fill fill,int x,int y,int w,int h,unsigned bg,unsigned border) {
     if(w<6||h<6)return;
+    if(aurora()){
+        rounded(fill,x,y,w,h,4,border);
+        rounded(fill,x+1,y+1,w-2,h-2,3,bg);
+        return;
+    }
     fill(x+1,y,w-2,h,border);
     fill(x,y+1,w,h-2,border);
     fill(x+1,y+1,w-2,h-2,bg);

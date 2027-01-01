@@ -265,7 +265,7 @@ int readInput(Pointer* pointer) {
     for(;;) {
         updateClock(true);
         if(current->mode.width && services && services->tasks &&
-           gui_backend_take_file_change(services->tasks->windowOwner?services->tasks->windowOwner():services->tasks->current()))return K_WINDOW_REFRESH;
+           gui_backend_take_refresh(services->tasks->windowOwner?services->tasks->windowOwner():services->tasks->current()))return K_WINDOW_REFRESH;
         if(desktopDirty){desktopDirty=false;return K_F5;}
         if(int key=mergedInput(pointer))return key;
         if(monitorRefresh(true))return K_TASK_REFRESH;
@@ -292,7 +292,7 @@ int nextEvent(Pointer* pointer) {
         const bool managed=pid && gui && gui->owns(pid);
         if(managed) {
             if(monitorRefresh(true))return K_TASK_REFRESH;
-            if(gui_backend_take_file_change(pid))return K_WINDOW_REFRESH;
+            if(gui_backend_take_refresh(pid))return K_WINDOW_REFRESH;
             if(!gui->focused(pid)){services->tasks->waitWindow();continue;}
             if(machine->tasks->pendingInput)if(int queued=machine->tasks->pendingInput(pointer)){d.cursor(-1,-1);return queued;}
             Pointer pending{}; int event=gui->pending(pid,&pending);
@@ -604,6 +604,18 @@ int os::pollWindowInput(uint32_t pid,Pointer& p) {
     return gui->route(pid,k,&p)?k:-1;
 }
 
+unsigned os::themeState(){
+    return current ? current->prefs.theme | (current->prefs.startupTheme<<1) : 0;
+}
+void os::refreshTheme(){
+    if(!current)return;
+    theme::select(current->prefs.theme);
+    if(!current->mode.width || !services || !services->gui)return;
+    windowCursor(false);
+    gui_backend_theme_changed(paintDesktopFallback);
+    devices.display.present();
+    windowCursor(true);
+}
 bool os::preferencesSaveFailed(){return configurationFailed;}
 unsigned os::taskRefreshTicks(){return refreshMs/10;}
 static char loadedCatalog[os::app::config::CatalogCapacity];
@@ -709,7 +721,7 @@ bool os::persistPreferences(const app::Preferences& p,bool retry) {
         unsigned changedParts=0;
         if(p.videoMode!=attemptedPrefs.videoMode)changedParts|=1u<<DisplayPart;
         if(p.pointerSpeed!=attemptedPrefs.pointerSpeed)changedParts|=1u<<MousePart;
-        if(p.accent!=attemptedPrefs.accent || p.startupGraphics!=attemptedPrefs.startupGraphics)changedParts|=1u<<OtherPart;
+        if(p.accent!=attemptedPrefs.accent || p.startupGraphics!=attemptedPrefs.startupGraphics || p.startupTheme!=attemptedPrefs.startupTheme)changedParts|=1u<<OtherPart;
         const unsigned mask=changedParts|(retry?pendingConfig:0);attemptedPrefs=p;
         for(unsigned i=0;i<PartCount;++i)if(mask&(1u<<i)){
             char data[128];const auto bytes=encodePart(Part(i),p,devices.display,data);
@@ -800,6 +812,8 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
             machine->log(fallback?"SETTINGS LOAD MODE FALLBACK\r\n":"SETTINGS LOAD OK\r\n");
         }
         else if(status!=Error::notFound)machine->log("SETTINGS LOAD DEFAULTS\r\n");
+        theme::select(session.prefs.theme);
+        machine->log(session.prefs.theme?"THEME BOOT AURORA\r\n":"THEME BOOT DUSK\r\n");
         attemptedPrefs=session.prefs;configurationFailed=false;
     }
         {

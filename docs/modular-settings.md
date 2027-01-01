@@ -29,10 +29,46 @@ C:\OS\Configs\
 
 Display controls the preferred video mode; Mouse controls pointer speed;
 Keyboard displays the current layout and interrupt statistics; System info
-shows memory and system statistics; Other controls accent and startup mode
+shows memory and system statistics; Other controls accent, theme and startup mode
 and provides device diagnostics; Task manager owns the live task list and
 termination controls. The text desktop uses the same catalogue and providers
 with text interfaces instead of windows.
+
+## Desktop themes
+
+Open **Settings → Other** and click a theme name. The number keys also
+work in text mode.
+
+| Control | Key | Effect |
+| --- | --- | --- |
+| Current theme | 6 | Switch between Dusk and Aurora in this session, including open windows. |
+| Startup theme | 7 | Save a theme for the next boot while keeping the current appearance. |
+| Startup mode | 5 | Choose Graphical desktop for a graphical boot, or Text desktop for the console. |
+
+The original Dusk theme is the default. Aurora draws a twilight lake,
+light window surfaces, teal highlights and a dark taskbar. The screenshot
+below shows Aurora running with Dusk saved for the next boot.
+
+![Independent theme choices in Settings](images/aurora-other.png)
+
+![Aurora desktop with Settings, Files and the launcher](images/aurora-desktop.png)
+
+Only the startup theme is persisted. The optional `StartupTheme` entry
+in `C:\OS\Configs\other.cfg` accepts `0` for Dusk or `1` for Aurora.
+Older Version=1 files without this key load Dusk. The graphical appearance
+is independent of the startup mode.
+
+To repeat the three-boot QEMU check in a PowerShell session with a
+prepared build, run the following from the repository root.
+
+```powershell
+$env:OS_QEMU_STOCK_GROUP = 'themes'
+try {
+    .\tools\vm.ps1 -NoBuild -Test -BuildRoot .\build\formats -Ahci -Cores 4 -RamMiB 64
+} finally {
+    Remove-Item Env:OS_QEMU_STOCK_GROUP
+}
+```
 
 ## Catalogue
 
@@ -86,11 +122,11 @@ previous surface is retained across the process transition; the active
 provider has its own shared-memory lease. No additional taskbar slot is used.
 
 The preference broker accepts writes only to the provider's own fields:
-Display -> video mode, Mouse -> pointer speed, Other -> accent/startup.
+Display -> video mode, Mouse -> pointer speed, Other -> accent, theme and startup.
 Saving preferences writes only the changed provider file; it does not rewrite
 the section catalogue or other configs. `display.cfg` stores Width, Height,
-Format; `mouse.cfg` stores MouseSpeed; `other.cfg` stores Accent and
-StartGraphics. `keyboard.cfg` specifies Layout=US (only supported layout for
+Format; `mouse.cfg` stores MouseSpeed; `other.cfg` stores Accent,
+StartGraphics and StartupTheme. `keyboard.cfg` specifies Layout=US (only supported layout for
 now); `sysinfo.cfg` specifies MemoryUnit=MiB (fixed for now); `taskmgr.cfg`
 specifies the validated RefreshMs interval (250–5000 ms, multiples of 10).
 All six files are loaded once during boot. The earlier Version=1 combined

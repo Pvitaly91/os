@@ -65,17 +65,7 @@ inline void refreshLabels(const Display& d,const Layout& l,unsigned accent,const
         regions[count++]={b.x,y,b.w,20};
     }
     if(!count)return;
-    auto clip=[&](int x,int y,int w,int h,unsigned rgb){
-        if(w<=0||h<=0)return;
-        for(unsigned i=0;i<count;++i){
-            const auto r=regions[i];
-            const int left=x>r.x?x:r.x,top=y>r.y?y:r.y;
-            const int right=x+w<r.x+r.w?x+w:r.x+r.w,bottom=y+h<r.y+r.h?y+h:r.y+r.h;
-            if(right>left&&bottom>top)d.fill(left,top,right-left,bottom-top,rgb);
-        }
-    };
-    struct ClippedPainter {decltype(clip)& fill;};
-    wallpaper(ClippedPainter{clip},l);
+    wallpaper(d,l,regions,count);
     itemLabels(d,l,accent,list);
 }
 inline void scene(const Display& d,const Layout& l,unsigned accent,const Items& list){

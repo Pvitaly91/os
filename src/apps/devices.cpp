@@ -211,6 +211,7 @@ Action providerMain(const Services* api,Session& session){
         if(gui){
             const auto& g=*api->gdi;const auto b=body();
             api->gui->begin(&win);
+            if(theme::aurora())theme::panel(g.fill,b.x-9,b.y-10,b.w+17,b.h+17,theme::PanelBg);
             if(hosted){
                 auto n=nav();g.paint(n,theme::SidebarBg);
                 theme::vline(g.fill,n.x+n.w-1,n.y,n.h,theme::SidebarEdge);
@@ -218,14 +219,13 @@ Action providerMain(const Services* api,Session& session){
                 for(unsigned i=first;i<sections.count&&i<first+slots;++i){
                     GdiRect r{n.x+6,n.y+10+int(i-first)*35,n.w-13,30};
                     if(i==active){
-                        theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
-                        theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                        theme::navigation(g.fill,r.x,r.y,r.w,r.h);
                     }
                     icons::application(g.fill,r.x+5,r.y+4,sections.rows[i].iconProgram,22);
                     g.caption(r.x+30,r.y+7,r.w-31,i==active?theme::SelectedText:theme::TextPrimary,sections.rows[i].name);
                 }
             }
-            theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
+            if(!theme::aurora())theme::hline(g.fill,b.x,b.y,b.w,theme::HeaderLine);
             g.caption(b.x,b.y+10,b.w-120,theme::TextPrimary,detail&&valid?selectedName:title);
             api->gui->button(viewButton(b),drivers?"Devices [F2]":"Drivers [F2]",true);
             if(detail&&valid){
@@ -245,6 +245,7 @@ Action providerMain(const Services* api,Session& session){
                     if((drivers?user::driverRead(i,r):user::deviceRead(i,d))!=user::Ok)continue;
                     auto rowRect=row(b,i-top);
                     g.paint(rowRect,i==cursor?theme::SelectedRowBg:i%2?theme::RowOdd:theme::RowEven);
+                    if(theme::aurora())g.fill(rowRect.x,rowRect.y+rowRect.h-1,rowRect.w,1,0xdcdfe5);
                     if(i==cursor)g.fill(rowRect.x,rowRect.y,3,rowRect.h,theme::SelectedRowBar);
                     g.caption(rowRect.x+6,rowRect.y+4,a-10,theme::TextPrimary,drivers?module::filename(module::Id(r.id)):name(d));
                     g.caption(rowRect.x+a,rowRect.y+4,c-a,theme::TextPrimary,drivers?driverState(r.state):busName(d.bus));
@@ -257,7 +258,8 @@ Action providerMain(const Services* api,Session& session){
                         const unsigned pBg=isOk?theme::PillOkBg:isErr?theme::PillErrBg:isWarn?theme::PillWarnBg:theme::PillNeutralBg;
                         const unsigned pBd=isOk?theme::PillOkBorder:isErr?theme::PillErrBorder:isWarn?theme::PillWarnBorder:theme::PillNeutralBorder;
                         const unsigned pTx=isOk?theme::PillOkText:isErr?theme::PillErrText:isWarn?theme::PillWarnText:theme::PillNeutralText;
-                        const int pillW=pw<90?pw:90;
+                        const int ideal=theme::aurora()?int(strlen(statusLabel))*GUI_FONT_W+10:90;
+                        const int pillW=pw<ideal?pw:ideal;
                         theme::pillBox(g.fill,rowRect.x+c,rowRect.y+3,pillW,rowRect.h-6,pBg,pBd);
                         g.caption(rowRect.x+c+5,rowRect.y+4,pillW-8,pTx,statusLabel);
                     }else{

@@ -42,7 +42,9 @@ inline bool decodePart(Part part,const char* data,unsigned n,const Display& d,Pr
     case InfoPart:if(!literal(data,n,at,"MemoryUnit=MiB")||!newline(data,n,at))return false;break;
     case OtherPart:
         if(!number(data,n,at,"Accent=",v)||v>2 || !number(data,n,at,"StartGraphics=",f)||f>1)return false;
-        out.accent=v;out.startupGraphics=f;break;
+        // Existing Version=1 disks have no theme line and use Dusk.
+        if(at<n && (!number(data,n,at,"StartupTheme=",w) || w>1))return false;
+        out.accent=v;out.startupGraphics=f;out.theme=out.startupTheme=w;break;
     case TasksPart:if(!number(data,n,at,"RefreshMs=",v)||v<250||v>5000||v%10)return false;interval=v;break;
     default:return false;
     }
@@ -55,7 +57,7 @@ inline unsigned encodePart(Part part,const Preferences& p,const Display& d,char 
     switch(part){
     case DisplayPart:{const auto m=d.modes && p.videoMode<d.count?d.modes[p.videoMode]:VideoMode{};num("Width=",m.width);num("Height=",m.height);num("Format=",m.format);break;}
     case MousePart:num("MouseSpeed=",p.pointerSpeed);break;
-    case OtherPart:num("Accent=",p.accent);num("StartGraphics=",p.startupGraphics);break;
+    case OtherPart:num("Accent=",p.accent);num("StartGraphics=",p.startupGraphics);num("StartupTheme=",p.startupTheme);break;
     default:return 0;
     }
     return unsigned(at-out);

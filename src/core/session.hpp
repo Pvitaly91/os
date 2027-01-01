@@ -66,6 +66,8 @@ void windowCursor(bool show);
 void desktopSelection(unsigned cursor);
 bool persistPreferences(const app::Preferences&,bool retry=false);
 bool preferencesSaveFailed();
+unsigned themeState();
+void refreshTheme();
 const char* settingsCatalog();
 const user::AssociationSnapshot& associationSnapshot();
 bool resolveAssociation(const char* name,Path& target);

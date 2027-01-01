@@ -17,7 +17,10 @@ struct Browser {
     Path selected;  // Original UTF-8 path for restoring selection and opening Editor.
     Path clipboard; // A file path, not its contents. Session-local, no disk writes on F5.
 };
-struct Preferences { unsigned accent, pointerSpeed, videoMode, startupGraphics; };
+struct Preferences {
+    unsigned accent, pointerSpeed, videoMode, startupGraphics;
+    unsigned theme, startupTheme; // Only startupTheme is persisted.
+};
 struct Session {
     Browser browser;
     Preferences prefs;
@@ -67,9 +70,11 @@ void gui_backend_desktop(void (*paint)(),bool fresh);
 void gui_backend_desktop_launch(bool (*launch)(int,const Pointer*,bool));
 void gui_backend_desktop_update(void (*paint)(),GdiRect oldItem,GdiRect newItem);
 void gui_backend_refresh(uint32_t except=0);
+void gui_backend_theme_changed(void (*paint)());
 void gui_backend_file_changed();
 bool gui_backend_file_pending(uint32_t owner);
-bool gui_backend_take_file_change(uint32_t owner);
+bool gui_backend_theme_pending(uint32_t owner);
+bool gui_backend_take_refresh(uint32_t owner);
 void gui_backend_begin_color(GuiWindow*,unsigned);
 void gui_backend_title(GuiWindow*,const char*);
 bool gui_backend_restore_desktop();

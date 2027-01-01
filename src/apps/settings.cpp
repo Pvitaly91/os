@@ -466,8 +466,7 @@ Action aggregate(const Services* api,Session& session) {
             for(unsigned i=0;i<per && top+i<catalog.count;++i){
                 auto& row=catalog.rows[top+i];GdiRect r{nav.x+6,nav.y+10+int(i)*35,nav.w-13,30};
                 if(top+i==selected){
-                    theme::gradientV(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavHi,theme::SelectedNavBg);
-                    theme::outline(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBorder);
+                    theme::navigation(g.fill,r.x,r.y,r.w,r.h);
                 }
                 icons::application(g.fill,r.x+5,r.y+4,row.iconProgram,22);
                 g.caption(r.x+30,r.y+7,r.w-31,top+i==selected?theme::SelectedText:theme::TextPrimary,row.name);
