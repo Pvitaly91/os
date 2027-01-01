@@ -480,7 +480,16 @@ uint32_t startManagedImpl(module::Id id,const Session& s,bool transient) {
     if(!pid || failed(pid)){gui->cancelReserve();return pid?pid:Unavailable;}
     return awaitWindow(pid,transient);
 }
-uint32_t startManaged(module::Id id,const Session& s){return startManagedImpl(id,s,false);}
+uint32_t startManaged(module::Id id,const Session& s){
+    if(id==module::Id::AppManager){
+        using namespace user;
+        if(state->opening)return Busy;
+        const auto pid=launchWindow(s,id);
+        if(!pid||failed(pid))return pid?pid:Unavailable;
+        return awaitWindow(pid,true);
+    }
+    return startManagedImpl(id,s,false);
+}
 bool startWindow() {return startDocumentWindow(module::Id::Editor)==user::Ok;}
 void waitWindow() {
     const auto slot=state->table.current();const auto* t=state->table.at(slot);

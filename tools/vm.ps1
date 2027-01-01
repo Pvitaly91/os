@@ -116,7 +116,7 @@ if($UsbIso){
 }
 if($UsbStorageImage){$UsbStorageImage=(Resolve-Path -LiteralPath $UsbStorageImage).ProviderPath;Assert-PlainPath $UsbStorageImage $false}
 if ($Test) {
-    if($Nvme){$env:OS_QEMU_STOCK_GROUP='nvme'}elseif($Ahci -and $env:OS_QEMU_STOCK_GROUP -notin @('smp-files','smp-cache','formats','themes')){$env:OS_QEMU_STOCK_GROUP='ahci'}elseif($Uefi -and $env:OS_QEMU_STOCK_GROUP -ne 'smp'){$env:OS_QEMU_STOCK_GROUP='uefi'}
+    if($Nvme){$env:OS_QEMU_STOCK_GROUP='nvme'}elseif($Ahci -and $env:OS_QEMU_STOCK_GROUP -notin @('smp-files','smp-cache','formats','themes','window-edges')){$env:OS_QEMU_STOCK_GROUP='ahci'}elseif($Uefi -and $env:OS_QEMU_STOCK_GROUP -ne 'smp'){$env:OS_QEMU_STOCK_GROUP='uefi'}
     # The extended PSDrive.Free property can be absent in Windows PowerShell 5.1.
     $testParent=$build
     if ($TestRoot) { $testParent=(Resolve-Path -LiteralPath $TestRoot -ErrorAction Stop).ProviderPath; Assert-PlainPath $testParent $true }

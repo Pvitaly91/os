@@ -24,9 +24,11 @@ int minOf(int a,int b){return a<b?a:b;}
 int maxOf(int a,int b){return a>b?a:b;}
 
 bool apply(GuiWindow& w,const DocumentGeometry& d) {
-    if(!w.placement || d.x<0 || d.y<0 || d.w<2 || d.h<30 ||
-       d.x>w.width || d.y>w.barY || d.w>w.width-d.x || d.h>w.barY-d.y ||
+    if(!w.placement || d.w<2 || d.h<30 || d.w>w.width || d.h>w.barY ||
        d.cached>1 || d.managed>1 || d.maximized>1)return false;
+    if(d.managed){
+        if(d.x<100-d.w || d.x>w.width-100 || d.y< -8 || d.y>w.barY-24)return false;
+    }else if(d.x<0 || d.y<0 || d.x>w.width-d.w || d.y>w.barY-d.h)return false;
     if(!host.clip({d.x+1,d.y+28,d.w-2,d.h-29}))return false;
     w.frame={d.x,d.y,d.w,d.h};w.source={d.sourceX,d.sourceY,d.sourceW,d.sourceH};
     w.cached=d.cached;w.managed=d.managed;w.capture=d.capture;w.placement->maximized=d.maximized;

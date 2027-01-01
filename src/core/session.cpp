@@ -410,7 +410,7 @@ bool launchDesktopItem(int key,const Pointer* pointer,bool background) {
             }
         }
         s.notice=desktop::ContextNotice;s.filesWindow.normal={x,y,280,210};
-        const auto rc=machine->tasks->launchDesktop(Id::Manager,s);
+        const auto rc=machine->tasks->launchDesktop(command==K_START?Id::AppManager:Id::Manager,s);
         if(rc!=user::Ok)gui_backend_launch_notice(user::apiError(rc));
         // The transient client owns its command, but desktop focus survives it.
     };
@@ -894,8 +894,9 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
         }
         if(request==Action::Files && session.launchModule==Id::Dialog){session.notice=desktop::PropertiesNotice;session.launchModule=Id::Syscall;}
         if(request==Action::Files && session.launchModule==Id::Search){session.notice=search::Notice;session.launchModule=Id::Syscall;}
-        if(request==Action::Files && session.launchModule==Id::AppManager){session.notice=app::registry::StartNotice;session.launchModule=Id::Syscall;}
-        Id id=Id::Manager;
+        const bool launcher=request==Action::Files && session.launchModule==Id::AppManager;
+        if(launcher)session.launchModule=Id::Syscall;
+        Id id=launcher?Id::AppManager:Id::Manager;
         if (request==Action::Home) id=Id::Home;
         if (request==Action::Launch) {
             id=session.launchModule;
@@ -940,7 +941,7 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
         // Load the graphics tables on demand, once per session. A missing
         // library leaves the projected console available in the same mode.
         const bool projected=platform.tasks && wantsProjectedWindow(session.mode,id);
-        const bool wantsGui=wantsNativeWindow(session.mode,id) || projected;
+        const bool wantsGui=wantsNativeWindow(session.mode,id) || projected || launcher;
         if (wantsGui && !api.gui) {
             if (!api.gdi) {
                 auto start=gdi_backend_main;
@@ -961,7 +962,7 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
         }
         if(wantsGui && api.gui)
             gui_backend_panel(renderManagedPanel);
-        if(wantsGui && api.gui && session.caller==Action::Shell) {
+        if(wantsGui && api.gui && (session.caller==Action::Shell || launcher)) {
             gui_backend_desktop(paintDesktopFallback,true);
             gui_backend_desktop_launch(launchDesktopItem);
         }
@@ -986,7 +987,7 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
             continue;
         }
         foreground=request;
-        native=nativeWindow(api,session,id) || (projected && api.gui) || (id==Id::Syscall && session.mode.width);
+        native=(launcher && api.gui) || nativeWindow(api,session,id) || (projected && api.gui) || (id==Id::Syscall && session.mode.width);
         if (session.mode.width) {
             devices.display.cursor(-1,-1);
             if (request==Action::Shell) devices.display.console(nullptr,0);

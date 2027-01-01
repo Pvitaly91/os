@@ -83,7 +83,7 @@ uint32_t open(const UserContext& ctx,uint32_t arg) {
 }
 uint32_t draw(const Services& a,Client& c,uint32_t arg) {
     DocumentDraw r;if(!get(arg,r))return BadAddress;
-    if(r.rgb>0xffffff || r.x< -16384 || r.x>16384 || r.y< -16384 || r.y>16384 || r.w<0 || r.w>16384 || r.h<0 || r.h>16384)return BadArgument;
+    if(r.rgb>0xffffff || r.x< -16384 || r.x>32768 || r.y< -16384 || r.y>32768 || r.w<0 || r.w>16384 || r.h<0 || r.h>16384)return BadArgument;
     clearSurfaceBinding(c.surface,true);
     auto w=c.win.frame;GdiRect clip{w.x+1,w.y+28,w.w-2,w.h-29};
     // Incremental drawing uses the still-visible retained source after a move.
@@ -110,8 +110,7 @@ uint32_t overlay(Client& c,uint32_t arg) {
     const auto& w=c.win;
     if(c.overlay)return Busy;
     if(w.shown.w!=w.frame.w || w.shown.h!=w.frame.h ||
-       (w.cached && (w.source.w!=w.frame.w || w.source.h!=w.frame.h ||
-         w.source.x<0 || w.source.y<0 || w.source.x+w.source.w>w.width || w.source.y+w.source.h>w.barY)))return Unavailable;
+       (w.cached && (w.source.w!=w.frame.w || w.source.h!=w.frame.h)))return Unavailable;
     c.overlay=true;c.drawing=true;c.submitted=false;put(arg,geometry(c));return Ok;
 }
 }

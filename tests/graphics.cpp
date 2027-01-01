@@ -69,8 +69,8 @@ void windowPolicies() {
     REQUIRE(plan(q,r) && valid(q,r) && r.state.capture==Move);
     q.state=r.state;q.pressed=0;
     for(int i=0;i<512;++i){q.x=(i*13)%800;q.y=(i*19)%600;q.buttons=1;REQUIRE(plan(q,r) && valid(q,r));
-        REQUIRE(r.state.frame.w==680 && r.state.frame.h==460 && r.state.frame.x==clamp(q.x-40,0,120) && r.state.frame.y==clamp(q.y-11,0,108));
-        auto bad=r;bad.state.frame.x=-1;REQUIRE(!valid(q,bad));bad=r;bad.state.frame.w=0x7fffffff;REQUIRE(!valid(q,bad));
+        REQUIRE(r.state.frame.w==680 && r.state.frame.h==460 && r.state.frame.x==clamp(q.x-40,VisibleTitle-680,800-VisibleTitle) && r.state.frame.y==clamp(q.y-11,-AboveTop,568-VisibleHeight));
+        auto bad=r;bad.state.frame.x=bad.state.normal.x=-680;REQUIRE(!valid(q,bad));bad=r;bad.state.frame.w=0x7fffffff;REQUIRE(!valid(q,bad));
         bad=r;bad.state.capture=63;REQUIRE(!valid(q,bad));bad=r;bad.token++;REQUIRE(!valid(q,bad));q.state=r.state;}
     q.x=100;q.y=65;q.buttons=0;REQUIRE(plan(q,r) && valid(q,r) && !r.state.capture && os::wm::same(r.state.frame,{60,54,680,460}));
     q.state=r.state;q.key=K_F11;REQUIRE(plan(q,r) && valid(q,r) && r.op==GUI_MAXIMIZED);
@@ -109,7 +109,8 @@ void displayPlans() {
         auto rect=[&](){int x=random(32),y=random(24);return DisplayRect{x,y,1+random(32-x),1+random(24-y)};};
         q.dirty=rect();
         for(unsigned i=0;i<q.count;++i) {
-            auto f=rect();q.layers[i]={SURFACE_WINDOW+i,f,{random(33-f.w),random(25-f.h),f.w,f.h}};
+            auto f=rect();if(run&1){f.x-=f.w/2;f.y-=f.h/2;}else if(run&2){f.x+=f.w/2;f.y+=f.h/2;if(f.x>=32)f.x=31;if(f.y>=24)f.y=23;}
+            q.layers[i]={SURFACE_WINDOW+i,f,{random(32)-f.w/2,random(24)-f.h/2,f.w,f.h}};
         }
         DisplayResponse r{};
         REQUIRE(plan(q,r) && valid(q,r));
@@ -204,6 +205,10 @@ void graphicsTest() {
         REQUIRE(!raster_blit(id,99,70,240,210,0,0));
         REQUIRE(raster_prepare_window(id,140,120,240,210,&memory) && calls==1);
         REQUIRE(raster_blit(id,140,120,240,210,0,0) && pixels[10*width+10]==0x112233);
+        REQUIRE(raster_prepare_window(id,-130,480,240,210,&memory) && calls==1);
+        REQUIRE(raster_blit(id,0,500,110,68,0,0));
+        REQUIRE(raster_target(id));raster_fill(-128,490,6,8,0x998877);raster_text(-129,490,0xffffff,"X");
+        REQUIRE(raster_prepare_window(id,140,120,240,210,&memory) && raster_target(SURFACE_SCREEN));
         fail=true;REQUIRE(!raster_prepare_window(id,140,120,300,220,&memory));
         REQUIRE(raster_blit(id,140,120,240,210,0,0) && pixels[10*width+10]==0x112233);
         fail=false;REQUIRE(raster_prepare_window(id,140,120,300,220,&memory) && calls==2 && freed==1);
@@ -217,6 +222,10 @@ void graphicsTest() {
         REQUIRE(raster_prepare_window(SURFACE_WINDOW+1,100,70,240,210,&tiny));
         REQUIRE(!raster_prepare_window(SURFACE_WINDOW+2,100,70,240,210,&tiny));
         REQUIRE(raster_target(SURFACE_WINDOW+1) && calls==2);
+        raster_fill(100,70,240,210,0x123abc);
+        REQUIRE(raster_prepare_window(SURFACE_WINDOW+1,-100,450,240,210,&tiny));
+        REQUIRE(raster_target(SURFACE_SCREEN) && raster_blit(SURFACE_WINDOW+1,0,450,140,118,0,0));
+        REQUIRE(pixels[0]==0x123abc);
         raster_release();
         f.capacity=plane*8;REQUIRE(raster_bind(&f));
         REQUIRE(!raster_prepare_window(SURFACE_WINDOW,100,70,240,210,&tiny) && calls==2);
@@ -281,6 +290,8 @@ void graphicsTest() {
             [](int,int,unsigned,const char* s){drawnText.emplace_back(s);}};
         REQUIRE(gdi_main(&host,&client) && client.clip({0,0,100,50}) && client.surfaceAt(&target,20,30));
         client.draw.fill(18,29,5,4,0x112233);GdiRect dirty{}; REQUIRE(client.damage(&dirty) && same(dirty,{0,0,3,3}) && !client.damage(&dirty));
+        REQUIRE(client.surfaceAt(&target,-4,48) && client.clip({-4,48,int(target.width),int(target.height)}));
+        client.draw.fill(-4,48,2,2,0x364758);REQUIRE(client.damage(&dirty) && same(dirty,{0,0,2,2}));
         REQUIRE(client.surface(nullptr) && client.clip({0,0,100,50}));
         drawnText.clear();client.draw.label(0,0,36,0,"їжак");
         REQUIRE(drawnText.size()==1 && drawnText[0].size()==4 &&

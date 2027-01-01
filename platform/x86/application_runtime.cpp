@@ -37,7 +37,7 @@ Code loadImage(Files& fs,Id id,uint32_t* pid,uint32_t& status,app::Session* wind
     const bool program=spec->role==module::Role::Program;
     // Never run the user-only library entry points, even during boot.
     if(spec->role==module::Role::Library && !module::residentLibrary(id)) {status=Denied;return nullptr;}
-    if (windowSession ? ((!module::documentProgram(id) && !module::settingsClient(id) && id!=Id::Syscall) || !pid) : (module::independentProgram(id) || module::lazyService(id))!=bool(pid)) { status=Denied; return nullptr; }
+    if (windowSession ? ((!module::documentProgram(id) && !module::settingsClient(id) && id!=Id::Syscall && id!=Id::AppManager) || !pid) : (module::independentProgram(id) || module::lazyService(id))!=bool(pid)) { status=Denied; return nullptr; }
     if (program && !pid) if (Code resumed=resumeEntry(id)) { status=Ok; return resumed; }
     Resident* resident=program?nullptr:&residents[spec-module::all];
     if(resident && resident->code){status=Ok;return resident->code;}
@@ -106,7 +106,12 @@ bool residentContains(module::Id id,uint32_t base,uint32_t bytes){
 }
 Code loadModule(Files& fs,Id id) {
     mountedFiles=&fs;
-    return loadImage(fs,id,nullptr,lastLoadStatus);
+    // The shell can hand off directly to its independent launcher. The
+    // loader still requires an independent-task PID for this image.
+    uint32_t pid=0;
+    auto entry=loadImage(fs,id,id==Id::AppManager?&pid:nullptr,lastLoadStatus);
+    if(entry && id==Id::AppManager){logNumber("WINDOW TASK pid=",pid);logNumber(" launcher=",currentTask());serial("\r\n");}
+    return entry;
 }
 uint32_t moduleLoadStatus(){return lastLoadStatus;}
 uint32_t readUserLibrary(Id id,uint8_t*& image,uint32_t& bytes) {

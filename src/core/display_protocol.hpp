@@ -17,6 +17,12 @@ inline DisplayRect intersect(DisplayRect a,DisplayRect b) {
     return {x,y,hi(0,lo(a.x+a.w,b.x+b.w)-x),hi(0,lo(a.y+a.h,b.y+b.h)-y)};
 }
 inline bool overlaps(DisplayRect a,DisplayRect b){return nonempty(intersect(a,b));}
+// Window backing rectangles use logical desktop coordinates. Their full
+// extent can be off screen; only dirty/target rectangles must be visible.
+inline bool layerBounds(DisplayRect r,int w,int h){
+    return r.w>0 && r.h>0 && r.w<=w && r.h<=h &&
+           r.x>=-w && r.y>=-h && r.x<w && r.y<h;
+}
 inline bool validRequest(const DisplayRequest& q) {
     if(!q.token || !q.width || !q.height || q.width>16384 || q.height>16384 || q.count>DisplayLayers)return false;
     const DisplayRect bounds{0,0,int(q.width),int(q.height)};
@@ -25,7 +31,7 @@ inline bool validRequest(const DisplayRequest& q) {
     for(unsigned i=0;i<q.count;++i) {
         const auto& l=q.layers[i];
         if(l.plane<SURFACE_WINDOW || l.plane>SURFACE_LAST_WINDOW ||
-           !inside(l.frame,bounds) || !inside(l.source,bounds) ||
+           !layerBounds(l.frame,bounds.w,bounds.h) || !layerBounds(l.source,bounds.w,bounds.h) || !overlaps(l.frame,bounds) ||
            l.frame.w!=l.source.w || l.frame.h!=l.source.h)return false;
         unsigned bit=1u<<(l.plane-SURFACE_WINDOW);
         if(planes&bit)return false;

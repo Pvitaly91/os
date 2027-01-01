@@ -12,8 +12,8 @@ static GdiRect dirty;
 static const uint8_t* atlas;
 
 static int clip(GdiRect r) {
-    if(r.x<0 || r.y<0 || r.w<0 || r.h<0 || r.x>16384 || r.y>16384 ||
-       r.w>16384-r.x || r.h>16384-r.y)return 0;
+    if(r.x< -16384 || r.y< -16384 || r.w<0 || r.h<0 || r.x>32768 || r.y>32768 ||
+       r.w>16384 || r.h>16384)return 0;
     if(canvas.pixels && (r.x<originX || r.y<originY || r.x+r.w>originX+(int)canvas.width || r.y+r.h>originY+(int)canvas.height))return 0;
     if(!canvas.pixels && !host.fill && (r.w || r.h))return 0;
     bounds=r;return 1;
@@ -24,8 +24,7 @@ static int surface_at(const GdiSurface* s,int x,int y) {
     }
     if(!s->pixels || ((size_t)s->pixels&3) || !s->width || !s->height ||
        s->width>16384 || s->height>16384 || s->stride<s->width ||
-       s->capacity>UINT32_MAX/4 || s->height>s->capacity/s->stride || x<0 || y<0 || x>16384 || y>16384 ||
-       s->width>(unsigned)(16384-x) || s->height>(unsigned)(16384-y))return 0;
+       s->capacity>UINT32_MAX/4 || s->height>s->capacity/s->stride || x< -16384 || y< -16384 || x>16384 || y>16384)return 0;
     canvas=*s;originX=x;originY=y;
     {GdiRect rect={x,y,(int)s->width,(int)s->height},empty={0};bounds=rect;dirty=empty;}
     return 1;
@@ -41,7 +40,7 @@ static void mark(int x,int y,int w,int h){
     if(x<dirty.x)dirty.x=x;if(y<dirty.y)dirty.y=y;
     dirty.w=r-dirty.x;dirty.h=b-dirty.y;
 }
-static int bounded(int v){return v>=-16384 && v<=16384;}
+static int bounded(int v){return v>=-16384 && v<=32768;}
 static void fill(int x,int y,int w,int h,unsigned rgb) {
     if(!bounded(x) || !bounded(y) || w<=0 || h<=0 || w>16384 || h>16384 ||
        rgb>0xffffff || !bounds.w || !bounds.h)return;

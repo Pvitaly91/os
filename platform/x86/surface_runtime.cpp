@@ -78,7 +78,7 @@ uint32_t submitSurface(SurfaceLease& l,GuiWindow& w,const app::Services& a,bool 
        (!l.synced && !surface::full(r)))return BadArgument;
     if(!w.cached || !w.managed || !a.display->uploadStride)return Unavailable;
     const auto q=retained?w.source:w.frame;
-    if(q.w!=w.frame.w || q.h!=w.frame.h || q.x<0 || q.y<0 || q.x+q.w>w.width || q.y+q.h>w.barY)return Unavailable;
+    if(q.w!=w.frame.w || q.h!=w.frame.h)return Unavailable;
     SharedRecord v{};const auto rc=sharedInfo(l.token,v,true);
     if(rc!=Ok)return rc;
     if(v.owner!=currentTask() || v.mapped!=SharedReadWrite || v.bytes!=surface::bytes(r.width,r.height))return Denied;

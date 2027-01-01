@@ -21,7 +21,14 @@ inline Rect desktopButton(const WmRequest& q){auto b=app::desktop::Layout({q.wid
 inline Rect taskButton(const WmRequest& q,unsigned slot){unsigned mask=0;for(unsigned i=0;i<q.count;++i)mask|=1u<<q.rows[i].slot;auto b=app::desktop::Layout({q.width,q.height,PIXEL_XRGB8888}).taskButtonFor(mask,slot);return {b.x,b.y,b.w,b.h};}
 inline Rect full(const WmRequest& q){return {0,0,int(q.width),int(q.barY)};}
 inline const WmRow* row(const WmRequest& q,unsigned slot){for(unsigned i=0;i<q.count;++i)if(q.rows[i].slot==slot)return &q.rows[i];return nullptr;}
-inline bool frameOK(const WmRequest& q,Rect r){return bounded(r,int(q.width),int(q.barY)) && r.w>=int(q.minW) && r.h>=int(q.minH);}
+// Leave a usable part of the title bar on screen, including after restore.
+constexpr int VisibleTitle=100, VisibleHeight=24, AboveTop=8;
+inline bool visibleFrame(const WmRequest& q,Rect r){
+    return r.w>0 && r.h>0 && r.w<=int(q.width) && r.h<=int(q.barY) &&
+           r.x>=lo(VisibleTitle,r.w)-r.w && r.x<=int(q.width)-lo(VisibleTitle,r.w) &&
+           r.y>=-AboveTop && r.y<=int(q.barY)-lo(VisibleHeight,r.h);
+}
+inline bool frameOK(const WmRequest& q,Rect r){return (q.managed?visibleFrame(q,r):bounded(r,int(q.width),int(q.barY))) && r.w>=int(q.minW) && r.h>=int(q.minH);}
 inline bool stateOK(const WmRequest& q,const WmState& s){
     return s.maximized<=1 && captureOK(s.capture) && frameOK(q,s.frame) && frameOK(q,s.normal) &&
            same(s.frame,s.maximized?full(q):s.normal) && (!s.capture || (!s.maximized && frameOK(q,s.initial) &&
@@ -32,7 +39,7 @@ inline bool requestOK(const WmRequest& q){
        q.count>WmSlots || q.managed>1 || q.kind<WmPlace || q.kind>WmGeometry)return false;
     if(q.kind==WmRoute){
         unsigned mask=0;
-        for(unsigned i=0;i<q.count;++i){const auto& r=q.rows[i];if(r.slot>=WmSlots || (mask&(1u<<r.slot)) || r.flags>3 || !bounded(r.frame,int(q.width),int(q.barY)))return false;mask|=1u<<r.slot;}
+        for(unsigned i=0;i<q.count;++i){const auto& r=q.rows[i];if(r.slot>=WmSlots || (mask&(1u<<r.slot)) || r.flags>3 || !visibleFrame(q,r.frame))return false;mask|=1u<<r.slot;}
         if(!row(q,q.slot))return false;
     } else {
         if(q.minW<220 || q.minH<210 || q.minW>q.width || q.minH>q.barY || q.state.maximized>1)return false;
@@ -93,11 +100,19 @@ inline void geometry(const WmRequest& q,WmResponse& r){
     }
     unsigned op=s.capture;if(!(q.buttons&1))s.capture=0;
     Rect a=s.initial;int dx=x-s.grabX,dy=y-s.grabY;
-    if(op==Move){int nx=clamp(a.x+dx,0,int(q.width)-a.w),ny=clamp(a.y+dy,0,int(q.barY)-a.h);
+    if(op==Move){int nx=clamp(a.x+dx,q.managed?VisibleTitle-a.w:0,int(q.width)-(q.managed?VisibleTitle:a.w)),
+        ny=clamp(a.y+dy,q.managed?-AboveTop:0,int(q.barY)-(q.managed?VisibleHeight:a.h));
         if(nx==f.x && ny==f.y)return;f.x=nx;f.y=ny;r.op=GUI_MOVED;}
     else {int l=a.x,t=a.y,right=l+a.w,bottom=t+a.h;
-        if(op&Left)l=clamp(l+dx,0,right-int(q.minW));if(op&Right)right=clamp(right+dx,l+int(q.minW),int(q.width));
-        if(op&Top)t=clamp(t+dy,0,bottom-int(q.minH));if(op&Bottom)bottom=clamp(bottom+dy,t+int(q.minH),int(q.barY));
+        if(q.managed){
+            if(op&Left)l=clamp(l+dx,right-int(q.width),lo(right-int(q.minW),int(q.width)-VisibleTitle));
+            if(op&Right)right=clamp(right+dx,hi(l+int(q.minW),VisibleTitle),l+int(q.width));
+            if(op&Top)t=clamp(t+dy,hi(-AboveTop,bottom-int(q.barY)),lo(bottom-int(q.minH),int(q.barY)-VisibleHeight));
+            if(op&Bottom)bottom=clamp(bottom+dy,t+int(q.minH),t+int(q.barY));
+        }else{
+            if(op&Left)l=clamp(l+dx,0,right-int(q.minW));if(op&Right)right=clamp(right+dx,l+int(q.minW),int(q.width));
+            if(op&Top)t=clamp(t+dy,0,bottom-int(q.minH));if(op&Bottom)bottom=clamp(bottom+dy,t+int(q.minH),int(q.barY));
+        }
         Rect next{l,t,right-l,bottom-t};if(same(f,next))return;f=next;r.op=GUI_RESIZED;
         if(!s.capture)r.cursor=cursorFor(edge(q,s,x,y));}
     s.normal=f;

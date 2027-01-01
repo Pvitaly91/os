@@ -14,8 +14,8 @@ static int blit(unsigned plane,int x,int y,int w,int h,int dx,int dy) {
 static void drop_window(unsigned plane) {if(device->dropWindow)device->dropWindow(plane);}
 static void line(int x,int y,int x2,int y2,unsigned rgb) {
     // Keep deltas bounded even for callers with invalid coordinates.
-    if (x< -16384 || x>16384 || y< -16384 || y>16384 ||
-        x2< -16384 || x2>16384 || y2< -16384 || y2>16384) return;
+    if (x< -16384 || x>32768 || y< -16384 || y>32768 ||
+        x2< -16384 || x2>32768 || y2< -16384 || y2>32768) return;
     int dx=x<x2?x2-x:x-x2,dy=y<y2?y-y2:y2-y;
     int sx=x<x2?1:-1,sy=y<y2?1:-1,error=dx+dy;
     for (;;) {

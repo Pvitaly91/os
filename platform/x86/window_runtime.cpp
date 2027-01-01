@@ -22,7 +22,7 @@ struct Client {
     GuiPlacement placement;
     char title[WindowTitleBytes];
     window::Mailbox events;
-    bool focused;
+    bool focused,firstPaint;
     SurfaceLease surface;
     WindowInfo info() const {
         return {handle,unsigned(win.frame.w-2),unsigned(gui_client_height(&win)),unsigned(focused)};
@@ -71,7 +71,9 @@ bool windowsIdle() {
 }
 uint32_t createWindow(const app::Services& api,const app::Session& s,const char* title,
                       uint32_t w,uint32_t h,WindowInfo& out) {
-    if(!api.gui || !api.display->upload || !api.gui->count() || s.mode.format!=PIXEL_XRGB8888)return Unavailable;
+    UserContext context{};
+    const bool launcher=userContext(context)&&context.program==module::Id::AppManager;
+    if(!api.gui || !api.display->upload || (!launcher && !api.gui->count()) || s.mode.format!=PIXEL_XRGB8888)return Unavailable;
     if(!*title || w<218 || h<181 || w>s.mode.width-2 || h>s.mode.height-61)return BadArgument;
     const auto pid=currentTask();
     if(find(pid))return Busy;
@@ -84,7 +86,8 @@ uint32_t createWindow(const app::Services& api,const app::Session& s,const char*
     c->pid=pid; c->handle=++serialNo;
     memcpy(c->title,title,strlen(title)+1);
     windowCursor(false);
-    if(!api.gui->reserve()) {release(c,memory::Owner::Kernel);return OutOfMemory;}
+    if(api.gui->count() && !api.gui->reserve()) {release(c,memory::Owner::Kernel);return OutOfMemory;}
+    if(launcher)c->placement.normal={8,int(s.mode.height)-32-int(h)-6,int(w)+2,int(h)+2};
     if(!api.gui->open(&c->win,&c->placement,s.mode,s.prefs.accent,c->title,220,210)) {
         api.gui->cancelReserve();release(c,memory::Owner::Kernel);return Unavailable;
     }
@@ -92,13 +95,12 @@ uint32_t createWindow(const app::Services& api,const app::Session& s,const char*
     r.w=int(w)+2;r.h=int(h)+29;
     if(const auto parent=modalOwner(pid)){r.x=(c->win.width-r.w)/2;r.y=(c->win.barY-r.h)/2;gui_backend_set_modal(pid,parent);}
     else {
-        UserContext context{};
-        // The system launcher is opened from the taskbar, not cascaded in
-        // the desktop like a normal document window.
-        if(userContext(context)&&context.program==module::Id::AppManager){
+        // The launcher opens directly above the taskbar.
+        if(launcher){
             c->win.title=nullptr;r.h=int(h)+2;r.x=8;r.y=c->win.barY-r.h-4;if(r.y<0)r.y=0;
         }
     }
+    if(!c->win.managed){api.gui->remove(pid);release(c,memory::Owner::Kernel);return Unavailable;}
     if(r.x+r.w>c->win.width)r.x=c->win.width-r.w;
     if(r.y+r.h>c->win.barY)r.y=c->win.barY-r.h;
     // The requested client size may differ from the initial WM placement.
@@ -109,7 +111,13 @@ uint32_t createWindow(const app::Services& api,const app::Session& s,const char*
     c->placement.normal=r;
     clients[i]=c;
     c->focused=true;
-    frame(*c,api);syncFocus(api);
+    if(launcher){
+        // Compose only after the first client image is ready. No blank
+        // intermediate window is ever copied into the visible desktop.
+        c->firstPaint=true;api.gui->begin(&c->win);c->win.source=r;
+        api.gdi->target(SURFACE_SCREEN);
+    }else frame(*c,api);
+    syncFocus(api);
     out=c->info();
     return Ok;
 }
@@ -134,7 +142,7 @@ uint32_t presentWindow(const app::Services& api,const WindowPresentRequest& r) {
     const int ok=api.display->upload(q.x+1,q.y+gui_client_top(&c->win),r.width,r.height,reinterpret_cast<const uint32_t*>(view.address));
     api.gui->present(&c->win);
     windowCursor(true);
-    if(ok)windowOpened();
+    if(ok){c->firstPaint=false;windowOpened();}
     return ok?Ok:Unavailable;
 }
 uint32_t windowSurface(const app::Services& api,Call call,uint32_t window,uint32_t token,const SurfaceSubmitRequest* r,SurfaceView* out) {
@@ -145,7 +153,11 @@ uint32_t windowSurface(const app::Services& api,Call call,uint32_t window,uint32
         windowLaunchFailure(rc);return rc;
     }
     const auto rc=submitSurface(c->surface,c->win,api,true,*r);
-    if(rc==Ok){gui_backend_commit_damage(&c->win,{int(r->x),int(r->y),int(r->w),int(r->h)});windowCursor(true);windowOpened();}
+    if(rc==Ok){
+        if(c->firstPaint){c->firstPaint=false;api.gui->present(&c->win);}
+        else gui_backend_commit_damage(&c->win,{int(r->x),int(r->y),int(r->w),int(r->h)});
+        windowCursor(true);windowOpened();
+    }
     else windowLaunchFailure(rc);
     return rc;
 }

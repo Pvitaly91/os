@@ -255,7 +255,7 @@ function Check-Tasks([string]$name,[string]$seen) {
             $bytes=[long]$Matches[4]
             $program=$Matches[5]
             $win=$windowIds.ContainsKey($tid)
-            if($win -and ($program -notin 'EDITOR.APP','FILES.APP','SETTINGS.APP','SYSCALL.APP','DISPCFG.APP','MOUSE.APP','KEYBOARD.APP','SYSINFO.APP','OTHER.APP','TASKMGR.APP','ASSOC.APP','DEVICES.APP','POWER.APP' -or
+            if($win -and ($program -notin 'EDITOR.APP','FILES.APP','SETTINGS.APP','SYSCALL.APP','DISPCFG.APP','MOUSE.APP','KEYBOARD.APP','SYSINFO.APP','OTHER.APP','TASKMGR.APP','ASSOC.APP','DEVICES.APP','POWER.APP','APPMGR.APP' -or
                 ($windowIds[$tid] -ne 0 -and (!$live.ContainsKey($windowIds[$tid]) -or
                 $live[$windowIds[$tid]].State -ne 'running')))) {throw 'Invalid window launcher'}
             $modal=$modalIds.ContainsKey($tid)
@@ -1719,6 +1719,10 @@ if($env:OS_QEMU_SETTINGS_MODULAR -eq '1') {
 
 
 
+if($env:OS_QEMU_STOCK_GROUP -eq 'window-edges'){
+    . "$PSScriptRoot\window-edges-qemu.ps1"
+    return
+}
 if($env:OS_QEMU_STOCK_GROUP -eq 'themes'){
     . "$PSScriptRoot\themes-qemu.ps1"
     return

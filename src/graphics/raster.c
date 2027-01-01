@@ -13,7 +13,8 @@ static int ox,oy,visible;
 static unsigned shape;
 typedef struct {
     const uint32_t* pixels;
-    unsigned x,y,w,h;
+    int x,y;
+    unsigned w,h;
 } ClientSource;
 static ClientSource clients[SURFACE_LAST_WINDOW-SURFACE_WINDOW+1];
 typedef struct {
@@ -60,15 +61,20 @@ void raster_release(void) {
 }
 int raster_prepare_window(unsigned plane,int x,int y,unsigned w,unsigned h,const OsMemory* memory){
     if(!front || visible || fb.mode.format!=PIXEL_XRGB8888 || plane<SURFACE_WINDOW || plane>SURFACE_LAST_WINDOW ||
-       !w || !h || w>fb.mode.width || h>fb.mode.height || (unsigned)x>fb.mode.width-w ||
-       (unsigned)y>fb.mode.height-h || !memory || !memory->allocate || !memory->release)return 0;
+       !w || !h || w>fb.mode.width || h>fb.mode.height || x<-(int)fb.mode.width || x>=(int)fb.mode.width ||
+       y<-(int)fb.mode.height || y>=(int)fb.mode.height || !memory || !memory->allocate || !memory->release)return 0;
     // Preserve the tiny-RAM direct UI rather than leaving it without heap.
     const unsigned bytes=fb.pitch*fb.mode.height;
     // Tiny-RAM systems may still have ample dedicated VRAM. Retain the
     // existing VRAM-only planes in that case; never reserve system RAM.
     if(memory->stats){
         MemoryStats s={0};memory->stats(&s);
-        if(s.totalKiB<8192 && plane<fb.capacity/bytes)return 1;
+        if(s.totalKiB<8192 && plane<fb.capacity/bytes){
+            CompactPlane* c=&compact[plane-SURFACE_WINDOW];
+            ClientSource* client=&clients[plane-SURFACE_WINDOW];
+            if(client->pixels){client->x+=x-c->x;client->y+=y-c->y;}
+            c->x=x;c->y=y;c->w=w;c->h=h;return 1;
+        }
         if(s.totalKiB<4096)return 0;
     }
     int newBackground=0;
@@ -86,7 +92,7 @@ int raster_prepare_window(unsigned plane,int x,int y,unsigned w,unsigned h,const
         c->pixels=p;c->memory=memory;c->w=w;c->h=h;
     }else if(c->x!=x || c->y!=y){
         ClientSource* s=&clients[plane-SURFACE_WINDOW];
-        if(s->pixels){s->x=(unsigned)((int)s->x+x-c->x);s->y=(unsigned)((int)s->y+y-c->y);}
+        if(s->pixels){s->x+=x-c->x;s->y+=y-c->y;}
     }
     c->x=x;c->y=y;
     return 1;
@@ -106,7 +112,7 @@ void raster_drop_window(unsigned plane) {
     if(plane<SURFACE_WINDOW || plane>SURFACE_LAST_WINDOW)return;
     raster_clear_client(plane,0);
     CompactPlane* c=&compact[plane-SURFACE_WINDOW];
-    if(c->pixels){if(activePlane==plane)screen_target();c->memory->release(c->pixels);*c=(CompactPlane){0};}
+    if(activePlane==plane)screen_target();if(c->pixels)c->memory->release(c->pixels);*c=(CompactPlane){0};
     if(plane==SURFACE_WINDOW)return;
     unsigned i=plane-SURFACE_WINDOW-1;
     if(extra[i]) {
@@ -145,14 +151,14 @@ int raster_target(unsigned plane) {
     volatile uint8_t* base=plane_address(plane);
     if (!base || visible) return 0;
     screen_target();fb.pixels=base;activePlane=plane;
-    if(plane>=SURFACE_WINDOW && compact[plane-SURFACE_WINDOW].pixels){
+    if(plane>=SURFACE_WINDOW && compact[plane-SURFACE_WINDOW].w){
         const CompactPlane* c=&compact[plane-SURFACE_WINDOW];
-        originX=c->x;originY=c->y;drawW=c->w;drawH=c->h;drawPitch=c->w*4;
+        originX=c->x;originY=c->y;drawW=c->w;drawH=c->h;drawPitch=c->pixels?c->w*4:fb.pitch;
     }
     return 1;
 }
 static int plane_bounds(unsigned plane,int x,int y,unsigned w,unsigned h){
-    if(plane>=SURFACE_WINDOW && plane<=SURFACE_LAST_WINDOW && compact[plane-SURFACE_WINDOW].pixels){
+    if(plane>=SURFACE_WINDOW && plane<=SURFACE_LAST_WINDOW && compact[plane-SURFACE_WINDOW].w){
         const CompactPlane* c=&compact[plane-SURFACE_WINDOW];
         return w<=c->w && h<=c->h && (unsigned)(x-c->x)<=c->w-w && (unsigned)(y-c->y)<=c->h-h;
     }
@@ -162,7 +168,7 @@ static unsigned plane_pitch(unsigned plane){
     return plane>=SURFACE_WINDOW && compact[plane-SURFACE_WINDOW].pixels?compact[plane-SURFACE_WINDOW].w*4:fb.pitch;
 }
 static volatile uint32_t* plane_row(unsigned plane,volatile uint8_t* base,int x,int y){
-    if(plane>=SURFACE_WINDOW && compact[plane-SURFACE_WINDOW].pixels){
+    if(plane>=SURFACE_WINDOW && compact[plane-SURFACE_WINDOW].w){
         const CompactPlane* c=&compact[plane-SURFACE_WINDOW];x-=c->x;y-=c->y;
     }
     return (volatile uint32_t*)(base+y*plane_pitch(plane))+x;
@@ -196,7 +202,7 @@ int raster_bind_client(unsigned plane,int x,int y,unsigned w,unsigned h,const ui
     if(plane<SURFACE_WINDOW || plane>SURFACE_LAST_WINDOW || !pixels || ((size_t)pixels&3) ||
        !plane_address(plane) || fb.mode.format!=PIXEL_XRGB8888 || !w || !h ||
        !plane_bounds(plane,x,y,w,h))return 0;
-    ClientSource c={pixels,(unsigned)x,(unsigned)y,w,h};
+    ClientSource c={pixels,x,y,w,h};
     clients[plane-SURFACE_WINDOW]=c;return 1;
 }
 void raster_clear_client(unsigned plane,int preserve) {
@@ -233,14 +239,14 @@ int raster_blit(unsigned plane,int sx,int sy,int w,int h,int dx,int dy) {
     int left=0,right=0;
     if(c && c->pixels) {
         left=(int)c->x>sx?(int)c->x-sx:0;
-        right=(int)(c->x+c->w)-sx;
+        right=c->x+(int)c->w-sx;
         if(right>w)right=w;
     }
     for (int y=0;y<h;++y) {
         const volatile uint32_t* s=plane_row(plane,base,sx,sy+y);
         volatile uint32_t* d=(volatile uint32_t*)(dest+(dy+y)*fb.pitch)+dx;
-        if(c && right>left && (unsigned)(sy+y)-c->y<c->h) {
-            const volatile uint32_t* src=c->pixels+((unsigned)(sy+y)-c->y)*c->w+(sx+left-c->x);
+        if(c && right>left && (unsigned)(sy+y-c->y)<c->h) {
+            const volatile uint32_t* src=c->pixels+(unsigned)(sy+y-c->y)*c->w+(sx+left-c->x);
             copy_span(d,s,left);
             for(int x=left;x<right;++x)d[x]=src[x-left]&0xffffffu;
             copy_span(d+right,s+right,w-right);
@@ -293,12 +299,12 @@ void raster_window_font(uint8_t* out,const uint8_t* glyphs) {
     for(unsigned c=0;c<256;++c)for(unsigned n=0;n<GUI_FONT_GLYPH_BYTES;++n)*out++=gui_font[c][n];
 }
 void raster_text(int x,int y,unsigned rgb,const char* s) {
-    if (!fb.pixels || !s || y<=-GUI_FONT_H || y>=(int)fb.mode.height) return;
+    if (!fb.pixels || !s || y<=originY-GUI_FONT_H || y>=originY+(int)drawH) return;
     unsigned color=native(rgb);
-    while (*s && x<(int)fb.mode.width) {
+    while (*s && x<originX+(int)drawW) {
         unsigned c=(uint8_t)*s++;
-        for (int j=0;j<GUI_FONT_H;++j) if ((unsigned)(y+j)<fb.mode.height) {
-            for (int k=0;k<GUI_FONT_W;++k) if ((unsigned)(x+k)<fb.mode.width){
+        for (int j=0;j<GUI_FONT_H;++j) if ((unsigned)(y+j-originY)<drawH) {
+            for (int k=0;k<GUI_FONT_W;++k) if ((unsigned)(x+k-originX)<drawW){
                 unsigned a=gui_coverage(&gui_font[0][0],c,k,j);
                 if(a && fb.mode.format==PIXEL_XRGB8888)pixel(x+k,y+j,gui_blend(read_pixel(x+k,y+j),color,a));
                 else if(a>=2)pixel(x+k,y+j,color);
@@ -312,12 +318,12 @@ void raster_glyph(int x,int y,int w,int h,unsigned rgb,const uint8_t* glyph) {
     if (!fb.pixels || !glyph || w<=0 || w>16 || h<=0 || h>32) return;
     unsigned color=native(rgb);
     for (int j=0;j<h;++j) {
-        if ((unsigned)(y+j)>=fb.mode.height) continue;
+        if ((unsigned)(y+j-originY)>=drawH) continue;
         int start=j*16/h,end=(j+1)*16/h;
         unsigned row=glyph[start];
         for (int k=start+1;k<end;++k) row|=glyph[k];
         for (int i=0;i<w;++i) {
-            if ((unsigned)(x+i)>=fb.mode.width) continue;
+            if ((unsigned)(x+i-originX)>=drawW) continue;
             int first=i*8/w,last=(i+1)*8/w;
             unsigned bits=128u>>first;
             for (int k=first+1;k<last;++k) bits|=128u>>k;
