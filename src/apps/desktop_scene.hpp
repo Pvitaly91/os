@@ -20,7 +20,7 @@ inline int appIcon(os::module::Id id){
 }
 inline void picture(const Display& d,Rect b,const Item& item){
     const bool large=b.h>=66;
-    const int size=large?44:28,x=b.x+(b.w-size)/2,y=b.y+1;
+    const int size=large?44:theme::decor?22:28,x=b.x+(b.w-size)/2,y=b.y+1+(large?0:(28-size)/2);
     icons::drawFileIcon(d.fill,x,y,item.icon,size,item.link);
 }
 inline void itemLabel(const Item& a,char (&out)[32],unsigned cap){

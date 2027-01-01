@@ -7,6 +7,10 @@
 #include "task_runtime.hpp"
 #include "apps/file_open.hpp"
 #include "core/associations.hpp"
+#ifdef OS_UI_METRICS
+#include "core/hal_clock.h"
+#include "machine.h"
+#endif
 #include <string.h>
 inline void* operator new(size_t,void* p) noexcept {return p;}
 namespace os::x86 {
@@ -22,6 +26,14 @@ struct Client {
     bool pending,overlay,drawing,submitted;
     SurfaceLease surface;
     GdiRect damage;
+#ifdef OS_UI_METRICS
+    uint32_t started;
+    bool resizing;
+    void measure(const char* kind) const {
+        const auto elapsed=hal_clock_now()-started;
+        logNumber("UI METRIC pid=",pid);serial(kind);logNumber(" us=",elapsed/100u);serial("\r\n");
+    }
+#endif
     char title[MaxName];
 };
 static_assert(sizeof(Client)<=4096,"small kernel window record");
@@ -192,8 +204,9 @@ uint32_t documentCall(user::Call call,uint32_t arg,const UserContext& ctx) {
     }
     case Call::DocRefreshTimer:
         if(!files || !c || c->pid!=currentTask())return Denied;
-        if(arg>1)return BadArgument;
-        return runtime.api.monitor(arg!=0)?Ok:Unavailable;
+        if(arg>2)return BadArgument;
+        if(arg==2 && !uiEnabled(uiProfile()))return Denied;
+        return monitorFiles(arg)?Ok:Unavailable;
     case Call::DocInput: {
         if(!c && graphic(ctx))return Denied;
         if(arg && !out<Pointer>(arg))return BadAddress;
@@ -208,19 +221,41 @@ uint32_t documentCall(user::Call call,uint32_t arg,const UserContext& ctx) {
         if(!out<DocumentGeometry>(arg))return BadAddress;
         if(!c->pending)return GUI_PASS;
         if(c->overlay)return Busy;
+#ifdef OS_UI_METRICS
+        c->started=hal_clock_now();
+#endif
         c->pending=false;auto op=a.gui->input(&c->win,c->key,&c->pointer);
+#ifdef OS_UI_METRICS
+        if(files && op==GUI_MOVED)c->measure(" move");
+        c->resizing=op==GUI_RESIZED;
+#endif
         a.gdi->target(SURFACE_SCREEN);put(arg,geometry(*c));return op;
     }
-    case Call::DocBegin: case Call::DocPresent:
+    case Call::DocBegin: case Call::DocPresent: {
         if(!c)return Denied;
         if(!out<DocumentGeometry>(arg))return BadAddress;
         windowCursor(false);
+#ifdef OS_UI_METRICS
+        if(call==Call::DocBegin && !c->resizing)c->started=hal_clock_now();
+        const bool partial=c->overlay;
+#endif
         if(call==Call::DocBegin){c->overlay=false;c->drawing=true;c->submitted=false;c->surface.synced=false;clearSurfaceBinding(c->surface,false);a.gui->begin(&c->win);}
         else if(c->overlay){c->overlay=false;if(c->submitted)gui_backend_commit_damage(&c->win,c->damage);else gui_backend_commit_overlay(&c->win);}
         else a.gui->present(&c->win);
+#ifdef OS_UI_METRICS
+        if(files && call==Call::DocPresent){
+            c->measure(c->resizing?" resize":partial?" partial":" paint");
+            c->resizing=false;
+        }
+#endif
         if(call==Call::DocPresent){c->drawing=false;windowOpened();}a.gdi->target(SURFACE_SCREEN);put(arg,geometry(*c));return Ok;
+    }
     case Call::DocDraw: return c?draw(a,*c,arg):Denied;
-    case Call::DocOverlay: return c?overlay(*c,arg):Denied;
+    case Call::DocOverlay:
+#ifdef OS_UI_METRICS
+        if(c)c->started=hal_clock_now();
+#endif
+        return c?overlay(*c,arg):Denied;
     case Call::DocClose: if(windowOwner()!=currentTask())detachSettingsEmbed(windowOwner(),currentTask());else detachDocument(currentTask(),a);return Ok;
     case Call::DocCount: return a.gui?a.gui->count():0;
     case Call::DocExecutePath: {

@@ -157,15 +157,49 @@ static bool replaceService(const os::module::Spec& spec,const fs::path& source) 
     return true;
 }
 
+// Never patch a production image or weaken module validation. Validate the
+// original library first, then inject one fault on the private FAT32 copy.
+static bool uiFixture(const char* fault) {
+    constexpr auto cfg="0:/OS/Configs/other.cfg";
+    if(!std::strcmp(fault,"readonly"))return f_chmod(cfg,AM_RDO,AM_RDO)==FR_OK;
+    if(f_unlink(cfg)!=FR_OK || !seed(cfg,"Version=1\nAccent=0\nStartGraphics=0\nStartupTheme=0\nEnhancedUI=1\n"))return false;
+    const auto& spec=*os::module::find(os::module::Id::UiFx);
+    const auto path=installedPath(spec);
+    FILINFO info{};
+    if(f_stat(path.c_str(),&info)!=FR_OK || !info.fsize || info.fsize>spec.capacity())return false;
+    Bytes image(size_t(info.fsize));
+    FIL file{};UINT n=0;
+    if(f_open(&file,path.c_str(),FA_READ)!=FR_OK)return false;
+    const auto result=f_read(&file,image.data(),UINT(image.size()),&n);
+    if(f_close(&file)!=FR_OK || result!=FR_OK || n!=image.size() ||
+       !os::module::valid(spec,image.data(),image.size()))return false;
+    if(f_chmod(path.c_str(),0,AM_RDO)!=FR_OK || f_unlink(path.c_str())!=FR_OK)return false;
+    if(!std::strcmp(fault,"missing"))return f_stat(path.c_str(),&info)==FR_NO_FILE;
+    if(!std::strcmp(fault,"abi")){
+        // Keep the sum valid to isolate rejection of the module ABI.
+        const auto adjust=[&](unsigned field,uint32_t delta){
+            const uint32_t value=os::module::word(image.data(),field)+delta;
+            for(unsigned j=0;j<4;++j)image[field*4+j]=BYTE(value>>(j*8));
+        };
+        adjust(os::module::Version,1);adjust(os::module::Checksum,UINT32_MAX);
+    }else if(!std::strcmp(fault,"checksum"))image[os::module::Checksum*4]^=1;
+    else return false;
+    return !os::module::valid(spec,image.data(),image.size()) &&
+           storeFile(path.c_str(),image.data(),UINT(image.size())) &&
+           f_chmod(path.c_str(),AM_SYS|AM_RDO,AM_SYS|AM_HID|AM_RDO)==FR_OK;
+}
+
 // Test-only changes occur on a new, exclusive copy of the test seed.
-static bool fixture(bool missing,bool noManager,bool noEditor,bool noConio,bool noTui,bool noDisplay,bool noWm,const os::module::Spec* service,const fs::path& source) {
+static bool fixture(bool missing,bool noManager,bool noEditor,bool noConio,bool noTui,bool noDisplay,bool noWm,const os::module::Spec* service,const fs::path& source,const char* uiFault) {
     host::Image img;
     FATFS volume{};
     if (!img.open(host::Disk::fat32,false) || block_bind(0,&img.device) ||
         f_mount(&volume,"0:",1)!=FR_OK || volume.fs_type!=FS_FAT32 || volume.volbase!=0) return false;
     FILINFO info{};
     if (f_stat("0:/OS/KERNEL.BIN",&info)!=FR_OK || !(info.fattrib & AM_SYS)) return false;
-    if (service) {
+    if (uiFault) {
+        if(!uiFixture(uiFault))return false;
+    } else if (service) {
         if(!replaceService(*service,source))return false;
     } else if (missing) {
         if (f_rename("0:/OS/KERNEL.BIN","0:/OS/KERNEL.OFF")!=FR_OK ||
@@ -362,6 +396,7 @@ int main(int argc, char** argv) try {
     bool noDisplay=argc==3 && !std::strcmp(argv[1],"no-display");
     bool noWm=argc==3 && !std::strcmp(argv[1],"no-wm");
     bool pages=argc==3 && !std::strcmp(argv[1],"pages");
+    const char* uiFault=argc==4 && !std::strcmp(argv[1],"uifx-failure")?argv[3]:nullptr;
     const bool failing=argc==4 && !std::strcmp(argv[1],"service-failure");
     const auto* service=failing?os::module::find(std::strcmp(fs::path(argv[3]).filename().string().c_str(),"TASKBAR.APP")==0?os::module::Id::Taskbar:
         std::strcmp(fs::path(argv[3]).filename().string().c_str(),"DISPLAY.APP")==0?os::module::Id::DisplayServer:
@@ -371,7 +406,7 @@ int main(int argc, char** argv) try {
         std::strcmp(fs::path(argv[3]).filename().string().c_str(),"EDITOR.APP")==0?os::module::Id::Editor:os::module::Id(0)):nullptr;
     if(failing && !service)return 2;
     const auto source=failing?fs::absolute(argv[3]):fs::path{};
-    const bool testDisk=failing || missing || pages || noManager || noEditor || noConio || noTui || noDisplay || noWm;
+    const bool testDisk=uiFault || failing || missing || pages || noManager || noEditor || noConio || noTui || noDisplay || noWm;
     if ((!systemDisk && !testDisk &&
          (argc!=3 || (std::strcmp(argv[1],"pair") && std::strcmp(argv[1],"pair-wal") && std::strcmp(argv[1],"pair-wal2") && std::strcmp(argv[1],"pair-wal3") && std::strcmp(argv[1],"legacy")))) ||
         !*argv[2] || std::strspn(argv[2], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
@@ -423,7 +458,7 @@ int main(int argc, char** argv) try {
             fs::file_size("C.img")!=host::sizes[0] ||
             !fs::copy_file("C.img",fs::path(argv[2])/"C.img")) return 1;
         fs::current_path(argv[2]);
-        return fixture(missing,noManager,noEditor,noConio,noTui,noDisplay,noWm,service,source) ? 0 : 1;
+        return fixture(missing,noManager,noEditor,noConio,noTui,noDisplay,noWm,service,source,uiFault) ? 0 : 1;
     }
     fs::current_path(argv[2]);
     const unsigned walPair=!std::strcmp(argv[1],"pair-wal3")?3u:!std::strcmp(argv[1],"pair-wal2")?2u:!std::strcmp(argv[1],"pair-wal")?1u:0u;

@@ -125,11 +125,13 @@ uint32_t readUserLibrary(Id id,uint8_t*& image,uint32_t& bytes) {
     if(file.directory || !file.system || !file.readOnly || file.size<=4096 || file.size>spec->capacity())return BadArgument;
     const auto n=uint32_t(file.size);
     auto* backing=static_cast<uint8_t*>(allocateBuffer(n,Owner::Library));
-    if(!backing)return module::formatLibrary(id)?OutOfMemory:Unavailable;
+    if(!backing)return (module::formatLibrary(id) || id==Id::UiFx)?OutOfMemory:Unavailable;
     size_t got=0;
     const bool complete=mountedFiles->read(p,backing,n,got)==Error::ok && got==n;
     if(!complete || !module::valid(*spec,backing,n)) {
-        releaseBuffer(backing,Owner::Library);return !complete && module::formatLibrary(id)?Unavailable:BadArgument;
+        const bool wrongAbi=complete && id==Id::UiFx && module::word(backing,module::Version)!=module::Abi;
+        releaseBuffer(backing,Owner::Library);
+        return wrongAbi?InvalidImage:!complete && (module::formatLibrary(id)||id==Id::UiFx)?Unavailable:BadArgument;
     }
     image=backing;bytes=n;return Ok;
 }

@@ -1,5 +1,5 @@
 # Loaded by qemu.ps1. Use one private production-profile pair across cold boots.
-# The ordinary system-test seed boots into text at 800x600 instead.
+# Both seeds start in text. The production graphics mode is 1600x900.
 Add-Type -AssemblyName System.Drawing
 function Open-ThemeSettings {
     Send-Keys 'f8' 'SETTINGS GUI READY'
@@ -21,7 +21,7 @@ function Assert-ThemeWrites([string]$logName,[int]$expected,[int]$startup) {
         throw "Expected $expected successful settings writes in $logName"
     }
     $saved=@(& "$root\tools\verify-system.ps1" -Directory $directory -Guest $guest)
-    if($saved -cnotcontains "PROVIDER CONFIG OTHER.CFG Version=1 Accent=0 StartGraphics=1 StartupTheme=$startup"){
+    if($saved -cnotcontains "PROVIDER CONFIG OTHER.CFG Version=1 Accent=0 StartGraphics=0 StartupTheme=$startup EnhancedUI=0"){
         throw "Unexpected other.cfg on the FAT32 volume after $logName"
     }
 }
@@ -68,6 +68,7 @@ try {
     Record-Result "Theme screenshots and serial logs: $directory"
     Invoke-Guest 'theme-select' {
         Assert-ThemeBoot 'DUSK'
+        Send-Keys 'f9' 'SHELL 1600x900x32 TASKBAR'
         Save-ThemeScreen '01-dusk-desktop'
         Open-ThemeSettings
         Save-ThemeScreen '02-dusk-other'
@@ -97,11 +98,12 @@ try {
         Save-ThemeScreen '08-dusk-now-aurora-startup'
         Compare-ThemeScreens '02-dusk-other' '08-dusk-now-aurora-startup' -Settings
         Send-Keys 'esc' 'SHELL 1600x900x32 TASKBAR'
-    } -autoGui '1600x900x32' -ramMiB 64
+    } -ramMiB 64
     Assert-ThemeWrites 'theme-select' 1 1
 
     Invoke-Guest 'theme-reboot' {
         Assert-ThemeBoot 'AURORA'
+        Send-Keys 'f9' 'SHELL 1600x900x32 TASKBAR'
         Save-ThemeScreen '09-aurora-boot' -Aurora
         Compare-ThemeScreens '05-aurora-desktop' '09-aurora-boot'
         Open-ThemeSettings
@@ -111,11 +113,12 @@ try {
         Send-Keys 'esc' 'SHELL 1600x900x32 TASKBAR'
         Save-ThemeScreen '11-still-aurora' -Aurora
         Compare-ThemeScreens '09-aurora-boot' '11-still-aurora'
-    } -autoGui '1600x900x32' -ramMiB 64
+    } -ramMiB 64
     Assert-ThemeWrites 'theme-reboot' 1 0
 
     Invoke-Guest 'theme-restored' {
         Assert-ThemeBoot 'DUSK'
+        Send-Keys 'f9' 'SHELL 1600x900x32 TASKBAR'
         Save-ThemeScreen '12-restored-dusk'
         Compare-ThemeScreens '01-dusk-desktop' '12-restored-dusk'
         # Keep Files visible beside the hosted Settings window during a live switch.
@@ -142,7 +145,7 @@ try {
         Send-Keys 'esc' 'WM CLOSE'
         Send-Keys 'esc' 'WM CLOSE'
         Send-Keys 'esc' 'SHELL 1600x900x32 TASKBAR'
-    } -autoGui '1600x900x32' -ramMiB 64
+    } -ramMiB 64
     Assert-ThemeWrites 'theme-restored' 0 0
     Record-Result 'PASS live theme change, mouse and keyboard selection, independent startup theme, restored across three cold boots'
 } finally {Pop-Location}

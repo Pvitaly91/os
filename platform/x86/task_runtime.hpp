@@ -9,6 +9,7 @@ extern const TaskRuntime runtime;
 uint32_t currentTask();
 unsigned currentTaskSlot();
 bool canRequestPower();
+bool monitorFiles(unsigned mode);
 bool initTasks();
 uint32_t createTask(module::Id id,uint8_t* image,uint32_t bytes,Code entry,app::Session* windowSession=nullptr);
 bool taskSlotAvailable();

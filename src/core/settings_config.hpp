@@ -68,14 +68,14 @@ inline bool sameMode(const VideoMode& a,const VideoMode& b) {
     return a.width==b.width && a.height==b.height && a.format==b.format;
 }
 inline const char* key(unsigned i) {
-    constexpr const char* names[]={"Version=","Accent=","MouseSpeed=","StartGraphics=","Width=","Height=","Format=","StartupTheme="};
+    constexpr const char* names[]={"Version=","Accent=","MouseSpeed=","StartGraphics=","Width=","Height=","Format=","StartupTheme=","EnhancedUI="};
     return names[i];
 }
-inline unsigned encode(const Preferences& p,const Display& d,char (&out)[Capacity]) {
+inline unsigned encode(const Preferences& p,const Display& d,char (&out)[Capacity],unsigned nextEnhanced=0) {
     const VideoMode mode=d.modes && p.videoMode<d.count?d.modes[p.videoMode]:VideoMode{};
-    const unsigned v[]={1,p.accent,p.pointerSpeed,p.startupGraphics,mode.width,mode.height,mode.format,p.startupTheme};
+    const unsigned v[]={1,p.accent,p.pointerSpeed,p.startupGraphics,mode.width,mode.height,mode.format,p.startupTheme,nextEnhanced};
     char* at=out;
-    for(unsigned i=0;i<(p.startupTheme?8u:7u);++i) {
+    for(unsigned i=0;i<(nextEnhanced?9u:p.startupTheme?8u:7u);++i) {
         for(const char* k=key(i);*k;++k)*at++=*k;
         char digits[10];unsigned n=v[i],count=0;
         do{digits[count++]=char('0'+n%10);n/=10;}while(n);
@@ -85,11 +85,12 @@ inline unsigned encode(const Preferences& p,const Display& d,char (&out)[Capacit
     return unsigned(at-out);
 }
 // Fixed, versioned format; invalid/truncated files cannot partially change preferences.
-inline bool decode(const char* data,unsigned length,const Display& d,Preferences& out,bool& modeFallback,unsigned* catalogOffset=nullptr) {
+inline bool decode(const char* data,unsigned length,const Display& d,Preferences& out,bool& modeFallback,
+                   unsigned* catalogOffset=nullptr,unsigned* nextEnhanced=nullptr) {
     if(!length || length>=Capacity)return false;
-    unsigned v[8]{},pos=0;
-    for(unsigned i=0;i<8;++i) {
-        if(i==7 && (pos==length || data[pos]!='S'))break;
+    unsigned v[9]{},pos=0;
+    for(unsigned i=0;i<9;++i) {
+        if(i>=7 && (pos==length || data[pos]!=key(i)[0]))continue;
         for(const char* k=key(i);*k;++k)if(pos==length || data[pos++]!=*k)return false;
         if(pos==length || data[pos]<'0' || data[pos]>'9')return false;
         do {
@@ -103,12 +104,13 @@ inline bool decode(const char* data,unsigned length,const Display& d,Preferences
     const bool noMode=!v[4] && !v[5] && !v[6];
     if(!noMode && (v[4]<320 || v[4]>16384 || v[5]<200 || v[5]>16384 ||
         (v[6]!=PIXEL_XRGB8888 && v[6]!=PIXEL_RGB332)))return false;
-    if(v[7]>1)return false;
+    if(v[7]>1 || v[8]>1)return false;
     Preferences p{v[1],v[2],0,v[3],v[7],v[7]};modeFallback=!noMode;
     if(d.modes)for(unsigned i=0;i<d.count;++i)if(sameMode(d.modes[i],{v[4],v[5],v[6]})) {
         p.videoMode=i;modeFallback=false;break;
     }
     if(catalogOffset){for(unsigned i=pos;i<length;++i)if(!data[i])return false;*catalogOffset=pos;}
+    if(nextEnhanced)*nextEnhanced=v[8];
     out=p;return true;
 }
 }

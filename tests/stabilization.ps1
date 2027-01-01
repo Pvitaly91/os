@@ -179,6 +179,8 @@ Run-Regression 'R03-launch-pressure' {
     Push-Location -LiteralPath $directory
     try {
         Invoke-Guest 'reg-launch' {
+            Send-Keys 'esc' 'DESKTOP READY'
+            Send-Keys 'f9' 'SHELL 1600x900x32 TASKBAR'
             Send-Keys 'home ret' 'FILES GUI READY'; Wait-Serial 'READY'
             Move-To 40 55
             for($i=2;$i -le 7;++$i) {
@@ -200,7 +202,7 @@ Run-Regression 'R03-launch-pressure' {
             Send-Keys 'home ret' 'FILES GUI READY'
             Send-Keys 'esc' 'SHELL 1600x900x32 TASKBAR'
             if($script:verdict -eq 'PASS' -and $n -lt 7){Result PASS "Explicit resource failure after $n launches; successful retry after releasing windows"}
-        } -autoGui '1600x900x32' -temporary
+        } -temporary
     } finally { Pop-Location }
 }
 

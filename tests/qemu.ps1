@@ -145,13 +145,13 @@ function Check-Memory([string]$name,[string]$seen,[int]$ramMiB) {
     Record-Result "PASS memory $name / $ramMiB MiB / managed=$total KiB / peak=$peak KiB / all blocks released"
 }
 function Check-Libraries([string]$name,[string]$seen) {
-    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0;5=0;6=0;7=0;8=0;9=0;10=0}; $opened=@{}
+    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0;5=0;6=0;7=0;8=0;9=0;10=0;11=0}; $opened=@{}
     foreach($event in ($seen -split '\r?\n')) {
         if($event -match '^LIB MAP pid=(\d+) slot=(\d+) code=(\d+) data=(\d+) ro=(\d+) rw=(\d+) users=(\d+)$') {
             $tid=[long]$Matches[1]; $slot=[int]$Matches[2];$code=[long]$Matches[3];$data=[long]$Matches[4]
             $ro=[long]$Matches[5];$rw=[long]$Matches[6];$users=[int]$Matches[7]
             $key="$slot/$tid"
-            if($slot -notin 0,1,2,3,4,5,6,7,8,9,10 -or $active.ContainsKey($key) -or
+            if($slot -notin 0,1,2,3,4,5,6,7,8,9,10,11 -or $active.ContainsKey($key) -or
                $code -lt 1MB -or ($rw -and $data -lt 1MB) -or $code%4096 -or $data%4096 -or $ro%4096 -or $rw%4096 -or
                !$ro -or (!$rw -and ($slot -lt 5 -or $data)) -or ($rw -and $data -ge $code -and $data -lt $code+$ro)) {throw "Bad library map / $event"}
             if($loaded.ContainsKey($slot)) {
@@ -189,7 +189,7 @@ function Check-Libraries([string]$name,[string]$seen) {
     if($name -eq 'windows' -and ($peak[0] -lt 3 -or $peak[1] -lt 3 -or $peak[2] -lt 3 -or $peak[3] -lt 3)){throw 'No simultaneous shared document libraries'}
     if($name -eq 'libraries' -and ($peak[0] -lt 2 -or $peak[1] -lt 2 -or $peak[2] -lt 2 -or $peak[3] -lt 2)){throw 'No shared library probe'}
     if($name -eq 'clipboard-library' -and $peak[4] -lt 2){throw 'No simultaneous Clipboard library users'}
-    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|CLIPBRD|SYSTEM|(?:FILETYPES\\)?(?:FORMAT|FMTTXT|FMTBMP|FMTPNG|FMTJPEG))\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
+    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|UIFX|CLIPBRD|SYSTEM|(?:FILETYPES\\)?(?:FORMAT|FMTTXT|FMTBMP|FMTPNG|FMTJPEG))\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
     foreach($m in [regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:SHELL|WINDOW)\.APP\r?$')) {
         $tid=$m.Groups[1].Value
         if(!$opened.ContainsKey("2/$tid")){throw "Graphics client $tid did not load GDI"}
@@ -1104,6 +1104,7 @@ if($preClipboard -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard'){throw 'Selected 
 if($preClipboardLib -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard-library'){throw 'Selected image predates clipboard library support'}
 foreach ($f in (@('kernel.bin','version.txt','diskboot.bin') + @((Get-ModuleSpecs).Name))) {
     if($preClipboard -and $f -ceq 'CLIPBRD.APP'){continue}
+    if($f -ceq 'UIFX.LIB' -and (Test-PreUiFxBuild $guest)){continue}
     if($f -ceq 'SYSTEM.LIB' -and (Test-PreSystemLibBuild $guest)){continue}
     if($preClipboardLib -and $f -ceq 'CLIPBRD.LIB'){continue}
     if($preFileOps -and $f -ceq 'FILEOPS.APP'){continue}
@@ -1719,6 +1720,10 @@ if($env:OS_QEMU_SETTINGS_MODULAR -eq '1') {
 
 
 
+if($env:OS_QEMU_STOCK_GROUP -eq 'uifx'){
+    . "$PSScriptRoot\uifx-qemu.ps1"
+    return
+}
 if($env:OS_QEMU_STOCK_GROUP -eq 'window-edges'){
     . "$PSScriptRoot\window-edges-qemu.ps1"
     return
@@ -1733,7 +1738,7 @@ if($env:OS_QEMU_STOCK_GROUP -eq 'formats'){
 }
 
 # A selected group runs on a new private fixture; no skipped group reports PASS.
-if($env:OS_QEMU_STOCK_GROUP -and $env:OS_QEMU_STOCK_GROUP -notin @('preferences','defaults','desktop','many-windows','compact-windows','display','clock','icons','associations','services','window-api','low-ram','scheduler','ring3','task-manager','syscalls','memory','ipc','clipboard','clipboard-library','fileops','recursive-fileops','transfer-manager','recycle-manager','recycle-desktop','history-manager','drag-drop','file-properties','file-search','app-registry','launcher-grid','device-manager','acpi-power','hal','apic','smp','smp-kernel','smp-subsystems','smp-shared','smp-shared-lifetime','smp-ipc','smp-sync','smp-sync-lifetime','smp-vmm','smp-files','smp-cache','system-api','smp-budget','uefi','ahci','nvme','driver-manager','dynamic-loader','plug-and-play','usb-controller','uhci-driver','ohci-driver','ehci-driver','ehci-transfers','xhci-driver','xhci-transfers','usb-hub','usb-hid','usb-storage','usb-iso','usb-storage-multi','usb-storage-gui','partitions','context-menu','files-context','multi-selection','desktop-selection','selection-pages','applications','editor','editor-clipboard','editor-clipboard-large','clipboard-history','double-click','windows','cache','storage','desktop-folder','negative','pages')){throw "Unknown stock acceptance group"}
+if($env:OS_QEMU_STOCK_GROUP -and $env:OS_QEMU_STOCK_GROUP -notin @('preferences','defaults','desktop','many-windows','compact-windows','display','clock','icons','associations','services','window-api','low-ram','ram-reserve','scheduler','ring3','task-manager','syscalls','memory','ipc','clipboard','clipboard-library','fileops','recursive-fileops','transfer-manager','recycle-manager','recycle-desktop','history-manager','drag-drop','file-properties','file-search','app-registry','launcher-grid','device-manager','acpi-power','hal','apic','smp','smp-kernel','smp-subsystems','smp-shared','smp-shared-lifetime','smp-ipc','smp-sync','smp-sync-lifetime','smp-vmm','smp-files','smp-cache','system-api','smp-budget','uefi','ahci','nvme','driver-manager','dynamic-loader','plug-and-play','usb-controller','uhci-driver','ohci-driver','ehci-driver','ehci-transfers','xhci-driver','xhci-transfers','usb-hub','usb-hid','usb-storage','usb-iso','usb-storage-multi','usb-storage-gui','partitions','context-menu','files-context','multi-selection','desktop-selection','selection-pages','applications','editor','editor-clipboard','editor-clipboard-large','clipboard-history','double-click','windows','cache','storage','desktop-folder','negative','pages')){throw "Unknown stock acceptance group"}
 function Test-StockGroup([string]$name){ return (!$env:OS_QEMU_STOCK_GROUP -or $env:OS_QEMU_STOCK_GROUP -eq $name) }
 
 function Test-SettingsPersistence {
@@ -1817,7 +1822,7 @@ function Test-ReleaseDefaults {
             Send-Keys 'esc' "SHELL $mode TASKBAR"
         } -autoGui $(if($auto){$mode}else{''})
         if ((Get-Content 'release-default-settings.log' -Raw) -match 'SETTINGS SAVE OK') { throw 'Release configuration rewritten without changes' }
-        Record-Result 'PASS release config template, automatic graphical boot, no unchanged settings writes'
+        Record-Result 'PASS release config template, selected boot mode, no unchanged settings writes'
     } finally { Pop-Location }
 }
 if(Test-StockGroup 'defaults'){
@@ -1952,6 +1957,8 @@ if(Test-StockGroup 'compact-windows'){
         Push-Location -LiteralPath $directory
         try {
             Invoke-Guest $leaf {
+                Send-Keys 'esc' 'DESKTOP READY'
+                Send-Keys 'f9' 'SHELL 1600x900x32 TASKBAR'
                 Check-Desktop 'compact-desktop' 1600 900
                 Send-Keys 'home ret' 'FILES GUI READY'; Wait-Serial 'READY'
                 Move-To 40 55
@@ -1970,7 +1977,7 @@ if(Test-StockGroup 'compact-windows'){
                 Wait-Serial 'SHELL 1600x900x32 TASKBAR'
                 Send-Keys 'home ret' 'FILES GUI READY'
                 Send-Keys 'esc' 'SHELL 1600x900x32 TASKBAR'
-            } -ramMiB $case.ram -autoGui '1600x900x32' -temporary
+            } -ramMiB $case.ram -temporary
             $serial=Get-Content "$leaf.log" -Raw
             $live=0;$peak=0
             foreach($line in $serial -split '\r?\n'){
@@ -2353,6 +2360,8 @@ Invoke-Guest 'ram-direct' {
     Wait-Serial 'READY'
     if((Read-Serial) -match '(?im)^(?:LOAD|MODULE ERROR) C:\\OS\\SYSTEM\\CLIPBRD\.APP'){throw 'Passive Files refresh launched Clipboard'}
 } -ramMiB 2 -smallVideo
+}
+if((Test-StockGroup 'low-ram') -or (Test-StockGroup 'ram-reserve')){
 Invoke-Guest 'ram-reserve' {
     # 3 MiB leaves just enough for an 800x600 window cache, but that would
     # starve Editor. Prefer direct drawing and test a real editable document.

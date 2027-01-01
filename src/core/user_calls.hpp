@@ -96,6 +96,9 @@ struct AssociationSetRequest { uint32_t name,program; };
 struct AssociationTarget { char path[AssociationTargetCapacity]; };
 struct SettingsEmbedRequest { uint32_t path,index; };
 struct SystemMode { uint32_t width,height,format; };
+// UiProfile is a scalar. Never treat a syscall error as a valid bit mask.
+constexpr uint32_t UiBootEnhanced=1, UiNextEnhanced=2, UiRendering=4, UiFailed=8;
+constexpr bool uiEnabled(uint32_t flags){return flags<16 && (flags&UiRendering)!=0;}
 // ThemeState returns bit 0 = active theme, bit 1 = startup theme.
 // ThemeSelect writes just one of those fields: bit 1 selects the startup field.
 constexpr uint32_t ThemeAurora=1, ThemeStartup=2, ThemeMask=ThemeAurora|ThemeStartup;

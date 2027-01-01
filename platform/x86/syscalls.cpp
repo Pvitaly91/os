@@ -512,14 +512,19 @@ uint32_t systemUI(Call call,uint32_t arg,const UserContext& ctx) {
         if(s.notice)for(unsigned i=0;i+1<sizeof r.notice && s.notice[i];++i)r.notice[i]=s.notice[i];
         put(arg,r);return Ok;
     }
+    case Call::UiSelect:
+        if(ctx.program!=module::Id::OtherConfig)return Denied;
+        if(arg>1)return BadArgument;
+        return selectUiProfile(arg)?Ok:Unavailable;
     case Call::ThemeSelect: {
         if(ctx.program!=module::Id::OtherConfig)return Denied;
         if(arg&~ThemeMask)return BadArgument;
         auto prefs=s.prefs;
         const bool startup=(arg&ThemeStartup)!=0;
-        auto& value=startup?prefs.startupTheme:prefs.theme;
-        if(value!=(arg&ThemeAurora)){
-            value=arg&ThemeAurora;
+        const auto value=arg&ThemeAurora;
+        if((startup?prefs.startupTheme:prefs.theme)!=value){
+            if(startup)prefs.startupTheme=value;
+            else prefs.theme=value;
             updatePreferences(prefs);
             if(!startup)refreshTheme();
         }
@@ -989,6 +994,14 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
     case Call::Ticks: return hal::ticks();
     case Call::StopRequested: return userStopping();
     case Call::ThemeState: return arg?BadArgument:themeState();
+    case Call::UiProfile: return arg?BadArgument:uiProfile();
+    case Call::UiReject: {
+        // Only a mapped, built-in rendering client can report an ABI failure.
+        LibraryView v{};
+        if(arg || ctx.program==module::Id::External || !uiClient(ctx.program,ctx.caps) ||
+           libraryInfo(module::Id::UiFx,module::Abi,v)!=Ok)return Denied;
+        uiFallback("interface");return Ok;
+    }
     case Call::Version: return Abi;
     case Call::Capabilities: return ctx.caps;
     case Call::DriverCatalog:
@@ -1067,9 +1080,20 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
     case Call::LibraryOpen: case Call::LibraryInfo: {
         LibraryRequest r;if(!request(arg,r) || !output<LibraryView>(r.out))return BadAddress;
         LibraryView view{};
-        const auto id=static_cast<module::Id>(r.module); if((ctx.caps&PanelService) && id!=module::Id::Gdi)return Denied;
+        const auto id=static_cast<module::Id>(r.module); if((ctx.caps&PanelService) && id!=module::Id::Gdi && id!=module::Id::UiFx)return Denied;
+        if(id==module::Id::UiFx && (!uiClient(ctx.program,ctx.caps) ||
+           (call==Call::LibraryOpen && !uiEnabled(uiProfile()))))return Denied;
+        if(id==module::Id::UiFx && call==Call::LibraryOpen && r.abi==module::Abi){
+            // Match the retained document surface admission policy. Direct
+            // rendering cannot consume a coverage mask without a canvas.
+            MemoryStats stats{};appMemory.stats(&stats);
+            if(stats.totalKiB<4096){uiFallback("memory");return OutOfMemory;}
+        }
         if(id==module::Id::ClipboardLib && (ctx.caps&(Ipc|Shared))!=(Ipc|Shared))return Denied;
         const auto rc=call==Call::LibraryOpen?libraryOpen(id,r.abi,view):libraryInfo(id,r.abi,view);
+        if(id==module::Id::UiFx && call==Call::LibraryOpen && r.abi==module::Abi && rc!=Ok && rc!=Interrupted)
+            uiFallback(rc==NoPeer?"missing":rc==OutOfMemory?"memory":rc==InvalidImage?"ABI":
+                       rc==BadArgument?"image":"unavailable");
         if(rc==Ok)put(r.out,view);
         return rc;
     }

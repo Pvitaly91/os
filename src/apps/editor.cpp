@@ -1,5 +1,6 @@
 #include "core/program.hpp"
 #include "apps/scroll_api.hpp"
+#include "apps/ui_theme.hpp"
 #include "text.hpp"
 #include "apps/file_open.hpp"
 #include "apps/association_api.hpp"
@@ -186,6 +187,7 @@ void character(const Editor& ed,const Layout& l,int x,int y,const char* s,size_t
     unsigned char c=remaining?(unsigned char)*s:' ';
     const auto encode=ed.graphical()?ed.api.gdi->glyph:ed.api.conio->glyph;
     uint8_t g=remaining>=2?encode(c,(uint8_t)s[1]):0;
+    if(ed.graphical() && theme::decor && remaining>=3 && c==0xe2 && uint8_t(s[1])==0x80 && uint8_t(s[2])==0x99)g=0xfa;
     char glyph[]={g ? char(g) : c>=127 ? '.' : c<32 ? ' ' : char(c),0};
     if (ed.graphical()) {
         int px=l.page.x+8+x*GUI_FONT_W,py=l.page.y+6+y*18;

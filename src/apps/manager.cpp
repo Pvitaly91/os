@@ -8,10 +8,12 @@
 #include "apps/file_icons.hpp"
 #include "apps/files_toolbar.hpp"
 #include "apps/ui_theme.hpp"
+#include "apps/ui_transition.hpp"
 #include "core/api_error.hpp"
 #include <string.h>
 #ifdef OS_USER_DOCUMENT
 #include "apps/file_clipboard_ui.hpp"
+#include "apps/user_libraries.hpp"
 #include "apps/file_properties_api.hpp"
 #include "apps/file_search_api.hpp"
 #include "core/app_registry.hpp"
@@ -75,7 +77,11 @@ struct Manager {
     FileClipboardUi clipboard;
     FileSelection selection;
     preview::Client preview;
-    bool previewEnabled=false,previewTimer=false;
+    bool previewEnabled=false;
+    unsigned timer=0,oldRow=0;
+    Transition transition;
+    PointerPulse pulse;
+    unsigned enabledTools=0;
 #endif
 };
 #ifdef OS_USER_DOCUMENT
@@ -281,7 +287,13 @@ void decimal(char (&s)[21],FileSize n) {
     do { FileSize q=n/10; temp[i++]=char('0'+unsigned(n-(q*10))); n=q; } while(n);
     unsigned j=0; while(i) s[j++]=temp[--i]; s[j]=0;
 }
-void itemIcon(const OsGdi& d,int x,int y,FileIcon kind,bool link=false) {icons::drawFileIcon(d.fill,x,y,kind,22,link);}
+void itemIcon(const OsGdi& d,int x,int y,FileIcon kind,bool link=false) {
+#ifdef OS_USER_DOCUMENT
+    user::fileIconDraw(x,y,int(kind),22,link);
+#else
+    icons::drawFileIcon(d.fill,x,y,kind,22,link);
+#endif
+}
 #ifdef OS_USER_DOCUMENT
 // Ctrl+click can leave the cursor on a deselected row. Preview only a
 // positive selection with metadata from the current directory snapshot.
@@ -363,6 +375,112 @@ void drawPreview(const Manager& m,Rect pane){
     }
 }
 #endif
+void drawRows(const Manager& m,const FileLayout& l,unsigned progress,bool partial) {
+    const auto& d=*api->gdi;const auto& p=m.list;
+    const bool light=theme::aurora();
+    const unsigned ink=theme::TextPrimary,muted=theme::TextMuted;
+    int x=l.list.x, end=x+l.list.w;
+    const bool details=l.list.w>=380,showSize=l.list.w>=308;
+    int sizeX=details?end-188:showSize?end-104:end,attrX=end-42;
+    int fsX=x+112,totalX=end-180,freeX=end-86;
+    const bool wideDrives=light && l.list.w>=430;
+    if(wideDrives){totalX=end-224;freeX=end-119;}
+    if(p.error!=Error::ok) d.caption(x+8,l.list.y+8,l.list.w-16,theme::PillErrText,m.fs.describe(p.error));
+    else if(!p.count) d.text(x+8,l.list.y+8,muted,"No items");
+    else for(unsigned i=0;i<p.rows && p.top+i<p.count;++i) {
+        Rect r=l.row(i); unsigned idx=p.top+i; bool selected=idx==p.cursor;
+#ifdef OS_USER_DOCUMENT
+        if(partial && idx!=p.cursor && idx!=m.oldRow)continue;
+        if(!p.atDrives() && m.selection.active){Path path;selected=p.path.child(p.entries[i].name,path)==Error::ok && m.selection.contains(path);}
+        if(theme::decor){
+            // Restore an opaque base first. A repeated overlay must not
+            // composite a partially covered edge onto an earlier frame.
+            const unsigned bg=light?theme::ListBg:i%2?theme::RowOdd:theme::RowEven;
+            d.paint(r,bg);
+            const unsigned strength=selected?progress:idx==m.oldRow?255-progress:0;
+            if(strength)theme::rounded(d.fill,r.x+2,r.y+1,r.w-3,r.h-2,5,gdi_mix(bg,theme::SelectedRowBg,strength));
+            if(light && p.atDrives() && i+1<p.rows)d.fill(r.x+6,r.y+r.h-1,r.w-12,1,theme::PanelBg);
+            if(idx==p.cursor)d.fill(r.x,r.y+2,3,r.h-4,theme::SelectedRowBar);
+        }else
+#endif
+        if(light){
+            if(selected)theme::rounded(d.fill,r.x+2,r.y+1,r.w-2,r.h-2,4,theme::SelectedRowBg);
+            if(p.atDrives() && i+1<p.rows)d.fill(r.x+6,r.y+r.h-1,r.w-12,1,theme::PanelBg);
+        }else{
+            d.paint(r,selected?theme::SelectedRowBg:i%2?theme::RowOdd:theme::RowEven);
+            if(selected) d.fill(r.x,r.y,3,r.h,theme::SelectedRowBar);
+        }
+        int y=r.y+(r.h-GUI_FONT_H)/2, iy=r.y+(r.h-22)/2;
+        char n[21];
+        if(p.atDrives()) {
+            const auto& drive=p.drives[idx]; char name[4]; driveName(drive.letter,name); name[2]=0;
+            itemIcon(d,x+7,iy,(p.removableMask&(1u<<(drive.letter-'A')))?FileIcon::UsbDrive:FileIcon::Drive); d.text(x+34,y,ink,name);
+            if(drive.error==Error::ok) {
+                d.text(fsX,y,ink,drive.space.type);
+                if(!details)continue;
+                const FileSize capMiB=drive.space.capacity>>20,freeMiB=drive.space.free>>20;
+                if(light){
+                    decimal(n,capMiB);
+                    d.caption(totalX,y,freeX-totalX-5,ink,n);
+                    if(wideDrives && strlen(n)<=7)d.text(totalX+int(strlen(n))*GUI_FONT_W,y,ink," MiB");
+                    decimal(n,freeMiB);
+                    d.caption(freeX,y-2,end-freeX-3,ink,n);
+                    if(wideDrives && strlen(n)<=3)d.text(freeX+int(strlen(n))*GUI_FONT_W,y-2,ink," MiB free");
+                    // One thin used-space indicator under the free count.
+                    // Scale both operands together, including on multi-TiB media.
+                    auto cap=drive.space.capacity,free=drive.space.free;
+                    if(cap && free<=cap){
+                        const int barW=end-freeX-6,barY=y+GUI_FONT_H;
+                        auto used=cap-free;
+                        while(cap>0xffffffffu){cap>>=1;used>>=1;}
+                        const auto px=ScrollBar::scale(uint32_t(used),unsigned(barW),uint32_t(cap));
+                        d.fill(freeX,barY,barW,3,theme::BarTrack);
+                        if(free<drive.space.capacity)d.fill(freeX,barY,px?int(px):1,3,theme::BarFill);
+                    }
+                    continue;
+                }
+                decimal(n,capMiB); d.caption(totalX,y,40,ink,n);
+                decimal(n,freeMiB); d.caption(freeX,y,40,ink,n);
+                // Inline teal capacity bars matching the design mockup.
+                const int barW=38,barY=r.y+(r.h-6)/2;
+                if(drive.space.capacity>0 && freeX-totalX>78){
+                    const uint32_t cap32=capMiB?uint32_t(capMiB):1u;
+                    const uint32_t free32=freeMiB<=cap32?uint32_t(freeMiB):cap32;
+                    const uint32_t used32=cap32-free32;
+                    unsigned usedPx=ScrollBar::scale(used32,unsigned(barW-2),cap32);
+                    if(used32>0 && usedPx<2)usedPx=2;
+                    theme::capacityBar(d.fill,totalX+40,barY,barW,6,usedPx);
+                    if(end-(freeX+40)>=barW+4){
+                        unsigned freePx=ScrollBar::scale(free32,unsigned(barW-2),cap32);
+                        if(free32>0 && freePx<2)freePx=2;
+                        theme::capacityBar(d.fill,freeX+40,barY,barW,6,freePx);
+                    }
+                }
+            } else d.caption(fsX,y,end-fsX-4,ink,m.fs.describe(drive.error));
+        } else {
+            const auto& entry=p.entries[i]; itemIcon(d,x+7,iy,p.icons[i],icons::isShortcut(entry));
+            d.label(x+34,y,sizeX-x-39,ink,entry.name);
+            if(!showSize)continue;
+            if(entry.directory) d.text(sizeX,y,muted,"Folder");
+            else {decimal(n,entry.size); d.caption(sizeX,y,details?145:100,ink,n);}
+            if(details){char flags[5]; attributes(entry,flags); d.text(attrX,y,muted,flags);}
+        }
+    }
+}
+#ifdef OS_USER_DOCUMENT
+void toolPulse(Manager& m,const FileLayout& l,int old=-1){
+    const auto mark=[&](int i,unsigned alpha){
+        const auto r=l.tool(i);
+        for(int j=0;j<2;++j){
+            const auto base=theme::aurora()?unsigned(theme::WindowBody):
+                theme::gradientColor(theme::PanelBg,theme::HeaderBg,33+j,36);
+            api->gdi->fill(r.x+6,r.y+r.h+1+j,r.w-12,1,gdi_mix(base,theme::SelectedRowBar,alpha));
+        }
+    };
+    if(old>=0 && m.pulse.mark!=old)mark(old,0);
+    if(m.pulse.timing.active())mark(m.pulse.mark,m.pulse.opacity(clickTicks(),theme::decor->ease));
+}
+#endif
 void drawGraphic(Manager& m) {
     const auto& d=*api->gdi; const auto& p=m.list; const auto& w=*m.window;
     api->gui->begin(m.window);
@@ -385,10 +503,15 @@ void drawGraphic(Manager& m) {
     }
 #endif
     const bool light=theme::aurora();
+#ifdef OS_USER_DOCUMENT
+    m.enabledTools=0;
+    for(int i=0;i<7;++i)if(available[i])m.enabledTools|=1u<<i;
+#endif
     if(light){
         for(int i=0;i<7;++i){
             const auto b=l.tool(i);
             const char* label=i==3 && app?(b.w<68?"Link":"Link+"):i==6 && b.w<116?"New":actions[i];
+            if(theme::decor)theme::buttonBox(d.fill,b.x+1,b.y,b.w-2,b.h,available[i]);
             files_toolbar::command(d,b,i,label,available[i]);
         }
         auto path=l.location;
@@ -482,76 +605,14 @@ void drawGraphic(Manager& m) {
         d.text(sizeX,l.header.y+4,muted,details?"Size (bytes)":"Bytes");
         if(details)d.text(attrX,l.header.y+4,muted,"Attr");
     }
-    if(p.error!=Error::ok) d.caption(x+8,l.list.y+8,l.list.w-16,theme::PillErrText,m.fs.describe(p.error));
-    else if(!p.count) d.text(x+8,l.list.y+8,muted,"No items");
-    else for(unsigned i=0;i<p.rows && p.top+i<p.count;++i) {
-        Rect r=l.row(i); unsigned idx=p.top+i; bool selected=idx==p.cursor;
 #ifdef OS_USER_DOCUMENT
-        if(!p.atDrives() && m.selection.active){Path path;selected=p.path.child(p.entries[i].name,path)==Error::ok && m.selection.contains(path);}
+    uint32_t stride=0;
+    if(m.transition.active() && !documentPixels(w,l.list,stride))m.transition.cancel();
+    const bool animate=m.transition.active();
+#else
+    constexpr bool animate=false;
 #endif
-        if(light){
-            if(selected)theme::rounded(d.fill,r.x+2,r.y+1,r.w-2,r.h-2,4,theme::SelectedRowBg);
-            if(p.atDrives() && i+1<p.rows)d.fill(r.x+6,r.y+r.h-1,r.w-12,1,theme::PanelBg);
-        }else{
-            d.paint(r,selected?theme::SelectedRowBg:i%2?theme::RowOdd:theme::RowEven);
-            if(selected) d.fill(r.x,r.y,3,r.h,theme::SelectedRowBar);
-        }
-        int y=r.y+(r.h-GUI_FONT_H)/2, iy=r.y+(r.h-22)/2;
-        char n[21];
-        if(p.atDrives()) {
-            const auto& drive=p.drives[idx]; char name[4]; driveName(drive.letter,name); name[2]=0;
-            itemIcon(d,x+7,iy,(p.removableMask&(1u<<(drive.letter-'A')))?FileIcon::UsbDrive:FileIcon::Drive); d.text(x+34,y,ink,name);
-            if(drive.error==Error::ok) {
-                d.text(fsX,y,ink,drive.space.type);
-                if(!details)continue;
-                const FileSize capMiB=drive.space.capacity>>20,freeMiB=drive.space.free>>20;
-                if(light){
-                    decimal(n,capMiB);
-                    d.caption(totalX,y,freeX-totalX-5,ink,n);
-                    if(wideDrives && strlen(n)<=7)d.text(totalX+int(strlen(n))*GUI_FONT_W,y,ink," MiB");
-                    decimal(n,freeMiB);
-                    d.caption(freeX,y-2,end-freeX-3,ink,n);
-                    if(wideDrives && strlen(n)<=3)d.text(freeX+int(strlen(n))*GUI_FONT_W,y-2,ink," MiB free");
-                    // One thin used-space indicator under the free count.
-                    // Scale both operands together, including on multi-TiB media.
-                    auto cap=drive.space.capacity,free=drive.space.free;
-                    if(cap && free<=cap){
-                        const int barW=end-freeX-6,barY=y+GUI_FONT_H;
-                        auto used=cap-free;
-                        while(cap>0xffffffffu){cap>>=1;used>>=1;}
-                        const auto px=ScrollBar::scale(uint32_t(used),unsigned(barW),uint32_t(cap));
-                        d.fill(freeX,barY,barW,3,theme::BarTrack);
-                        if(free<drive.space.capacity)d.fill(freeX,barY,px?int(px):1,3,theme::BarFill);
-                    }
-                    continue;
-                }
-                decimal(n,capMiB); d.caption(totalX,y,40,ink,n);
-                decimal(n,freeMiB); d.caption(freeX,y,40,ink,n);
-                // Inline teal capacity bars matching the design mockup.
-                const int barW=38,barY=r.y+(r.h-6)/2;
-                if(drive.space.capacity>0 && freeX-totalX>78){
-                    const uint32_t cap32=capMiB?uint32_t(capMiB):1u;
-                    const uint32_t free32=freeMiB<=cap32?uint32_t(freeMiB):cap32;
-                    const uint32_t used32=cap32-free32;
-                    unsigned usedPx=ScrollBar::scale(used32,unsigned(barW-2),cap32);
-                    if(used32>0 && usedPx<2)usedPx=2;
-                    theme::capacityBar(d.fill,totalX+40,barY,barW,6,usedPx);
-                    if(end-(freeX+40)>=barW+4){
-                        unsigned freePx=ScrollBar::scale(free32,unsigned(barW-2),cap32);
-                        if(free32>0 && freePx<2)freePx=2;
-                        theme::capacityBar(d.fill,freeX+40,barY,barW,6,freePx);
-                    }
-                }
-            } else d.caption(fsX,y,end-fsX-4,ink,m.fs.describe(drive.error));
-        } else {
-            const auto& entry=p.entries[i]; itemIcon(d,x+7,iy,p.icons[i],icons::isShortcut(entry));
-            d.label(x+34,y,sizeX-x-39,ink,entry.name);
-            if(!showSize)continue;
-            if(entry.directory) d.text(sizeX,y,muted,"Folder");
-            else {decimal(n,entry.size); d.caption(sizeX,y,details?145:100,ink,n);}
-            if(details){char flags[5]; attributes(entry,flags); d.text(attrX,y,muted,flags);}
-        }
-    }
+    drawRows(m,l,animate?38:255,false);
     char count[21]; decimal(count,p.count); d.text(l.sidebar.x+8,l.sidebar.y+l.sidebar.h-15,muted,count);
     d.text(l.sidebar.x+58,l.sidebar.y+l.sidebar.h-15,muted,p.count==1?"item":"items");
     ScrollBar{}.draw(d,l.scrollTrack(),p.count,p.rows,p.top);
@@ -573,13 +634,27 @@ void drawGraphic(Manager& m) {
     else if(e) d.label(l.status.x+6,l.status.y+4,l.status.w-12,ink,e->name);
     else d.text(l.status.x+6,l.status.y+4,muted,"Double-click an item to open");
 #ifdef OS_USER_DOCUMENT
+    if(m.pulse.timing.active())toolPulse(m,l);
     if(const auto* menu=contextMenuApi();os::menu::valid(menu) && m.clipboard.popup.depth)menu->draw(&m.clipboard.popup);
 #endif
     api->gui->present(m.window);
+#ifdef OS_USER_DOCUMENT
+    if(animate){
+        m.transition.begin(clickTicks(),15);
+        serial("UIFX FILES START\r\n");
+    }
+#endif
 }
-void draw(Manager& m) {
+void draw(Manager& m,unsigned previous=~0u) {
     if(m.window) {
 #ifdef OS_USER_DOCUMENT
+        m.transition.cancel();
+        if(theme::decor && m.window->managed && m.window->cached && !m.selection.active &&
+           m.list.error==Error::ok && previous!=m.list.cursor && previous-m.list.top<m.list.rows &&
+           previous<m.list.count && m.list.cursor-m.list.top<m.list.rows && m.list.cursor<m.list.count){
+            m.oldRow=previous;
+            m.transition.begin(clickTicks(),15);
+        }
         syncPreview(m); // replace the selection before showing the next frame
 #endif
         drawGraphic(m); return;
@@ -1162,17 +1237,45 @@ const os::app::Services* services,os::app::Session& session) {
                 if(!m.preview.pending())line("FILES PREVIEW",m.preview.result() && m.preview.status()==format::Status::Ok?
                     m.preview.result()->info.label:files_preview::explain(m.preview.status()));
             }
-            const bool pending=m.preview.pending();
-            if(m.previewTimer!=pending){
-                if(user::invoke(user::Call::DocRefreshTimer,pending)==user::Ok)m.previewTimer=pending;
-                else {m.previewEnabled=false;m.previewTimer=false;m.status="Preview timer unavailable";draw(m);}
+            const unsigned timer=m.transition.active() || m.pulse.timing.active()?2:m.preview.pending()?1:0;
+            if(m.timer!=timer){
+                if(user::invoke(user::Call::DocRefreshTimer,timer)==user::Ok)m.timer=timer;
+                else {
+                    if(timer!=2){m.previewEnabled=false;m.status="Preview timer unavailable";}
+                    m.pulse={};user::invoke(user::Call::DocRefreshTimer,0);m.timer=0;draw(m);
+                }
             }
         }
 #endif
         Pointer pointer{};
         int k=m.window ? api->event(&pointer) : session.mode.width ? api->conio->event(&pointer) : get_key();
 #ifdef OS_USER_DOCUMENT
-        if(m.window && k==K_TASK_REFRESH)continue; // timers are not user clicks
+        // Resolve pending decoration before a new action can open a modal
+        // loop or transfer focus. Pointer motion does not restart the timer.
+        const bool interrupt=m.timer==2 && k!=K_TASK_REFRESH && k!=K_UP && k!=K_DOWN &&
+                             k!=K_HOME && k!=K_END && (k!=K_POINTER || pointer.pressed);
+        if(interrupt){user::invoke(user::Call::DocRefreshTimer,0);m.timer=0;}
+        if(m.window && (k==K_TASK_REFRESH || interrupt)){
+            if(m.transition.active() || m.pulse.timing.active()){
+                if(interrupt){
+                    const auto now=clickTicks();m.transition.finishAt(now);m.pulse.timing.finishAt(now);
+                }
+                const bool rows=m.transition.active();
+                const FileLayout layout(m);
+                api->gui->overlay(m.window);
+                uint32_t stride=0;
+                if(documentPixels(native,layout.list,stride)){
+                    if(rows){
+                        const unsigned alpha=m.transition.sample(clickTicks(),theme::decor->ease);
+                        drawRows(m,layout,38+217*alpha/255,true);
+                    }
+                    toolPulse(m,layout);
+                    api->gui->present(m.window);
+                    if(rows)serial(m.transition.active()?"UIFX FILES FRAME\r\n":"UIFX FILES END\r\n");
+                }else {m.pulse={};draw(m);}
+            }
+            if(k==K_TASK_REFRESH)continue; // timers are not user clicks
+        }
 #endif
         const auto mask=m.fs.mountedMask();
         if(mask!=mounted){
@@ -1271,6 +1374,22 @@ const os::app::Services* services,os::app::Session& session) {
                 }
             }
             int op=menuCommand?GUI_PASS:api->gui->input(&native,k,&pointer);
+#ifdef OS_USER_DOCUMENT
+            if(theme::decor && native.cached && native.managed && !native.capture &&
+               k==K_POINTER && !m.clipboard.popup.depth && (op==GUI_PASS || op==GUI_HANDLED)){
+                FileLayout l(m);
+                int hit=-1;
+                for(int i=0;i<7;++i)if((m.enabledTools&(1u<<i)) && l.tool(i).contains(pointer.x,pointer.y))hit=i;
+                const int old=m.pulse.timing.active()?m.pulse.mark:-1;
+                if((hit!=m.pulse.hover || pointer.pressed&1) && m.pulse.point(hit,pointer.pressed&1,clickTicks())){
+                    api->gui->overlay(m.window);uint32_t stride=0;
+                    if(documentPixels(native,l.toolbar,stride)){
+                        toolPulse(m,l,old);
+                        api->gui->present(m.window);
+                    }else {m.pulse={};draw(m);}
+                }
+            }
+#endif
             if (op==GUI_HANDLED) {
                 if(k==K_POINTER && (pointer.pressed&1))clicks.reset();
                 continue;
@@ -1564,8 +1683,10 @@ const os::app::Services* services,os::app::Session& session) {
             serial("READY\r\n");
             continue;
         }
+        const auto previous=p.cursor,oldTop=p.top;
         handle(m,k,&pointer);
-        draw(m);
+        const bool navigate=k==K_POINTER || k==K_UP || k==K_DOWN || k==K_HOME || k==K_END;
+        draw(m,navigate && p.top==oldTop?previous:~0u);
     }
 }
 #ifdef OS_USER_DOCUMENT

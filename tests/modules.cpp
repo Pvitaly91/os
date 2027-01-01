@@ -20,6 +20,7 @@
 #include "graphics/console.h"
 #include "fs/fat.hpp"
 #include "host/image.hpp"
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +79,40 @@ void moduleTests() {
         char legacy[config::Capacity];p.startupTheme=1;
         bytes=config::encode(p,d,legacy);
         REQUIRE(config::decode(legacy,bytes,d,p,fallback) && p.theme==1 && p.startupTheme==1);
+        // The optional setting is stored outside Preferences. Client-facing
+        // word offsets and the old Settings/System wire ABI remain unchanged.
+        static_assert(sizeof(Preferences)==24 && offsetof(Preferences,theme)==16 &&
+                      offsetof(Preferences,startupTheme)==20,"legacy preference layout");
+        unsigned enhanced=1;
+        REQUIRE(config::decode(legacy,bytes,d,p,fallback,nullptr,&enhanced) && !enhanced);
+        bytes=config::encode(p,d,legacy,1);
+        memcpy(legacy+bytes,config::DefaultCatalog,sizeof(config::DefaultCatalog)-1);
+        unsigned off=0;
+        REQUIRE(config::decode(legacy,bytes+sizeof(config::DefaultCatalog)-1,d,p,fallback,&off,&enhanced));
+        REQUIRE(off==bytes && enhanced==1 && p.theme==1 && p.startupTheme==1 && !p.startupGraphics);
+        legacy[bytes-2]='2';
+        REQUIRE(!config::decode(legacy,bytes,d,p,fallback,nullptr,&enhanced) && enhanced==1);
+        auto otherConfig=[&](const char* s){
+            return config::decodePart(config::OtherPart,s,unsigned(strlen(s)),d,p,refresh,fallback,&enhanced);
+        };
+        REQUIRE(otherConfig("Version=1\nAccent=2\nStartGraphics=1\n") && !enhanced);
+        REQUIRE(otherConfig("Version=1\r\nAccent=1\r\nStartGraphics=0\r\nEnhancedUI=1\r\n") && enhanced && !p.theme);
+        REQUIRE(otherConfig("Version=1\nAccent=1\nStartGraphics=0\nStartupTheme=1\n") && !enhanced && p.theme);
+        for(unsigned profile=0;profile<=1;++profile) {
+            const auto before=p;
+            bytes=config::encodePart(config::OtherPart,p,d,other,profile);
+            REQUIRE(bytes<sizeof other);
+            REQUIRE(config::decodePart(config::OtherPart,other,bytes,d,p,refresh,fallback,&enhanced));
+            REQUIRE(enhanced==profile && config::same(before,p) && p.theme==1);
+        }
+        const auto saved=p;
+        REQUIRE(!otherConfig("Version=1\nAccent=2\nStartGraphics=1\nStartupTheme=0\nEnhancedUI=2\n"));
+        REQUIRE(!otherConfig("Version=1\nAccent=2\nStartGraphics=1\nEnhancedUI=0\nEnhancedUI=1\n"));
+        REQUIRE(!otherConfig("Version=1\nAccent=2\nStartGraphics=1\nEnhancedUI=0"));
+        REQUIRE(!otherConfig("Version=1\nAccent=2\nStartGraphics=1\nEnhancedUI=bad\n"));
+        REQUIRE(enhanced==1 && config::same(p,saved) && p.theme==saved.theme);
+        REQUIRE(config::decodePart(config::TasksPart,"Version=1\nRefreshMs=500\n",24,d,p,refresh,fallback,&enhanced));
+        REQUIRE(enhanced==1 && refresh==500);
         REQUIRE(read(config::TasksPart,"Version=1\nRefreshMs=500\n") && refresh==500);
         REQUIRE(!read(config::TasksPart,"Version=1\nRefreshMs=0\n") && refresh==500);
         char data[128];auto n=config::encodePart(config::MousePart,p,d,data);
@@ -176,7 +211,8 @@ void moduleTests() {
         const char* names[]={"","DRIVERS","LIBS","APPS","SYSTEM","TOOLS","APPS\\SETTINGS","LIBS\\FILETYPES"};
         REQUIRE(std::string(spec.path)==std::string("C:\\OS\\")+names[unsigned(folder)]+"\\"+spec.name);
     }
-    REQUIRE(folders[1]==8 && folders[2]==6 && folders[3]==4 && folders[4]==12 && folders[5]==7 && folders[6]==9 && folders[7]==5);
+    REQUIRE(folders[1]==8 && folders[2]==7 && folders[3]==4 && folders[4]==12 && folders[5]==7 && folders[6]==9 && folders[7]==5);
+    REQUIRE(m::location(Id::UiFx)==m::Folder::LIBS && !m::formatLibrary(Id::UiFx));
     {
         using namespace os::user;
         PanelRequest q{1,800,600,PIXEL_XRGB8888,0,0,uint32_t(Action::Shell),-1,-1};
@@ -501,6 +537,30 @@ bool pixels,heard,windowOpen;
 BlockDevice* systemDisk;
 int (*realSync)(void*);
 unsigned shutdownKeys,failedSyncs;
+unsigned profileSyncs;
+int failFirstProfileSync(void* context) {
+    return ++profileSyncs==1?-1:realSync(context);
+}
+void checkProfileSave() {
+    // Inject a failed FAT32 settings replacement while the real session is
+    // active. Only a confirmed save may change the requested reboot profile.
+    REQUIRE(!uiProfile() && !selectUiProfile(2));
+    Path p;REQUIRE(Path::parse(config::paths[config::OtherPart],p)==Error::ok);
+    auto diskProfile=[&](){
+        char data[128];size_t got=0;
+        REQUIRE(kernelFiles()->read(p,data,sizeof data,got)==Error::ok);
+        return std::string(data,got);
+    };
+    const auto old=diskProfile();
+    systemDisk->sync=failFirstProfileSync;
+    REQUIRE(!selectUiProfile(1));
+    systemDisk->sync=realSync;
+    REQUIRE(profileSyncs && preferencesSaveFailed() && !uiProfile() && diskProfile()==old);
+    REQUIRE(selectUiProfile(1) && !preferencesSaveFailed() && uiProfile()==user::UiNextEnhanced);
+    REQUIRE(diskProfile()=="Version=1\nAccent=0\nStartGraphics=0\nStartupTheme=0\nEnhancedUI=1\n");
+    REQUIRE(selectUiProfile(0) && !uiProfile());
+    REQUIRE(diskProfile()=="Version=1\nAccent=0\nStartGraphics=0\nStartupTheme=0\nEnhancedUI=0\n");
+}
 int failOneShutdown(void*) {
     REQUIRE(shutdownKeys==1 && !failedSyncs);
     ++failedSyncs;
@@ -511,6 +571,7 @@ const int keys[]={K_DOWN,K_ENTER,K_F3,'h','e','l','l','o','.','t','x','t',K_ENTE
                   K_F9,K_F6,K_POINTER,K_POINTER,K_POINTER,K_POINTER,'4',K_ESC,K_ENTER,K_F4,K_ESC,K_ESC,K_ESC, K_F10,K_F10};
 int event(Pointer* p) {
     REQUIRE(step<sizeof(keys)/sizeof(keys[0]));
+    if(!step)checkProfileSave();
     int key=keys[step++];
     if (key==K_POINTER) {
         REQUIRE(p && pixels);
@@ -580,7 +641,7 @@ Code load(Files&,Id id) {
     case Id::ClipboardLib: return nullptr;
     case Id::SystemLib: return nullptr;
     case Id::Format: case Id::FmtTxt: case Id::FmtBmp: case Id::FmtPng: case Id::FmtJpeg:
-    case Id::Preview: return nullptr;
+    case Id::UiFx: case Id::Preview: return nullptr;
     case Id::Home: return reinterpret_cast<Code>(desktop_main);
     case Id::Manager: return reinterpret_cast<Code>(manager_main);
     case Id::Editor: return reinterpret_cast<Code>(editor_main);
@@ -604,6 +665,11 @@ void sessionTest(bool write) {
             Path p;
             REQUIRE(fs.mount('C',a)==Error::ok);
             REQUIRE(Path::parse("C:/OS",p)==Error::ok && fs.mkdir(p)==Error::ok);
+            REQUIRE(Path::parse(config::Directory,p)==Error::ok && fs.mkdir(p)==Error::ok);
+            const std::string catalogue=std::string(config::CatalogHeader)+config::DefaultCatalog;
+            REQUIRE(Path::parse(config::PathName,p)==Error::ok && fs.create(p,catalogue.data(),catalogue.size())==Error::ok);
+            constexpr char oldOther[]="Version=1\nAccent=0\nStartGraphics=0\n";
+            REQUIRE(Path::parse(config::paths[config::OtherPart],p)==Error::ok && fs.create(p,oldOther,sizeof oldOther-1)==Error::ok);
             REQUIRE(Path::parse("C:/OS/APPS",p)==Error::ok && fs.mkdir(p)==Error::ok);
             REQUIRE(Path::parse("C:/OS/APPS/Settings",p)==Error::ok && fs.mkdir(p)==Error::ok);
             REQUIRE(Path::parse("C:/OS/SYSTEM",p)==Error::ok && fs.mkdir(p)==Error::ok);

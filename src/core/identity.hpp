@@ -22,7 +22,7 @@ constexpr Folder location(Id id) {
 }
 // Only these libraries have a user-safe callback ABI and preserved fixups.
 // Stable slots are architecture-local virtual addresses, never caller-supplied.
-constexpr unsigned UserLibraryCount=11;
+constexpr unsigned UserLibraryCount=12;
 constexpr unsigned userLibrarySlot(Id id) {
     switch(id) {
     case Id::Conio:return 0;
@@ -36,10 +36,11 @@ constexpr unsigned userLibrarySlot(Id id) {
     case Id::FmtBmp:return 8;
     case Id::FmtPng:return 9;
     case Id::FmtJpeg:return 10;
+    case Id::UiFx:return 11;
     default:return UserLibraryCount;
     }
 }
-constexpr bool formatLibrary(Id id){return userLibrarySlot(id)>=6 && userLibrarySlot(id)<UserLibraryCount;}
+constexpr bool formatLibrary(Id id){return location(id)==Folder::FILETYPES;}
 // Only these two legacy interfaces also have a supervisor entry point.
 constexpr bool residentLibrary(Id id){return id==Id::Conio || id==Id::Tui;}
 constexpr bool userLibrary(Id id) {return userLibrarySlot(id)<UserLibraryCount;}

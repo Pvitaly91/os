@@ -51,6 +51,9 @@ void publishFileChange(char drive){
     changes.publish(drive);
 }
 Preferences attemptedPrefs{};
+// These are session policy, not fields of the legacy app-facing Preferences.
+unsigned uiBoot,uiNext,uiAttempted;
+bool uiFailed;
 bool configurationFailed;
 bool splitConfiguration;
 unsigned pendingConfig,refreshMs=1000;
@@ -604,6 +607,25 @@ int os::pollWindowInput(uint32_t pid,Pointer& p) {
     return gui->route(pid,k,&p)?k:-1;
 }
 
+unsigned os::uiProfile(){
+    const bool graphic=current && current->mode.width && current->mode.format==PIXEL_XRGB8888;
+    return (uiBoot?user::UiBootEnhanced:0u) | (uiNext?user::UiNextEnhanced:0u) |
+        (graphic && uiBoot && !uiFailed?user::UiRendering:0u) | (uiFailed?user::UiFailed:0u);
+}
+void os::uiFallback(const char* reason){
+    if(!uiBoot || uiFailed)return;
+    uiFailed=true;
+    line("UIFX FALLBACK BASIC ",reason);
+}
+bool os::selectUiProfile(unsigned next){
+    if(!current || next>1)return false;
+    const unsigned previous=uiNext;
+    uiNext=next;
+    if(persistPreferences(current->prefs,true))return true;
+    // A failed request must not turn into an implicit success on leaving Settings.
+    uiNext=previous;
+    return false;
+}
 unsigned os::themeState(){
     return current ? current->prefs.theme | (current->prefs.startupTheme<<1) : 0;
 }
@@ -721,10 +743,10 @@ bool os::persistPreferences(const app::Preferences& p,bool retry) {
         unsigned changedParts=0;
         if(p.videoMode!=attemptedPrefs.videoMode)changedParts|=1u<<DisplayPart;
         if(p.pointerSpeed!=attemptedPrefs.pointerSpeed)changedParts|=1u<<MousePart;
-        if(p.accent!=attemptedPrefs.accent || p.startupGraphics!=attemptedPrefs.startupGraphics || p.startupTheme!=attemptedPrefs.startupTheme)changedParts|=1u<<OtherPart;
-        const unsigned mask=changedParts|(retry?pendingConfig:0);attemptedPrefs=p;
+        if(uiAttempted!=uiNext || p.accent!=attemptedPrefs.accent || p.startupGraphics!=attemptedPrefs.startupGraphics || p.startupTheme!=attemptedPrefs.startupTheme)changedParts|=1u<<OtherPart;
+        const unsigned mask=changedParts|(retry?pendingConfig:0);attemptedPrefs=p;uiAttempted=uiNext;
         for(unsigned i=0;i<PartCount;++i)if(mask&(1u<<i)){
-            char data[128];const auto bytes=encodePart(Part(i),p,devices.display,data);
+            char data[128];const auto bytes=encodePart(Part(i),p,devices.display,data,uiNext);
             Path path;Path::parse(paths[i],path);
             Error e=files->save(path,data,bytes);
             if(e==Error::notFound)e=files->create(path,data,bytes);
@@ -736,10 +758,10 @@ bool os::persistPreferences(const app::Preferences& p,bool retry) {
         }
         configurationFailed=pendingConfig!=0;return !configurationFailed;
     }
-    if(config::same(p,attemptedPrefs) && !(retry && configurationFailed))return !configurationFailed;
-    attemptedPrefs=p;
+    if(uiAttempted==uiNext && config::same(p,attemptedPrefs) && !(retry && configurationFailed))return !configurationFailed;
+    attemptedPrefs=p;uiAttempted=uiNext;
     Path path;Path::parse(config::PathName,path);
-    char data[config::Capacity];auto bytes=config::encode(p,devices.display,data);
+    char data[config::Capacity];auto bytes=config::encode(p,devices.display,data,uiNext);
     const auto suffix=strlen(loadedCatalog);
     memcpy(data+bytes,loadedCatalog,suffix);bytes+=unsigned(suffix);
     Error e=files->save(path,data,bytes);
@@ -786,6 +808,7 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
     if (platform.tasks) api.tasks=&platform.tasks->api;
     api.interruptStats=platform.interrupts ? platform.interrupts->stats : nullptr;
     session.prefs=config::defaults();
+    uiNext=uiBoot=uiAttempted=0;uiFailed=false;
     {
         Path path;Path::parse(config::PathName,path);
         char data[config::Capacity];size_t got=0;bool fallback=false;unsigned offset=0;
@@ -803,17 +826,19 @@ int os::runSession(const Platform& platform,const DriveMount* mounts,size_t coun
             for(unsigned i=0;i<config::PartCount;++i){
                 Path::parse(config::paths[i],path);size_t n=0;bool modeFallback=false;
                 auto rc=fs.read(path,data,sizeof data,n);
-                if(rc!=Error::ok || !config::decodePart(config::Part(i),data,unsigned(n),devices.display,session.prefs,refreshMs,modeFallback))line("SETTINGS CONFIG DEFAULT ",config::names[i]);
+                if(rc!=Error::ok || !config::decodePart(config::Part(i),data,unsigned(n),devices.display,session.prefs,refreshMs,modeFallback,&uiNext))line("SETTINGS CONFIG DEFAULT ",config::names[i]);
                 else {line("SETTINGS CONFIG LOAD ",config::names[i]);fallback|=modeFallback;}
             }
             machine->log(fallback?"SETTINGS LOAD MODE FALLBACK\r\n":"SETTINGS LOAD OK\r\n");
-        } else if(status==Error::ok && config::decode(data,unsigned(got),devices.display,session.prefs,fallback,&offset)) {
+        } else if(status==Error::ok && config::decode(data,unsigned(got),devices.display,session.prefs,fallback,&offset,&uiNext)) {
             if(got>offset){memset(loadedCatalog,0,sizeof loadedCatalog);memcpy(loadedCatalog,data+offset,got-offset);}
             machine->log(fallback?"SETTINGS LOAD MODE FALLBACK\r\n":"SETTINGS LOAD OK\r\n");
         }
         else if(status!=Error::notFound)machine->log("SETTINGS LOAD DEFAULTS\r\n");
         theme::select(session.prefs.theme);
         machine->log(session.prefs.theme?"THEME BOOT AURORA\r\n":"THEME BOOT DUSK\r\n");
+        uiBoot=uiAttempted=uiNext;
+        machine->log(uiBoot?"UI BOOT ENHANCED\r\n":"UI BOOT BASIC\r\n");
         attemptedPrefs=session.prefs;configurationFailed=false;
     }
         {

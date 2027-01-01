@@ -24,6 +24,8 @@ bool surfaceActive,atlasReady;
 // the document image within its 96 KiB slot as toolbar artwork grows.
 uint8_t* glyphAtlas;
 bool loadAtlas(){
+    // The enhanced atlas is already backed by the read-only UIFX mapping.
+    if(theme::decor)return true;
     if(!glyphAtlas)glyphAtlas=static_cast<uint8_t*>(unifiedAllocate(SurfaceFontBytes));
     return glyphAtlas && invoke(Call::SurfaceFont,address(glyphAtlas))==Ok &&
            gdi.fontRows(glyphAtlas,SurfaceFontBytes);
@@ -200,6 +202,7 @@ bool startSketch(module::Id id){return id==module::Id::Window && invoke(Call::Do
 const TaskApi tasks{current,nullptr,launch,startSketch,startWindow,nullptr};
 Display systemDisplay{};
 VideoMode modes[SystemModeCount];
+void screenLabel(int x,int y,unsigned rgb,const char* s){gdi.draw.label(x,y,16384,rgb,s);}
 void screenFill(int x,int y,int w,int h,unsigned rgb){call(Call::VideoFill,FillRequest{x,y,w,h,rgb});}
 void screenText(int x,int y,unsigned rgb,const char* s){call(Call::VideoText,TextRequest{x,y,rgb,address(s)});}
 int panel(const Services*,Bar& bar){
@@ -376,7 +379,7 @@ void runSystem(ProgramMain main,module::Id program) {
             }
             else {surfaceRelease(SurfaceDesktop,view.token);gdi.surface(nullptr);gdi.clip({0,0,int(r.mode.width),int(r.mode.height)});}
         }
-        systemDisplay.fill=gdi.draw.fill;systemDisplay.text=gdi.draw.text;api.gdi=&gdi.draw;api.panel=panel;
+        systemDisplay.fill=gdi.draw.fill;systemDisplay.text=theme::decor?screenLabel:gdi.draw.text;api.gdi=&gdi.draw;api.panel=panel;
         // The desktop uses the same Ring 3 widget table without a document
         // geometry broker. Only the existing owned desktop surface is drawn.
         if(!openGui(gdi.draw,nullptr,gui)){gui={};logText("SHELL CONTEXT MENU UNAVAILABLE\r\n");}

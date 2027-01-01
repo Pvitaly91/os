@@ -5,6 +5,7 @@
 #include "core/user_gdi.h"
 #include "core/user_gui.hpp"
 #include "core/clipboard_api.hpp"
+#include "apps/ui_theme.hpp"
 namespace os::user {
 inline uint32_t libraryOpen(module::Id id,LibraryView& out,uint32_t abi=module::Abi) {
     const LibraryRequest r{uint32_t(id),abi,address(&out)};
@@ -24,15 +25,49 @@ inline bool openConio(const ConioHost& host,OsConio& out) {
     return libraryOpen(module::Id::Conio,v)==Ok && validLibrary(v,module::Id::Conio) &&
         reinterpret_cast<ConioStart>(v.entry)(&host,&out) && conio_valid(&out);
 }
+// Each client owns its own table. LibraryOpen pins the read-only image until
+// process exit. No service receives a callback or a pointer to the atlas.
+inline UiFx effects{};
+inline GdiDecor decoration{};
+inline bool checkedEffects=false;
+inline FileIconDraw fileIconDraw=nullptr;
+inline const UiFx* openEffects() {
+    if(checkedEffects)return uifx_valid(&effects)?&effects:nullptr;
+    checkedEffects=true;
+    if(!uiEnabled(invoke(Call::UiProfile)))return nullptr;
+    LibraryView v{};
+    if(libraryOpen(module::Id::UiFx,v)!=Ok)return nullptr;
+    effects={OS_UIFX_ABI,sizeof(UiFx)};
+    const auto inside=[&](auto fn){
+        const auto p=reinterpret_cast<uint32_t>(fn);
+        return p>=v.base && p-v.base>=4096 && p-v.base<v.readOnlyBytes;
+    };
+    if(validLibrary(v,module::Id::UiFx) && reinterpret_cast<UiFxStart>(v.entry)(&effects) &&
+        uifx_valid(&effects) && inside(effects.glyph) && inside(effects.icon) &&
+        inside(effects.corner) && inside(effects.ease))return &effects;
+    effects={};invoke(Call::UiReject);return nullptr;
+}
 inline bool openGdi(const GdiHost* host,UserGdi& out) {
     LibraryView v{};out={OS_USER_GDI_ABI,sizeof(UserGdi)};
-    return libraryOpen(module::Id::Gdi,v)==Ok && validLibrary(v,module::Id::Gdi) &&
-        reinterpret_cast<UserGdiStart>(v.entry)(host,&out) && user_gdi_valid(&out);
+    if(libraryOpen(module::Id::Gdi,v)!=Ok || !validLibrary(v,module::Id::Gdi))return false;
+    const auto start=reinterpret_cast<UserGdiStart>(v.entry);
+    app::theme::decor=nullptr;
+    if(const auto* fx=openEffects()){
+        GdiHostFx req{{OS_GDI_FX_HOST,sizeof(GdiHostFx),host?host->fill:nullptr,host?host->text:nullptr},fx,&decoration};
+        if(start(&req.base,&out) && user_gdi_valid(&out) && gdi_decor_valid(&decoration)){
+            app::theme::decor=&decoration;
+            return true;
+        }
+        effects={};invoke(Call::UiReject);out={OS_USER_GDI_ABI,sizeof(UserGdi)};
+    }
+    return start(host,&out) && user_gdi_valid(&out);
 }
 inline bool openGui(const OsGdi& graphics,const GuiClientHost* host,UserGui& out) {
     LibraryView v{};out={OS_USER_GUI_ABI,sizeof(UserGui)};
+    GuiClientHostFx req{host?*host:GuiClientHost{},app::theme::decor,&fileIconDraw};
+    req.base.abi=GuiFxHost;req.base.bytes=sizeof(req);
     return libraryOpen(module::Id::Gui,v)==Ok && validLibrary(v,module::Id::Gui) &&
-        reinterpret_cast<UserGuiStart>(v.entry)(&graphics,host,&out) && userGuiValid(out);
+        reinterpret_cast<UserGuiStart>(v.entry)(&graphics,&req.base,&out) && userGuiValid(out) && fileIconDraw;
 }
 inline bool openTui(const OsConio& conio,OsTui& out) {
     LibraryView v{};out={OS_TUI_ABI,sizeof(OsTui)};

@@ -1,9 +1,11 @@
 #pragma once
+#include "core/gdi_fx.h"
 
 // Each image refreshes its selection at paint boundaries. Widgets need no
 // system calls or palette allocations.
 namespace os::app::theme {
 inline bool lightTheme=false;
+inline const GdiDecor* decor=nullptr;
 // One relative call per lookup avoids a relocation per widget in IA-32 images.
 #ifdef _MSC_VER
 __declspec(noinline)
@@ -121,23 +123,25 @@ inline void outline(Fill fill,int x,int y,int w,int h,unsigned c) {
     hline(fill,x,y,w,c);hline(fill,x,y+h-1,w,c);
     vline(fill,x,y,h,c);vline(fill,x+w-1,y,h,c);
 }
+inline unsigned gradientColor(unsigned top,unsigned bot,int j,int h){
+    const int steps=h>1?h-1:1;
+    unsigned rgb=0;
+    for(int sh=0;sh<=16;sh+=8){
+        const int a=int((top>>sh)&255),b=int((bot>>sh)&255);
+        rgb|=unsigned(a+(b-a)*j/steps)<<sh;
+    }
+    return rgb;
+}
 template<class Fill>
 inline void gradientV(Fill fill,int x,int y,int w,int h,unsigned top,unsigned bot) {
     if(w<=0||h<=0)return;
-    const int steps=h>1?h-1:1;
-    for(int j=0;j<h;++j){
-        unsigned rgb=0;
-        for(int sh=0;sh<=16;sh+=8){
-            const int a=int((top>>sh)&255),b=int((bot>>sh)&255);
-            rgb|=unsigned(a+(b-a)*j/steps)<<sh;
-        }
-        fill(x,y+j,w,1,rgb);
-    }
+    for(int j=0;j<h;++j)fill(x,y+j,w,1,gradientColor(top,bot,j,h));
 }
 // Paint just the corner scanlines and a single rectangle for the center.
 template<class Fill>
 inline void rounded(Fill fill,int x,int y,int w,int h,int radius,unsigned c) {
     if(w<=0 || h<=0)return;
+    if(decor && radius>=4 && decor->rounded(x,y,w,h,c))return;
     int r=radius;
     if(r>w/2)r=w/2;
     if(r>h/2)r=h/2;
@@ -169,7 +173,7 @@ inline void navigation(Fill fill,int x,int y,int w,int h){
 template<class Fill>
 inline void buttonBox(Fill fill,int x,int y,int w,int h,bool enabled,bool active=false) {
     if(w<4||h<4)return;
-    if(aurora()){
+    if(aurora() || decor){
         rounded(fill,x,y,w,h,5,!enabled?BtnDisabledBorder:active?SelectedNavBorder:BtnBorder);
         rounded(fill,x+1,y+1,w-2,h-2,4,!enabled?BtnDisabledBg:active?BtnActiveBg:BtnBg);
         return;

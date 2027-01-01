@@ -35,6 +35,9 @@ void numbers(){
     CHECK(Abi==36 && os::module::Abi==38 && unsigned(Call::Capabilities)==10);
     uint32_t hash=2166136261u;
     for(auto e:entries){
+        if(e.call==Call::UiProfile){CHECK(uint32_t(e.call)==0x0c15u && e.capability==Basic);continue;}
+        if(e.call==Call::UiSelect){CHECK(uint32_t(e.call)==0x0c16u && e.capability==SystemUI);continue;}
+        if(e.call==Call::UiReject){CHECK(uint32_t(e.call)==0x0c17u && e.capability==Basic);continue;}
         if(e.call==Call::ThemeState){CHECK(uint32_t(e.call)==0x0c13u && e.capability==Basic);continue;}
         if(e.call==Call::ThemeSelect){CHECK(uint32_t(e.call)==0x0c14u && e.capability==SystemUI);continue;}
         if(e.call==Call::DocRefreshTimer){CHECK(uint32_t(e.call)==0x0a15u && e.capability==Documents);continue;}
@@ -80,7 +83,7 @@ void numbers(){
         CHECK(requiredCapability(e.call)==e.capability);
         CHECK(e.capability && !(e.capability&(e.capability-1)));
     }
-    CHECK(sizeof(entries)/sizeof(entries[0])==153 && hash==0x467275cfu);
+    CHECK(sizeof(entries)/sizeof(entries[0])==156 && hash==0x467275cfu);
     for(uint32_t n=0;n<=0x1300;++n){
         uint32_t mask=0;unsigned matches=0;
         for(auto e:entries)if(uint32_t(e.call)==n){++matches;mask=e.capability;}
@@ -101,6 +104,11 @@ void policy(){
     CHECK(programCapabilities(Id::Manager,true)==(Basic|ReadFiles|WriteFiles|Documents|Surfaces|Ipc|Shared));
     CHECK(programCapabilities(Id::Preview,false)==(Basic|ReadFiles|Ipc|Shared));
     CHECK(os::module::lazyService(Id::Preview) && !os::module::foregroundProgram(Id::Preview) && !os::module::independentProgram(Id::Preview));
+    CHECK(os::module::userLibrarySlot(Id::UiFx)==11 && !os::module::formatLibrary(Id::UiFx));
+    CHECK(os::module::location(Id::UiFx)==os::module::Folder::LIBS && !os::module::residentLibrary(Id::UiFx));
+    CHECK(uiClient(Id::Manager,programCapabilities(Id::Manager,true)) && uiClient(Id::Taskbar,programCapabilities(Id::Taskbar,false)));
+    CHECK(!uiClient(Id::Preview,programCapabilities(Id::Preview,false)) && !uiClient(Id::Manager,Basic));
+    CHECK(!uiEnabled(Invalid) && !uiEnabled(UiBootEnhanced|UiFailed) && uiEnabled(UiBootEnhanced|UiRendering));
     unsigned slot=6;
     for(auto id:{Id::Format,Id::FmtTxt,Id::FmtBmp,Id::FmtPng,Id::FmtJpeg}){
         CHECK(os::module::userLibrary(id) && !os::module::residentLibrary(id));
@@ -127,7 +135,7 @@ void policy(){
         for(auto e:entries)if(e.capability==Basic){
             bool safe=e.call==Call::Exit||e.call==Call::Current||e.call==Call::Log||e.call==Call::Version||e.call==Call::Capabilities;
             CHECK(serviceBasicAllowed(caps,e.call,false)==safe);
-            CHECK(serviceBasicAllowed(caps,e.call,true)==(safe||(i==0&&(e.call==Call::LibraryOpen||e.call==Call::LibraryInfo||e.call==Call::ThemeState))));
+            CHECK(serviceBasicAllowed(caps,e.call,true)==(safe||(i==0&&(e.call==Call::LibraryOpen||e.call==Call::LibraryInfo||e.call==Call::ThemeState||e.call==Call::UiProfile||e.call==Call::UiReject))));
         }
     }
 }

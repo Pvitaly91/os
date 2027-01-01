@@ -1,5 +1,6 @@
 #include "core/gui_api.h"
 #include "core/user_gdi.h"
+#include "apps/ui_transition.hpp"
 #include "core/user_gui.hpp"
 #include "fs/files.hpp"
 #include <cstring>
@@ -182,7 +183,89 @@ void fileDialogs(const os::user::UserGui& gui) {
     REQUIRE(run(FileOpen,"D:\\Image.PNG",{K_ENTER},"Images","png;jpg")==FileDialogAccept && std::string(result.path)=="D:\\Image.PNG");
     REQUIRE(run(FileOpen,nullptr,{K_DOWN,K_ENTER,K_ESC})==FileDialogCancel);
 }
+static void effectsTest(){
+    using namespace os::user;
+    static uint8_t coverage[44*44];
+    static std::vector<unsigned> codes;
+    std::fill_n(coverage,sizeof coverage,128);
+    UiFx fx{OS_UIFX_ABI,sizeof(UiFx),
+        [](unsigned c)->const uint8_t*{codes.push_back(c);return coverage;},
+        [](unsigned,unsigned)->const uint8_t*{return coverage;},
+        [](unsigned x,unsigned y){return x+y<3?128u:255u;},
+        [](unsigned e,unsigned d){return d?255*e/d:255u;}};
+    GdiDecor decor{};
+    GdiHostFx host{{OS_GDI_FX_HOST,sizeof(GdiHostFx),nullptr,nullptr},&fx,&decor};
+    UserGdi g{OS_USER_GDI_ABI,sizeof(UserGdi)};
+    ++fx.abi;REQUIRE(!gdi_main(&host.base,&g));--fx.abi;
+    --fx.bytes;REQUIRE(!gdi_main(&host.base,&g));++fx.bytes;
+    const auto glyph=fx.glyph;fx.glyph=nullptr;REQUIRE(!gdi_main(&host.base,&g));fx.glyph=glyph;
+    REQUIRE(gdi_main(&host.base,&g) && user_gdi_valid(&g) && gdi_decor_valid(&decor));
+    FileIconDraw icon=nullptr;
+    GuiClientHostFx h{{GuiFxHost,sizeof(GuiClientHostFx)},&decor,&icon};
+    UserGui gui{OS_USER_GUI_ABI,sizeof(UserGui)};
+    REQUIRE(gui_main(&g.draw,&h.base,&gui) && userGuiValid(gui) && icon);
+    GuiWindow dialogWindow{};dialogWindow.frame={-380,-8,480,336};
+    TuiDialog prompt{"Confirm","Save?",nullptr,"Save",nullptr,0,1};
+    REQUIRE(gui.dialogStep(&dialogWindow,&prompt,K_ENTER,nullptr)==TUI_CANCEL);
+    dialogWindow.managed=1;
+    REQUIRE(gui.dialogStep(&dialogWindow,&prompt,K_ENTER,nullptr)==TUI_ACCEPT);
+    --dialogWindow.frame.x;
+    REQUIRE(gui.dialogStep(&dialogWindow,&prompt,K_ENTER,nullptr)==TUI_CANCEL);
+    constexpr unsigned guard=0xdeadbeef;
+    uint32_t memory[18*15+2];
+    std::fill_n(memory,18*15+2,guard);
+    GdiSurface target{memory+1,16,15,18,18*15};
+    REQUIRE(g.surfaceAt(&target,-11,-12));
+    g.draw.fill(-11,-12,16,15,0);
+    REQUIRE(g.clip({-9,-10,11,10}));
+    const uint8_t a[]={0,255,128,0,0,255,0,64};
+    REQUIRE(!decor.mask({-9,-10,3,2},a,5,7,0xffffff));
+    REQUIRE(!decor.mask({-9,-10,3,2},a,2,sizeof a,0xffffff));
+    REQUIRE(!decor.mask({-9,-10,3,2},a,UINT32_MAX,sizeof a,0xffffff));
+    REQUIRE(decor.mask({-9,-10,3,2},a,5,sizeof a,0xffffff));
+    auto pixel=[&](unsigned x,unsigned y){return memory[1+y*18+x];};
+    REQUIRE(pixel(2,2)==0 && pixel(3,2)==0xffffff && pixel(4,2)==0x808080);
+    REQUIRE(pixel(2,3)==0xffffff && pixel(3,3)==0 && pixel(4,3)==0x404040);
+    g.draw.fill(-11,-12,16,15,0);
+    g.draw.label(-14,-16,180,0xffffff,"\xd2\x90\xd1\x94\xd0\x86\xe2\x80\x99\xd1\x97");
+    REQUIRE((codes==std::vector<unsigned>{0xf0,0xf3,0xf4,0xfa,0xf7}));
+    REQUIRE(pixel(2,2)==0x808080);
+    codes.clear();
+    g.draw.label(-14,-16,720,0xffffff,"Привіт.txt Ґанок Єнот Ім’я Їжак ґєії");
+    REQUIRE((codes==std::vector<unsigned>{
+        0x8f,0xe0,0xa8,0xa2,0xf5,0xe2,'.','t','x','t',' ',
+        0xf0,0xa0,0xad,0xae,0xaa,' ',0xf2,0xad,0xae,0xe2,' ',
+        0xf4,0xac,0xfa,0xef,' ',0xf6,0xa6,0xa0,0xaa,' ',0xf1,0xf3,0xf5,0xf7}));
+    REQUIRE(decor.icon(-13,-16,UIFX_FOLDER,22,0xff0000));
+    REQUIRE(!decor.icon(-13,-16,UIFX_FOLDER,21,0xff0000));
+    REQUIRE(!decor.rounded(-9,-10,9,10,0x334455));
+    auto button=[&](){
+        g.draw.fill(-9,-10,11,10,0);
+        REQUIRE(decor.rounded(-9,-10,11,10,0xffffff));
+        REQUIRE(pixel(2,2)==0x808080 && pixel(7,7)==0xffffff);
+    };
+    button();button();
+    REQUIRE(memory[0]==guard && memory[18*15+1]==guard);
+    for(unsigned y=0;y<15;++y)for(unsigned x=0;x<18;++x)
+        if(x<2 || x>=13 || y<2 || y>=12)REQUIRE(pixel(x,y)==(x>=16?guard:0));
+    REQUIRE(g.surface(nullptr) && !decor.icon(0,0,UIFX_FOLDER,22,0));
+    os::app::Transition t;
+    t.begin(100,0);REQUIRE(t.sample(100,fx.ease)==255 && !t.active());
+    t.begin(100,15);REQUIRE(t.sample(106,fx.ease)==102 && t.active());
+    t.begin(108,15);REQUIRE(!t.sample(108,fx.ease));
+    REQUIRE(t.sample(9999,fx.ease)==255 && !t.active());
+    t.begin(UINT32_MAX-2,15);REQUIRE(t.sample(3,fx.ease)==102);
+    t.cancel();REQUIRE(t.sample(3,fx.ease)==255);
+    os::app::PointerPulse pulse;
+    REQUIRE(pulse.point(1,false,50) && !pulse.point(1,false,51) && pulse.opacity(51,fx.ease)>0);
+    REQUIRE(pulse.point(1,true,52) && pulse.opacity(52,fx.ease)==255);
+    pulse.timing.finishAt(53);
+    REQUIRE(!pulse.opacity(53,fx.ease) && !pulse.timing.active());
+    // Reset all process-local pointers and exercise the original host ABI.
+    REQUIRE(gdi_main(nullptr,&g) && gui_main(&g.draw,nullptr,&gui));
+}
 void graphicsTest() {
+    effectsTest();
     // Compact windows use actual extents (even slot 31), not framebuffer size.
     {
         static unsigned allocated=0,freed=0,calls=0;

@@ -23,16 +23,37 @@ void saveNow(Session& session) {
 #endif
 }
 const char* themeName(unsigned id) {return id?"Aurora":"Dusk";}
+const char* profileName(unsigned id) {return id?"Enhanced":"Basic";}
+struct UiProfile {
+    unsigned bits;
+    UiProfile():bits(os::user::invoke(os::user::Call::UiProfile)){}
+    bool valid() const {
+        using namespace os::user;
+        return !(bits&~(UiBootEnhanced|UiNextEnhanced|UiRendering|UiFailed));
+    }
+    bool boot() const {return valid() && (bits&os::user::UiBootEnhanced);}
+    bool next() const {return valid() && (bits&os::user::UiNextEnhanced);}
+    bool failed() const {return valid() && (bits&os::user::UiFailed);}
+    bool rendering() const {return valid() && !failed() && (bits&os::user::UiRendering);}
+};
+void chooseProfile(const Services& api,Session& session,unsigned id) {
+    const UiProfile profile;
+    if(!profile.valid() || (id==profile.next() && !session.prefsSaveFailed))return;
+    // Re-read the kernel's saved choice after each request. A failed write
+    // must not leave an optimistic check mark or success in the serial log.
+    session.prefsSaveFailed=os::user::invoke(os::user::Call::UiSelect,id)!=os::user::Ok;
+    if(session.prefsSaveFailed)api.log("UI PROFILE SAVE FAILED\r\n");
+    else api.log(id?"UI NEXT ENHANCED\r\n":"UI NEXT BASIC\r\n");
+}
 void chooseTheme(const Services& api,Session& session,bool startup,unsigned id) {
-    auto& choice=startup?session.prefs.startupTheme:session.prefs.theme;
-    if(choice==id)return;
+    if((startup?session.prefs.startupTheme:session.prefs.theme)==id)return;
 #ifdef OS_USER_DOCUMENT
     const auto rc=os::user::invoke(os::user::Call::ThemeSelect,id|(startup?os::user::ThemeStartup:0));
     session.prefsSaveFailed=rc!=os::user::Ok;
     if(rc!=os::user::Ok && rc!=os::user::Unavailable)return;
 #endif
-    choice=id;
-    if(!startup)theme::select(id);
+    if(startup)session.prefs.startupTheme=id;
+    else {session.prefs.theme=id;theme::select(id);}
     if(startup)api.log(id?"THEME STARTUP AURORA\r\n":"THEME STARTUP DUSK\r\n");
     else api.log(id?"THEME NOW AURORA\r\n":"THEME NOW DUSK\r\n");
 }
@@ -114,8 +135,8 @@ struct SettingsLayout {
     GdiRect category(int i) const {return {nav.x+7,nav.y+12+i*35,nav.w-14,30};}
     GdiRect row(int i) const {return {body.x,listY+i*22,body.w,22};}
     GdiRect control(int n) const {return {body.x,body.y+60+n*42,body.w,30};}
-    GdiRect themeChoice(bool startup,unsigned id) const {
-        const auto r=control(startup?4:3);
+    GdiRect choice(int row,unsigned id) const {
+        const auto r=control(row+3);
         const int left=18*GUI_FONT_W;
         const int width=(r.w-left-6)/2;
         return {r.x+left+int(id)*(width+6),r.y,width,r.h};
@@ -240,26 +261,32 @@ Action graphicalSettings(const Services& api,Session& session) {
             if(b.h>288 && api.interruptStats){InterruptStats s{};api.interruptStats(&s);metric(b.x,b.y+270,b.w,"Timer ticks",s.ticks);}
             button(l.control(4),"Task manager (F1)");
         } else if(section==OtherPage) {
+            const UiProfile profile;
+            text(b.x+111,b.y+14,b.w-111,!api.link?"Ethernet: no adapter":api.link()?"Ethernet: link up":"Ethernet: link down",theme::TextMuted);
+            text(b.x,b.y+36,18*GUI_FONT_W,profile.boot()?"Session: Enhanced":"Session: Basic",theme::TextPrimary);
+            text(b.x+18*GUI_FONT_W,b.y+36,b.w-18*GUI_FONT_W,
+                 !profile.valid()?"Profile unavailable":profile.failed()?"Basic (fallback)":profile.rendering()?"Renderer: Enhanced":"Renderer: Basic",
+                 profile.failed()?theme::PillErrText:theme::TextPrimary);
             button(l.control(0),prefs.accent==0?"Accent color: Mint":prefs.accent==1?"Accent color: Blue":"Accent color: Amber");
             button(l.control(1),playing?"PC speaker: stop test":"PC speaker: test 440 Hz",api.tone!=nullptr);
             button(l.control(2),prefs.startupGraphics?"Startup: Graphical desktop":"Startup: Text desktop");
-            for(int row=0;row<2;++row){
-                const bool startup=row==1;
-                const auto first=l.themeChoice(startup,0);
+            const char* labels[]={"Current theme [6]","Startup theme [7]","UI on restart [8]"};
+            for(int row=0;row<3;++row){
+                const auto first=l.choice(row,0);
                 const int ty=first.y+(first.h-GUI_FONT_H)/2;
-                text(b.x,ty,first.x-b.x,startup?"Startup theme [7]":"Current theme [6]",theme::TextPrimary);
+                text(b.x,ty,first.x-b.x,labels[row],theme::TextPrimary);
                 for(unsigned id=0;id<2;++id){
-                    const auto r=l.themeChoice(startup,id);
-                    const bool chosen=(startup?prefs.startupTheme:prefs.theme)==id;
+                    const auto r=l.choice(row,id);
+                    const char* name=row==2?profileName(id):themeName(id);
+                    const bool chosen=row==2?(profile.valid() && profile.next()==id):(row?prefs.startupTheme:prefs.theme)==id;
                     if(chosen)theme::pillBox(g.fill,r.x,r.y,r.w,r.h,theme::SelectedNavBg,theme::SelectedNavBorder);
-                    else theme::buttonBox(g.fill,r.x,r.y,r.w,r.h,true);
-                    const int tx=r.x+(r.w-int(strlen(themeName(id)))*GUI_FONT_W)/2;
-                    text(tx,ty,r.x+r.w-tx,themeName(id),chosen?theme::SelectedText:theme::TextPrimary);
+                    else theme::buttonBox(g.fill,r.x,r.y,r.w,r.h,row!=2 || profile.valid());
+                    const int tx=r.x+(r.w-int(strlen(name))*GUI_FONT_W)/2;
+                    text(tx,ty,r.x+r.w-tx,name,chosen?theme::SelectedText:theme::TextPrimary);
                 }
             }
-            text(b.x,b.y+268,b.w,!api.link?"Ethernet: no adapter":api.link()?"Ethernet: link up":"Ethernet: link down");
-            text(b.x,b.y+291,b.w,session.prefsSaveFailed?"Settings not saved - check system disk.":"Startup theme is saved automatically.",
-                 session.prefsSaveFailed?theme::PillErrText:theme::TextMuted);
+            if(session.prefsSaveFailed)
+                text(b.x,b.y+(b.h<330?301:310),b.w,"Settings not saved - check system disk.",theme::PillErrText);
         } else if(api.tasks) {
             auto& m=taskMonitor;m.refresh(*api.tasks);
             const TaskColumns c(b);m.keepVisible(c.per);
@@ -325,6 +352,7 @@ Action graphicalSettings(const Services& api,Session& session) {
         if(section==MousePage && key=='2'){speed();draw();continue;}
         if(section==OtherPage && key=='3'){speaker();draw();continue;}
         if(section==OtherPage && key=='5'){startup();draw();continue;}
+        if(section==OtherPage && key=='8'){chooseProfile(api,session,!UiProfile{}.next());draw();continue;}
         if(section==OtherPage && themeKey(api,session,key)){draw();continue;}
         if(section==DisplayPage && key=='4' && d.count){mode((prefs.videoMode+1)%d.count);selected=prefs.videoMode;filter=All;rebuild();draw();continue;}
         const SettingsLayout l(win,hosted);const auto b=l.body;
@@ -374,10 +402,13 @@ Action graphicalSettings(const Services& api,Session& session) {
             else if(l.control(1).contains(p.x,p.y))speaker();
             else if(l.control(2).contains(p.x,p.y))startup();
             else {
-                const bool boot=l.control(4).contains(p.x,p.y);
-                if(l.themeChoice(boot,0).contains(p.x,p.y))chooseTheme(api,session,boot,0);
-                else if(l.themeChoice(boot,1).contains(p.x,p.y))chooseTheme(api,session,boot,1);
+                const int row=l.control(5).contains(p.x,p.y)?2:l.control(4).contains(p.x,p.y)?1:0;
+                unsigned id;
+                if(l.choice(row,0).contains(p.x,p.y))id=0;
+                else if(l.choice(row,1).contains(p.x,p.y))id=1;
                 else continue;
+                if(row==2)chooseProfile(api,session,id);
+                else chooseTheme(api,session,row==1,id);
             }
             draw();
         }
@@ -439,12 +470,17 @@ static os::app::Action providerMain(const os::app::Services* api,os::app::Sessio
 #endif
             }
         }else if(PROVIDER_PAGE==OtherPage){
+            const UiProfile profile;
             screen(4,4,50,0x1f,"1  Accent color");screen(55,4,20,0x1e,prefs.accent==0?"Mint":prefs.accent==1?"Blue":"Amber");
             screen(4,6,50,0x1f,"3  PC speaker test");screen(55,6,20,0x1e,playing?"On":"Off");
             screen(4,8,50,0x1f,"5  Startup mode");screen(55,8,20,0x1e,prefs.startupGraphics?"Graphics":"Text");
             screen(4,10,50,0x1f,"6  Current theme");screen(55,10,20,0x1e,themeName(prefs.theme));
             screen(4,12,50,0x1f,"7  Startup theme");screen(55,12,20,0x1e,themeName(prefs.startupTheme));
-            screen(4,14,70,0x1f,!api->link?"Ethernet: no adapter":api->link()?"Ethernet: link up":"Ethernet: link down");
+            screen(4,14,50,0x1f,"8  UI on restart");screen(55,14,20,0x1e,profile.valid()?profileName(profile.next()):"Unavailable");
+            screen(4,16,50,0x1f,"   Session profile");screen(55,16,20,0x1e,profile.valid()?profileName(profile.boot()):"Unavailable");
+            screen(4,17,50,0x1f,"   Graphics renderer");
+            screen(55,17,20,0x1e,profile.failed()?"Basic (fallback)":profile.rendering()?"Enhanced":session.mode.width?"Basic":"Inactive in text");
+            screen(4,19,70,0x1f,!api->link?"Ethernet: no adapter":api->link()?"Ethernet: link up":"Ethernet: link down");
         }
         screen(0,22,80,0x17,session.prefsSaveFailed?"Settings not saved - check system disk.":
                PROVIDER_PAGE==OtherPage?"Current theme applies to this session only.":"Changes saved automatically.");
@@ -456,6 +492,7 @@ static os::app::Action providerMain(const os::app::Services* api,os::app::Sessio
         }else if(PROVIDER_PAGE==MousePage && api->mouse && (key==K_ENTER||key=='2')){
             prefs.pointerSpeed=3-prefs.pointerSpeed;saveNow(session);
         }else if(PROVIDER_PAGE==OtherPage){
+            if(key=='8'){chooseProfile(*api,session,!UiProfile{}.next());continue;}
             if(themeKey(*api,session,key))continue;
             if(key=='1'){prefs.accent=(prefs.accent+1)%3;saveNow(session);api->log("ACCENT CHANGED\r\n");}
             if(key=='3'&&api->tone){playing=!playing;api->tone(playing?440:0);}

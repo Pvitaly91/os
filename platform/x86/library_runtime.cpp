@@ -53,11 +53,11 @@ uint32_t libraryOpen(module::Id id,uint32_t abi,user::LibraryView& out) {
     }
     const auto privateBytes=i.bytes-i.ro;
     auto* data=privateBytes?static_cast<uint8_t*>(allocateBuffer(privateBytes,Owner::Library)):nullptr;
-    if(privateBytes && !data){collect(i,slot);return module::formatLibrary(id)?OutOfMemory:Unavailable;}
+    if(privateBytes && !data){collect(i,slot);return (module::formatLibrary(id)||id==module::Id::UiFx)?OutOfMemory:Unavailable;}
     if(data)memcpy(data,i.backing+i.ro,privateBytes);
     if(!vm::mapLibrary(slot,physical(i.backing),physical(data),i.bytes,i.ro)) {
         if(data)releaseBuffer(data,Owner::Library);
-        collect(i,slot);return module::formatLibrary(id)?OutOfMemory:Unavailable;
+        collect(i,slot);return (module::formatLibrary(id)||id==module::Id::UiFx)?OutOfMemory:Unavailable;
     }
     *m={pid,data};
     describe(id,slot,i,out);

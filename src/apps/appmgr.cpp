@@ -6,6 +6,7 @@
 #include "apps/launcher_grid.hpp"
 #include "apps/scroll_api.hpp"
 #include "apps/ui_theme.hpp"
+#include "apps/ui_transition.hpp"
 #include "core/font_metrics.h"
 
 namespace {
@@ -31,6 +32,7 @@ struct Launcher {
     unsigned count{},selected{},top{},tileTop{};bool closed=false,confirm=false,management=false;
     const char* status=nullptr;
     app::DoubleClick clicks{};app::ScrollBar scroll{};
+    app::PointerPulse pulse{};
     bool at(unsigned index,Path& out){
         if(index<Builtins)return Path::parse(builtinPaths[index],out)==Error::ok;
         const char* pos=registry.text+10;unsigned i=Builtins;while(*pos){Path p;if(!app::registry::next(pos,p))return false;if(i++==index){out=p;return true;}}return false;
@@ -179,12 +181,78 @@ struct Launcher {
         for(unsigned i=0;i<5;++i)if(button(i).contains(p.x,p.y)){command(i);return;}
         if(p.y>=31&&p.y<31+int(visible())*34){unsigned n=top+unsigned(p.y-31)/34;if(n<count){select(n);if(clicks.press(n,p,ticks()))command(0);}}
     }
-    void run(){read();log("APP MENU READY\r\n");bool dirty=true;while(!closed&&!stopRequested()){if(dirty&&!paint())break;dirty=false;WindowEvent e{};if(windowEvent(win.handle,e,WindowForever)!=Ok)break;
-        if(e.kind==WinClose)break;if(!management&&(e.kind==WinDismissPopup||(e.kind==WinFocus&&!e.info.focused)))break;
-        if(e.kind==WinResize||e.kind==WinInputReset){scroll.dragging=false;if(windowInfo(win.handle,win)!=Ok)break;dirty=true;}
-        else if(e.kind==WinKey){key(e.key);dirty=true;}else if(e.kind==WinPointer){const bool captured=scroll.dragging;pointer(e);dirty=e.pressed!=0||captured||scroll.dragging;}
-    }}
+    // The two scanlines below a tile lie in the inter-row gutter. Recreate
+    // their gradient exactly without repainting or re-querying the registry.
+    bool feedback(int old=-1){
+        const auto layout=grid();
+        if(surfaceAcquire(win.handle,surface)!=Ok || surface.width!=win.width || surface.height!=win.height)return false;
+        const GdiSurface target{reinterpret_cast<uint32_t*>(surface.address),surface.width,surface.height,surface.stride,surface.bytes/4};
+        if(!gdi.surface(&target))return false;
+        const auto mark=[&](int i,unsigned alpha){
+            if(i<0 || unsigned(i)>=count)return;
+            const auto row=layout.row(i);
+            if(row<tileTop || row-tileTop>=layout.rows)return;
+            const auto t=layout.tile(row,layout.col(i),tileTop);
+            const bool light=app::theme::aurora();
+            for(int j=1;j<=2;++j){
+                const int y=t.y+t.h+j;
+                const auto base=app::theme::gradientColor(light?0xd8dce6:0xf2f7fa,light?0xcbd2dc:0xe3eef4,y,h());
+                gdi.draw.fill(t.x+5,y,t.w-10,1,gdi_mix(base,app::theme::SelectedRowBar,alpha));
+            }
+        };
+        if(old!=pulse.mark)mark(old,0);
+        mark(pulse.mark,pulse.opacity(ticks(),app::theme::decor->ease));
+        GdiRect dirty{};
+        return !gdi.damage(&dirty) || surfaceSubmit(win.handle,surface,dirty)==Ok;
+    }
+    void run(){
+        read();log("APP MENU READY\r\n");
+        bool dirty=true;
+        uint32_t frame=0;
+        while(!closed&&!stopRequested()){
+            if(dirty){
+                pulse={};
+                if(!paint())break;
+                dirty=false;
+            }
+            WindowEvent e{};
+            uint32_t wait=WindowForever;
+            if(pulse.timing.active()){
+                const auto now=ticks();
+                if(int32_t(now-frame)>=0){
+                    if(!feedback()){pulse={};dirty=true;continue;}
+                    frame=now+2;
+                }
+                if(pulse.timing.active())wait=frame-now;
+            }
+            const auto rc=windowEvent(win.handle,e,wait);
+            if(rc==Timeout)continue;
+            if(rc!=Ok || e.kind==WinClose)break;
+            if(!management && (e.kind==WinDismissPopup || (e.kind==WinFocus && !e.info.focused)))break;
+            if(e.kind==WinResize || e.kind==WinInputReset){scroll.dragging=false;if(windowInfo(win.handle,win)!=Ok)break;dirty=true;}
+            else if(e.kind==WinKey){key(e.key);dirty=true;}
+            else if(e.kind==WinPointer){
+                const bool captured=scroll.dragging;
+                pointer(e);dirty=e.pressed!=0 || captured || scroll.dragging;
+                if(app::theme::decor && !management && !dirty && !closed){
+                    const auto index=grid().hit(e.x,e.y,tileTop);
+                    const int old=pulse.timing.active()?pulse.mark:-1;
+                    if(pulse.point(index<count?int(index):-1,false,ticks())){
+                        if(!feedback(old))dirty=true;
+                        frame=ticks()+2;
+                    }
+                }
+            }
+        }
+    }
 };
 }
-extern "C" void app_main(unsigned){Launcher a;uint8_t atlas[SurfaceFontBytes];if(!openGdi(nullptr,a.gdi)||!openGui(a.gdi.draw,nullptr,a.gui)||invoke(Call::SurfaceFont,address(atlas))!=Ok||!a.gdi.fontRows(atlas,sizeof atlas))exit(1);
-    auto rc=windowCreate("Applications",620,340,a.win);if(rc!=Ok)rc=windowCreate("Applications",420,320,a.win);if(rc!=Ok)exit(2);a.run();exit();}
+extern "C" void app_main(unsigned){
+    Launcher a;uint8_t atlas[SurfaceFontBytes];
+    if(!openGdi(nullptr,a.gdi) || !openGui(a.gdi.draw,nullptr,a.gui))exit(1);
+    if(!app::theme::decor && (invoke(Call::SurfaceFont,address(atlas))!=Ok || !a.gdi.fontRows(atlas,sizeof atlas)))exit(1);
+    auto rc=windowCreate("Applications",620,340,a.win);
+    if(rc!=Ok)rc=windowCreate("Applications",420,320,a.win);
+    if(rc!=Ok)exit(2);
+    a.run();exit();
+}

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/gdi_api.h"
+#include "core/gdi_fx.h"
 
 // Ring 3 ABI: host callbacks are addresses in the calling process. No Display,
 // driver object, screen plane, video memory or supervisor pointer is exposed.
@@ -9,6 +10,13 @@ typedef struct {
     void (*fill)(int,int,int,int,unsigned);
     void (*text)(int,int,unsigned,const char*); // already encoded, GUI_FONT_W advance
 } GdiHost;
+// Request only. Existing callers still receive the exact v3 UserGdi layout.
+#define OS_GDI_FX_HOST 4u
+typedef struct {
+    GdiHost base;
+    const UiFx* effects;
+    GdiDecor* decor;
+} GdiHostFx;
 typedef struct {
     uint32_t* pixels;
     uint32_t width,height,stride,capacity; // stride and capacity in pixels

@@ -173,3 +173,7 @@ OS_SYSCALL(CurrentCpu, 0x0310, Basic)
 // Additive UI calls. Keep the SystemPreferences and panel wire layouts intact.
 OS_SYSCALL(ThemeState, 0x0c13, Basic)
 OS_SYSCALL(ThemeSelect, 0x0c14, SystemUI)
+// Optional UI profile, no changes to the binary preference snapshot.
+OS_SYSCALL(UiProfile, 0x0c15, Basic)
+OS_SYSCALL(UiSelect, 0x0c16, SystemUI)
+OS_SYSCALL(UiReject, 0x0c17, Basic)

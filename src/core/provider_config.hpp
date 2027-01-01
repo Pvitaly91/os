@@ -26,8 +26,9 @@ inline bool number(const char* data,unsigned n,unsigned& at,const char* name,uns
     value=0;while(at<n && data[at]>='0' && data[at]<='9'){if(value>100000)return false;value=value*10+unsigned(data[at++]-'0');}
     return newline(data,n,at);
 }
-inline bool decodePart(Part part,const char* data,unsigned n,const Display& d,Preferences& p,unsigned& refresh,bool& fallback) {
-    unsigned at=0,v=0,w=0,h=0,f=0;fallback=false;
+inline bool decodePart(Part part,const char* data,unsigned n,const Display& d,Preferences& p,unsigned& refresh,bool& fallback,
+                       unsigned* nextEnhanced=nullptr) {
+    unsigned at=0,v=0,w=0,h=0,f=0,enhanced=0;fallback=false;
     if(!number(data,n,at,"Version=",v) || v!=1)return false;
     Preferences out=p;unsigned interval=refresh;
     switch(part){
@@ -42,22 +43,27 @@ inline bool decodePart(Part part,const char* data,unsigned n,const Display& d,Pr
     case InfoPart:if(!literal(data,n,at,"MemoryUnit=MiB")||!newline(data,n,at))return false;break;
     case OtherPart:
         if(!number(data,n,at,"Accent=",v)||v>2 || !number(data,n,at,"StartGraphics=",f)||f>1)return false;
-        // Existing Version=1 disks have no theme line and use Dusk.
-        if(at<n && (!number(data,n,at,"StartupTheme=",w) || w>1))return false;
+        // Older Version=1 disks can omit either or both optional lines.
+        if(at<n && data[at]=='S' && (!number(data,n,at,"StartupTheme=",w) || w>1))return false;
+        if(at<n && (!number(data,n,at,"EnhancedUI=",enhanced) || enhanced>1))return false;
         out.accent=v;out.startupGraphics=f;out.theme=out.startupTheme=w;break;
     case TasksPart:if(!number(data,n,at,"RefreshMs=",v)||v<250||v>5000||v%10)return false;interval=v;break;
     default:return false;
     }
-    if(at!=n)return false;p=out;refresh=interval;return true;
+    if(at!=n)return false;
+    if(part==OtherPart && nextEnhanced)*nextEnhanced=enhanced;
+    p=out;refresh=interval;return true;
 }
-inline unsigned encodePart(Part part,const Preferences& p,const Display& d,char (&out)[128]) {
+inline unsigned encodePart(Part part,const Preferences& p,const Display& d,char (&out)[128],unsigned nextEnhanced=0) {
     char* at=out;auto put=[&](const char* s){while(*s)*at++=*s++;};
     auto num=[&](const char* name,unsigned v){put(name);char digits[10];unsigned n=0;do{digits[n++]=char('0'+v%10);v/=10;}while(v);while(n)*at++=digits[--n];*at++='\n';};
     put("Version=1\n");
     switch(part){
     case DisplayPart:{const auto m=d.modes && p.videoMode<d.count?d.modes[p.videoMode]:VideoMode{};num("Width=",m.width);num("Height=",m.height);num("Format=",m.format);break;}
     case MousePart:num("MouseSpeed=",p.pointerSpeed);break;
-    case OtherPart:num("Accent=",p.accent);num("StartGraphics=",p.startupGraphics);num("StartupTheme=",p.startupTheme);break;
+    case OtherPart:
+        num("Accent=",p.accent);num("StartGraphics=",p.startupGraphics);
+        num("StartupTheme=",p.startupTheme);num("EnhancedUI=",nextEnhanced);break;
     default:return 0;
     }
     return unsigned(at-out);

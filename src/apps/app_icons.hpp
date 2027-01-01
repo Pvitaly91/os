@@ -91,6 +91,13 @@ inline void art(void (*fill)(int,int,int,int,unsigned),int x,int y,int kind,int 
         if(r>l && bot>t)fill(x+l,y+t,r-l,bot-t,s.color);
     };
     if(kind<0 || kind>=ArtCount || size<=0)return;
+    if(theme::decor && (size==22 || size==44)){
+        const int id=kind==FilesArt?UIFX_FOLDER:kind==EditorArt?UIFX_FILE:
+                     kind==SettingsArt?UIFX_SETTINGS:kind==PhotoArt?UIFX_PHOTO:-1;
+        const unsigned ink=kind==FilesArt?0xe49b2b:kind==EditorArt?0x547eb4:
+                           kind==PhotoArt?0x378b79:unsigned(theme::SelectedNavBorder);
+        if(id>=0 && theme::decor->icon(x,y,unsigned(id),size,ink))return;
+    }
     if(kind==SettingsArt && theme::aurora()){
         // Eight steel teeth and a recessed blue hub. Only filled runs are drawn.
         for(int j=0;j<size;++j){

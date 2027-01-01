@@ -266,6 +266,8 @@ if(!$env:OS_FORMAT_CASE -or $env:OS_FORMAT_CASE -eq 'release'){
     Push-Location -LiteralPath $directory
     try {
         Invoke-Guest 'formats-release' {
+            Send-Keys 'esc' 'DESKTOP READY'
+            Send-Keys 'f9' 'SHELL 1600x900x32 TASKBAR'
             Send-Keys 'home ret' 'FILES GUI READY'
             Wait-Serial 'READY'
             Send-Keys 'down ret' 'OPEN D:\'
@@ -278,7 +280,7 @@ if(!$env:OS_FORMAT_CASE -or $env:OS_FORMAT_CASE -eq 'release'){
             Wait-Preview 'JPEG' '25-release-jpeg'
             Send-Keys 'esc' 'SHELL 1600x900x32 TASKBAR'
             Send-Keys 'esc' 'DESKTOP READY'
-        } -ramMiB 64 -autoGui '1600x900x32'
+        } -ramMiB 64
     } finally {Pop-Location;$directory=$original}
     Record-Result 'PASS release defaults, three images on the standard interactive disk profile'
 }

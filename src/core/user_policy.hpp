@@ -31,10 +31,14 @@ inline uint32_t programCapabilities(module::Id id,bool foreground) {
     return module::userProgram(id)?Basic:0;
 }
 // Services cannot block on unrelated calls while holding an IPC snapshot.
+inline bool uiClient(module::Id id,uint32_t caps){
+    return (caps&Surfaces) && (module::panelProgram(id) || module::documentProgram(id) ||
+        module::settingsClient(id) || id==module::Id::Desktop || module::windowProgram(id));
+}
 inline bool serviceBasicAllowed(uint32_t caps,Call call,bool activePanelDraw) {
     if(!(caps&(PanelService|DisplayService|WmService)))return true;
     return call==Call::Exit || call==Call::Log || call==Call::Current ||
         call==Call::Version || call==Call::Capabilities ||
-        ((caps&PanelService) && activePanelDraw && (call==Call::LibraryOpen || call==Call::LibraryInfo || call==Call::ThemeState));
+        ((caps&PanelService) && activePanelDraw && (call==Call::LibraryOpen || call==Call::LibraryInfo || call==Call::ThemeState || call==Call::UiProfile || call==Call::UiReject));
 }
 }

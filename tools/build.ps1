@@ -1,4 +1,4 @@
-param([switch]$HostOnly, [switch]$Test32, [switch]$GuestOnly, [switch]$IdeTrace,[switch]$UsbDiagnostics,[string]$BuildRoot)
+param([switch]$HostOnly, [switch]$Test32, [switch]$GuestOnly, [switch]$IdeTrace,[switch]$UsbDiagnostics,[string]$BuildRoot,[switch]$UiMetrics)
 $ErrorActionPreference = 'Stop'
 function Run-Tool([string]$exe, [string[]]$arguments) {
     & $exe @arguments
@@ -36,11 +36,11 @@ try {
             Run-Tool $cmake @('--build',"$rel/$arch",'--config','Release','--','/m:1','/nr:false')
             Run-Tool $ctest @('--test-dir',"$rel/$arch",'-C','Release','--output-on-failure')
         }
-        [IO.File]::WriteAllText("$build\modules-host-layout3.ok",'OS-MODULES-v38-filetypes1')
+        [IO.File]::WriteAllText("$build\modules-host-layout3.ok",'OS-MODULES-v38-uifx1')
     } else {
         $previous=Find-SystemBuild $root 'modules-host-layout3.ok' $BuildRoot
         if (!$previous -and $BuildRoot) { $previous=Find-SystemBuild $root 'modules-host-layout3.ok' }
-        if (!$previous -or [IO.File]::ReadAllText("$previous\modules-host-layout3.ok") -cne 'OS-MODULES-v38-filetypes1') {
+        if (!$previous -or [IO.File]::ReadAllText("$previous\modules-host-layout3.ok") -cne 'OS-MODULES-v38-uifx1') {
             throw 'Run a full system build first to obtain the FileTypes-aware image and verification tools.'
         }
         foreach ($name in 'Release\mkiso.exe','Release\mkimages.exe','tests\Release\fs_checks.exe','tests\Release\exfat_check.exe') {
@@ -79,6 +79,7 @@ try {
     $driverSources=@('platform/x86/font.c','src/graphics/raster.c','src/graphics/console.c') + @($modules | Where-Object Role -EQ Driver | ForEach-Object Source)
     $librarySources=@($modules | Where-Object { $_.Role -eq 'Library' -and $_.Source -like '*.c' } | ForEach-Object Source)
     $appSources=@($modules | Where-Object { $_.Source -like '*.cpp' } | ForEach-Object Source)
+    if ($UiMetrics) { $flags += '/DOS_UI_METRICS' }
     if ($UsbDiagnostics) { $flags += '/DOS_USB_TRANSFER_DIAGNOSTICS' }
     if ($IdeTrace) {
         $flags += '/DOS_IDE_TRACE'
@@ -143,6 +144,9 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
             "/base:$linkBase",'/subsystem:native','/safeseh:no','/incremental:no','/opt:ref',
             '/opt:icf',"/map:$out/$stem.map","/out:$out/$stem.exe") + $inputs)
         Run-Tool "$build\x64\Release\mkiso.exe" @('module',$spec.Name,"$out/$stem.exe","$out/$($spec.Name)")
+        if ($spec.Name -eq 'UIFX.LIB' -and (Get-Item -LiteralPath "$out/UIFX.LIB").Length -gt (64KB-4KB)) {
+            throw 'UIFX.LIB would touch the x86 guard page'
+        }
     }
     # Deliberately failing Ring 3 services, packed with production ABI/identity.
     # Kept outside guest/; only the test image builder can install them.
@@ -159,7 +163,8 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
     [string[]]$version=@('OS x86 BIOS / UEFI x64 loader / FAT32 modular system v33 (layout 3)',"Build $id ($profile)",
         "Built UTC $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))",
         "KERNEL.BIN $((Get-Item "$out/kernel.bin").Length) bytes, base 0x100000",
-        'SHA-256',$digest,'','Module ABI 38 / syscall ABI 36','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 3.0 / backends GDI 2.0, GUI 2.0','Unified System API: SYSTEM 1.0','File formats API: FORMAT 1.0','File types folder: LIBS\FileTypes','Clipboard API: CLIPBRD 2.0','Clipboard History: 1.0','Context Menu API: 1.0','Context Menu Extensions: 1.0','File Clipboard UI: 1.0','Editor Clipboard UI: 1.0','File Selection UI: 1.0','Recursive File Operations: 1.0','File Transfer Manager: 1.0','Recycle Bin Manager: 1.0','Undo / Redo Manager: 1.0','Drag & Drop API: 1.0','File Properties API: 1.0','File Search API: 1.0','Application Registry: 1.0','Device Manager: 1.2','Driver Manager: 1.1','Plug & Play Manager: 1.0','Hardware Resource Manager: 1.0','USB Controller API: 2.0','USB Hub Manager: 1.0','USB HID Driver: 1.0','UHCI Driver: 1.0','OHCI Driver: 1.0','EHCI Driver: 1.0','xHCI Driver: 1.0','ACPI Power Manager: 1.0','APIC / IOAPIC Manager: 1.0','SMP Manager: 3.0 (AP run queues and local syscalls)','Hardware Abstraction Layer: 1.0','Program image span: 96 KiB')
+        'SHA-256',$digest,'','Module ABI 38 / syscall ABI 36','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 3.0 / backends GDI 2.0, GUI 2.0','Optional renderer: UIFX 1.0','Unified System API: SYSTEM 1.0','File formats API: FORMAT 1.0','File types folder: LIBS\FileTypes','Clipboard API: CLIPBRD 2.0','Clipboard History: 1.0','Context Menu API: 1.0','Context Menu Extensions: 1.0','File Clipboard UI: 1.0','Editor Clipboard UI: 1.0','File Selection UI: 1.0','Recursive File Operations: 1.0','File Transfer Manager: 1.0','Recycle Bin Manager: 1.0','Undo / Redo Manager: 1.0','Drag & Drop API: 1.0','File Properties API: 1.0','File Search API: 1.0','Application Registry: 1.0','Device Manager: 1.2','Driver Manager: 1.1','Plug & Play Manager: 1.0','Hardware Resource Manager: 1.0','USB Controller API: 2.0','USB Hub Manager: 1.0','USB HID Driver: 1.0','UHCI Driver: 1.0','OHCI Driver: 1.0','EHCI Driver: 1.0','xHCI Driver: 1.0','ACPI Power Manager: 1.0','APIC / IOAPIC Manager: 1.0','SMP Manager: 3.0 (AP run queues and local syscalls)','Hardware Abstraction Layer: 1.0','Program image span: 96 KiB')
+    if ($UiMetrics) { $version+='UI metrics: document frame intervals in microseconds' }
     foreach ($spec in $modules) {
         $version+="$($spec.Name) $((Get-Item -LiteralPath "$out/$($spec.Name)").Length) bytes"
     }

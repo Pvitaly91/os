@@ -16,7 +16,7 @@ function Find-SystemBuild([string]$Project,[string]$Marker,[string]$BuildRoot) {
         $mark=Join-Path $item.FullName $Marker
         if (Test-Path -LiteralPath $mark -PathType Leaf) {
             Assert-PlainPath $mark $false
-            if ([IO.File]::ReadAllText($mark) -cin @(if($Marker -ne 'modules-host-layout3.ok'){'OS-MODULES-v33-layout3';'OS-MODULES-v34-layout3'};'OS-MODULES-v36-dynamic1';'OS-MODULES-v37-pnp1','OS-MODULES-v38-resources1','OS-MODULES-v38-filetypes1')) { Get-Item -LiteralPath $mark }
+            if ([IO.File]::ReadAllText($mark) -cin @(if($Marker -ne 'modules-host-layout3.ok'){'OS-MODULES-v33-layout3';'OS-MODULES-v34-layout3'};'OS-MODULES-v36-dynamic1';'OS-MODULES-v37-pnp1','OS-MODULES-v38-resources1','OS-MODULES-v38-filetypes1','OS-MODULES-v38-uifx1')) { Get-Item -LiteralPath $mark }
         }
     }
     $last=$complete | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
@@ -29,6 +29,7 @@ function Get-SystemArtifacts([string]$Build,[switch]$HddOnly) {
     if (Test-Path -LiteralPath "$Build\guest\SETTINGS.CFG" -PathType Leaf) { $names+='guest\SETTINGS.CFG' }
     foreach($cfg in 'display.cfg','mouse.cfg','keyboard.cfg','sysinfo.cfg','other.cfg','taskmgr.cfg','assoc.cfg','apps.cfg','drivers.cfg') {if(Test-Path -LiteralPath "$Build\guest\$cfg" -PathType Leaf){$names+="guest\$cfg"}}
     foreach ($spec in Get-ModuleSpecs) {
+        if($spec.Name -ceq 'UIFX.LIB' -and (Test-PreUiFxBuild "$Build\guest")){continue}
         # An already published pre-association build has neither artifact.
         # New builds still require both files and verify them against hashes.
         if($spec.Name -ceq 'ASSOC.APP' -and !(Test-Path -LiteralPath "$Build\guest\assoc.cfg") -and

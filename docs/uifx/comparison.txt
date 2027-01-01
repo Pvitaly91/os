@@ -1,0 +1,21 @@
+original submit=34 partial=0 pixels=9869592 freeKiB=63744 peakKiB=4552
+host MOVED n=10 p50=18422 p95=54103 max=54103 us
+host RESIZED n=10 p50=17528 p95=32791 max=32791 us
+basic submit=34 partial=0 pixels=9869592 freeKiB=63740 peakKiB=4556
+host MOVED n=10 p50=25974 p95=35348 max=35348 us
+host RESIZED n=10 p50=17608 p95=60398 max=60398 us
+guest move n=10 p50=1258 p95=1987 max=1987 us
+guest resize n=10 p50=4423 p95=5810 max=5810 us
+guest paint n=10 p50=3720 p95=15975 max=15975 us
+enhanced submit=50 partial=16 pixels=10234264 freeKiB=63740 peakKiB=4588
+host MOVED n=10 p50=17906 p95=33112 max=33112 us
+host RESIZED n=10 p50=17929 p95=34336 max=34336 us
+guest move n=10 p50=1253 p95=2143 max=2143 us
+guest resize n=10 p50=4549 p95=6179 max=6179 us
+guest paint n=10 p50=3545 p95=14103 max=14103 us
+guest partial n=16 p50=425 p95=1034 max=1034 us
+original vs basic drives region 70,87 660x380 different=0
+original vs basic dusk region 70,87 660x380 different=0
+dusk Cyrillic cells colors=80
+original vs basic aurora region 70,87 660x380 different=0
+aurora Cyrillic cells colors=82

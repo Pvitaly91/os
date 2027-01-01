@@ -3,6 +3,7 @@
 #include "file_dialog.hpp"
 #include "context_menu.hpp"
 #include "apps/ui_theme.hpp"
+#include "apps/file_icons.hpp"
 #include <stddef.h>
 #if defined(_M_IX86) && !defined(_WIN32)
 #include "apps/user_api.hpp"
@@ -23,11 +24,14 @@ void syncTheme(){
 int minOf(int a,int b){return a<b?a:b;}
 int maxOf(int a,int b){return a>b?a:b;}
 
+// Managed dialogs share the document's coordinate system, even when the
+// user has dragged part of its title bar outside the screen.
+bool visibleOrigin(int x,int y,int width){return x>=100-width && y>=-8;}
 bool apply(GuiWindow& w,const DocumentGeometry& d) {
     if(!w.placement || d.w<2 || d.h<30 || d.w>w.width || d.h>w.barY ||
        d.cached>1 || d.managed>1 || d.maximized>1)return false;
     if(d.managed){
-        if(d.x<100-d.w || d.x>w.width-100 || d.y< -8 || d.y>w.barY-24)return false;
+        if(!visibleOrigin(d.x,d.y,d.w) || d.x>w.width-100 || d.y>w.barY-24)return false;
     }else if(d.x<0 || d.y<0 || d.x>w.width-d.w || d.y>w.barY-d.h)return false;
     if(!host.clip({d.x+1,d.y+28,d.w-2,d.h-29}))return false;
     w.frame={d.x,d.y,d.w,d.h};w.source={d.sourceX,d.sourceY,d.sourceW,d.sourceH};
@@ -80,8 +84,9 @@ bool valid(const GuiWindow* w,const TuiDialog* p) {
     if(!w || !p || !p->title || !p->message || !p->action ||
        (p->flags&~(TUI_INSPECT_PATH|TUI_ALLOW_POWER)) || (p->acceptFocused!=0 && p->acceptFocused!=1))return false;
     const auto r=w->frame;
-    if(r.x<0 || r.y<0 || r.w<220 || r.h<210 || r.x>16384 || r.y>16384 ||
-       r.w>16384-r.x || r.h>16384-r.y)return false;
+    if(r.w<220 || r.h<210 || r.w>16384 || r.h>16384 ||
+       r.x>16384-r.w || r.y>16384-r.h)return false;
+    if(w->managed ? !visibleOrigin(r.x,r.y,r.w) : (r.x<0 || r.y<0))return false;
     unsigned n=0;
     return !p->edit || (p->edit->capacity<=MaxPath && edit_length(p->edit,&n) &&
                        (p->edit->singleName==0 || p->edit->singleName==1));
@@ -160,6 +165,10 @@ void noCancel(){}
 unsigned count(){return broker?host.count():0;}
 void close(uint32_t){if(broker)host.close();}
 int chooseFile(const FileDialogHost* h,const FileDialogRequest* q,FileDialogResult* r){return fileDialog(h,q,r,*g);}
+void fileIcon(int x,int y,int kind,int size,bool link){
+    if(size!=22 && size!=44)return;
+    os::app::icons::drawFileIcon(g->fill,x,y,os::app::icons::FileIcon(kind),size,link);
+}
 void menuDraw(const os::menu::State* state){os::menu::impl::draw(state,*g);}
 const os::menu::Api menuApi{os::menu::Abi,sizeof(os::menu::Api),
     os::menu::impl::open,menuDraw,os::menu::impl::step,os::menu::impl::dismiss};
@@ -168,9 +177,16 @@ extern "C" int gui_main(const OsGdi* graphics,const GuiClientHost* h,UserGui* ou
     constexpr auto v2Bytes=sizeof(UserGui)-sizeof(const os::menu::Api*);
     const bool legacy=out && out->abi==1 && out->bytes==v2Bytes-sizeof(FileDialogFn);
     const bool v2=out && out->abi==2 && out->bytes==v2Bytes;
-    if(!gdi_valid(graphics) || !out || (!legacy && !v2 && (out->abi!=OS_USER_GUI_ABI || out->bytes!=sizeof(*out))) ||
-       (h && ((h->abi!=1 && h->abi!=2 && h->abi!=OS_USER_GUI_ABI) || h->bytes!=sizeof(*h) || !h->geometry || !h->clip ||
-              !h->event || !h->count || !h->close)))return 0;
+    if(!gdi_valid(graphics) || !out || (!legacy && !v2 && (out->abi!=OS_USER_GUI_ABI || out->bytes!=sizeof(*out))))return 0;
+    const GuiClientHostFx* ex=nullptr;
+    if(h && h->abi==GuiFxHost && h->bytes==sizeof(GuiClientHostFx)){
+        ex=reinterpret_cast<const GuiClientHostFx*>(h);
+        if(!ex->fileIcon || (ex->decor && !gdi_decor_valid(ex->decor)))return 0;
+        if(!h->geometry && !h->clip && !h->event && !h->count && !h->close)h=nullptr;
+    }else if(h && ((h->abi!=1 && h->abi!=2 && h->abi!=OS_USER_GUI_ABI) || h->bytes!=sizeof(*h)))return 0;
+    if(h && (!h->geometry || !h->clip || !h->event || !h->count || !h->close))return 0;
+    os::app::theme::decor=ex?ex->decor:nullptr;
+    if(ex)*ex->fileIcon=fileIcon;
     syncTheme();
     g=graphics;host=h?*h:GuiClientHost{};broker=h!=nullptr;modalPainted=false;
     const UserGui table{OS_USER_GUI_ABI,sizeof(*out),

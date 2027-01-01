@@ -1,5 +1,6 @@
 #pragma once
 #include "core/gui_api.h"
+#include "core/gdi_fx.h"
 #include "core/user_calls.hpp"
 #include "core/file_dialog.hpp"
 #include "core/context_menu.hpp"
@@ -17,6 +18,13 @@ struct GuiClientHost {
     int (*event)(Pointer*);
     unsigned (*count)();
     void (*close)();
+};
+using FileIconDraw=void (*)(int x,int y,int kind,int size,bool link);
+constexpr uint32_t GuiFxHost=4;
+struct GuiClientHostFx {
+    GuiClientHost base;
+    const GdiDecor* decor;
+    FileIconDraw* fileIcon;
 };
 // DialogStep allows a client using its own WindowEvent/WindowPresent loop
 // to use the same controls without a document window broker.

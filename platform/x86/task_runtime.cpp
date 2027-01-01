@@ -67,7 +67,7 @@ struct Context {
     Projected* projected;
     bool user, faulted, entered, ipcForever;
     uint32_t cpuTicks,refreshDeadline,watchSince,watchMask,presentation,pnpSeen;
-    bool monitoring,ending,wakeAfterLaunch;
+    bool monitoring,ending,wakeAfterLaunch,fastFrame;
     bool storageCall;
     uint32_t storageWaitMask;
     StorageWork* storageWork;
@@ -409,10 +409,10 @@ uint32_t terminateTask(uint32_t pid) {
     }
     return user::NoPeer;
 }
-// Files opts in only during a pending preview. Keep the Task Manager's
+// Files opts in only for a pending preview or a short selection transition. Keep the Task Manager's
 // configured interval independent from the interactive document timer.
 unsigned refreshInterval(unsigned slot){
-    return state->table.at(slot)->program==module::Id::Manager?5u:taskRefreshTicks();
+    return state->table.at(slot)->program==module::Id::Manager?(state->contexts[slot].fastFrame?2u:5u):taskRefreshTicks();
 }
 bool monitorTask(bool enable) {
     auto& c=state->contexts[state->table.current()];
@@ -968,6 +968,15 @@ bool dismissApplications(){
     return false;
 }
 const TaskRuntime runtime={{currentTask,list,launchAndWait,startBackground,startWindow,waitWindow,taskSnapshot,terminateTask,monitorTask,windowOwner},run,critical,taskLog,callPanel,stopPanel,callDisplay,stopDisplay,callWm,stopWm,startManaged,refreshTaskMonitor,pendingInput,storageBusy,dismissApplications};
+
+bool monitorFiles(unsigned mode){
+    auto& c=state->contexts[state->table.current()];
+#ifdef OS_UI_METRICS
+    if(c.fastFrame!=(mode==2))serial(mode==2?"UI TIMER START\r\n":"UI TIMER STOP\r\n");
+#endif
+    c.fastFrame=mode==2;
+    return monitorTask(mode!=0);
+}
 
 // Runs after IRQ0 acknowledgement and before IRETD. Only interrupted
 // instructions in the current task's loaded image are eligible. Kernel,

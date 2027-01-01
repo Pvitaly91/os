@@ -44,6 +44,14 @@ function Test-PreModuleBuild([string]$Guest,[string]$Name,[int]$Abi) {
 }
 # Old immutable manifests did not advertise SYSTEM.LIB. A new manifest with
 # the API marker must contain it (absence is a build integrity failure).
+function Test-PreUiFxBuild([string]$Guest) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    return (Test-Path -LiteralPath $manifest -PathType Leaf) -and (Test-Path -LiteralPath $version -PathType Leaf) -and
+        !(Select-String -LiteralPath $version -Pattern '^Optional renderer: UIFX' -Quiet) -and
+        !(Select-String -LiteralPath $manifest -SimpleMatch '  guest\UIFX.LIB' -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest 'UIFX.LIB'))
+}
 function Test-PreSystemLibBuild([string]$Guest) {
     $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
     $version=Join-Path $Guest 'version.txt'
