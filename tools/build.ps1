@@ -36,11 +36,11 @@ try {
             Run-Tool $cmake @('--build',"$rel/$arch",'--config','Release','--','/m:1','/nr:false')
             Run-Tool $ctest @('--test-dir',"$rel/$arch",'-C','Release','--output-on-failure')
         }
-        [IO.File]::WriteAllText("$build\modules-host-layout3.ok",'OS-MODULES-v38-uifx1')
+        [IO.File]::WriteAllText("$build\modules-host-layout3.ok",'OS-MODULES-v38-icons1')
     } else {
         $previous=Find-SystemBuild $root 'modules-host-layout3.ok' $BuildRoot
         if (!$previous -and $BuildRoot) { $previous=Find-SystemBuild $root 'modules-host-layout3.ok' }
-        if (!$previous -or [IO.File]::ReadAllText("$previous\modules-host-layout3.ok") -cne 'OS-MODULES-v38-uifx1') {
+        if (!$previous -or [IO.File]::ReadAllText("$previous\modules-host-layout3.ok") -cne 'OS-MODULES-v38-icons1') {
             throw 'Run a full system build first to obtain the FileTypes-aware image and verification tools.'
         }
         foreach ($name in 'Release\mkiso.exe','Release\mkimages.exe','tests\Release\fs_checks.exe','tests\Release\exfat_check.exe') {
@@ -158,12 +158,15 @@ Run-Tool "$bin\cl.exe" ($flags + @('/Ob1','/Oi','/GR-','/EHs-c-','/std:c++17','/
         Run-Tool "$bin\link.exe" @('/nologo','/nodefaultlib','/entry:app_main','/fixed:no','/base:0x1000000','/subsystem:native','/safeseh:no','/incremental:no','/opt:ref','/opt:icf',"/out:$fixtureDir/$stem.exe","$fixtureDir/$stem.obj","$out/runtime.obj")
         Run-Tool "$build\x64\Release\mkiso.exe" @('module',$fixture.Name,"$fixtureDir/$stem.exe","$fixtureDir/$($fixture.Name)")
     }
+    & "$root\tools\uifx\icon-sources.ps1"
+    New-Item -ItemType Directory -Path "$out\icons" | Out-Null
+    foreach($name in Get-UiIconNames){Copy-Item -LiteralPath "$root\assets\icons\$name" -Destination "$out\icons\$name"}
     $digest=(Get-FileHash -LiteralPath "$out/kernel.bin" -Algorithm SHA256).Hash
     $profile=if ($IdeTrace) { 'IDE trace' } elseif ($UsbDiagnostics) { 'USB diagnostics (QEMU only)' } else { 'release' }
     [string[]]$version=@('OS x86 BIOS / UEFI x64 loader / FAT32 modular system v33 (layout 3)',"Build $id ($profile)",
         "Built UTC $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))",
         "KERNEL.BIN $((Get-Item "$out/kernel.bin").Length) bytes, base 0x100000",
-        'SHA-256',$digest,'','Module ABI 38 / syscall ABI 36','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 3.0 / backends GDI 2.0, GUI 2.0','Optional renderer: UIFX 1.0','Unified System API: SYSTEM 1.0','File formats API: FORMAT 1.0','File types folder: LIBS\FileTypes','Clipboard API: CLIPBRD 2.0','Clipboard History: 1.0','Context Menu API: 1.0','Context Menu Extensions: 1.0','File Clipboard UI: 1.0','Editor Clipboard UI: 1.0','File Selection UI: 1.0','Recursive File Operations: 1.0','File Transfer Manager: 1.0','Recycle Bin Manager: 1.0','Undo / Redo Manager: 1.0','Drag & Drop API: 1.0','File Properties API: 1.0','File Search API: 1.0','Application Registry: 1.0','Device Manager: 1.2','Driver Manager: 1.1','Plug & Play Manager: 1.0','Hardware Resource Manager: 1.0','USB Controller API: 2.0','USB Hub Manager: 1.0','USB HID Driver: 1.0','UHCI Driver: 1.0','OHCI Driver: 1.0','EHCI Driver: 1.0','xHCI Driver: 1.0','ACPI Power Manager: 1.0','APIC / IOAPIC Manager: 1.0','SMP Manager: 3.0 (AP run queues and local syscalls)','Hardware Abstraction Layer: 1.0','Program image span: 96 KiB')
+        'SHA-256',$digest,'','Module ABI 38 / syscall ABI 36','Text APIs: CONIO 1.0 / TUI 1.0','Graphics APIs: User GDI 3.0 / User GUI 3.0 / backends GDI 2.0, GUI 2.0','Optional renderer: UIFX 1.0','Icon resources: SVG 1.0','Unified System API: SYSTEM 1.0','File formats API: FORMAT 1.0','File types folder: LIBS\FileTypes','Clipboard API: CLIPBRD 2.0','Clipboard History: 1.0','Context Menu API: 1.0','Context Menu Extensions: 1.0','File Clipboard UI: 1.0','Editor Clipboard UI: 1.0','File Selection UI: 1.0','Recursive File Operations: 1.0','File Transfer Manager: 1.0','Recycle Bin Manager: 1.0','Undo / Redo Manager: 1.0','Drag & Drop API: 1.0','File Properties API: 1.0','File Search API: 1.0','Application Registry: 1.0','Device Manager: 1.2','Driver Manager: 1.1','Plug & Play Manager: 1.0','Hardware Resource Manager: 1.0','USB Controller API: 2.0','USB Hub Manager: 1.0','USB HID Driver: 1.0','UHCI Driver: 1.0','OHCI Driver: 1.0','EHCI Driver: 1.0','xHCI Driver: 1.0','ACPI Power Manager: 1.0','APIC / IOAPIC Manager: 1.0','SMP Manager: 3.0 (AP run queues and local syscalls)','Hardware Abstraction Layer: 1.0','Program image span: 96 KiB')
     if ($UiMetrics) { $version+='UI metrics: document frame intervals in microseconds' }
     foreach ($spec in $modules) {
         $version+="$($spec.Name) $((Get-Item -LiteralPath "$out/$($spec.Name)").Length) bytes"

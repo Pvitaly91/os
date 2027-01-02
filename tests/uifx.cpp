@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #define REQUIRE(expr) do { if(!(expr)){ std::fprintf(stderr,"uifx.cpp:%d %s\n",__LINE__,#expr); std::exit(1); } } while(0)
 
@@ -46,8 +47,9 @@ void shapes(const UiFx& fx){
         for(unsigned id=0;id<UIFX_ICON_COUNT;++id){
             const auto mask=fx.icon(id,size);
             coverage(mask,size*size);
+            uint8_t copy[44*44];std::memcpy(copy,mask,size*size);
             for(unsigned other=0;other<id;++other)
-                REQUIRE(std::memcmp(mask,fx.icon(other,size),size*size));
+                REQUIRE(std::memcmp(copy,fx.icon(other,size),size*size));
         }
     }
     REQUIRE(!fx.icon(UIFX_FOLDER,0) && !fx.icon(UIFX_FOLDER,32));
@@ -63,6 +65,40 @@ void shapes(const UiFx& fx){
     REQUIRE(partial);
 }
 
+static unsigned mode,reads;
+static unsigned readSvg(unsigned id,char* out,unsigned cap){
+    ++reads;if(id!=UIFX_FOLDER||mode==0)return 0;
+    if(mode==3)return cap+1;
+    const char* svg=mode==1?"<svg viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" d=\"M1 1 H23 V23 H1 Z\"/></svg>":
+        "<svg viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" d=\"M-1 0 L23 23 Z\"/></svg>";
+    const unsigned n=unsigned(std::strlen(svg));REQUIRE(n<=cap);std::memcpy(out,svg,n);return n;
+}
+void resources(){
+    UiFx2 fx{{OS_UIFX_SVG_ABI,sizeof(UiFx2)}};
+    REQUIRE(uifx_main(&fx.base)&&uifx_valid(&fx.base)&&fx.configure&&fx.stats);
+    fx.configure(readSvg);mode=0;reads=0;
+    for(unsigned size: {16u,22u,32u,44u,64u})
+        for(unsigned id=0;id<UIFX_RESOURCE_COUNT;++id){
+            const auto* mask=fx.base.icon(id,size);REQUIRE(mask);
+            unsigned ink=0,blank=0;for(unsigned i=0;i<size*size;++i){ink+=mask[i];blank+=mask[i]==0;}
+            REQUIRE(ink&&blank);
+        }
+    UiIconStats s{};fx.stats(&s);REQUIRE(s.misses==5*UIFX_RESOURCE_COUNT&&s.evictions&&s.bytes<=8192&&s.fallback==s.misses);
+    REQUIRE(!fx.base.icon(UIFX_RESOURCE_COUNT,22)&&!fx.base.icon(UIFX_FOLDER,65)&&!fx.base.icon(UIFX_FOLDER,15));
+    fx.configure(readSvg);mode=0;reads=0;
+    uint8_t expected[22*22];std::memcpy(expected,fx.base.icon(UIFX_FOLDER,22),sizeof expected);
+    REQUIRE(reads==1&&!std::memcmp(expected,fx.base.icon(UIFX_FOLDER,22),sizeof expected));
+    fx.stats(&s);REQUIRE(s.hits==1&&s.misses==1&&reads==1);
+    fx.configure(readSvg);mode=1;
+    REQUIRE(std::memcmp(expected,fx.base.icon(UIFX_FOLDER,22),sizeof expected));
+    fx.stats(&s);REQUIRE(s.custom==1&&s.fallback==0);
+    for(mode=2;mode<=3;++mode){
+        fx.configure(readSvg);
+        REQUIRE(!std::memcmp(expected,fx.base.icon(UIFX_FOLDER,22),sizeof expected));
+        fx.stats(&s);REQUIRE(s.invalid==1&&s.fallback==1);
+    }
+    fx.configure(nullptr);
+}
 void easing(const UiFx& fx){
     REQUIRE(fx.ease(0,0)==255 && fx.ease(0,255)==0 && fx.ease(255,255)==255);
     REQUIRE(fx.ease(300,255)==255 && fx.ease(1,2)>128 && fx.ease(1,2)<255);
@@ -88,4 +124,5 @@ int main(){
     font(fx);
     shapes(fx);
     easing(fx);
+    resources();
 }

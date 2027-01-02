@@ -134,3 +134,14 @@ function Test-PreXhciBuild([string]$Guest) {
         !(Select-String -LiteralPath $manifest -Pattern '  guest\\XHCI\.DRV$' -Quiet) -and
         !(Test-Path -LiteralPath (Join-Path $Guest 'XHCI.DRV'))
 }
+
+function Get-UiIconNames {
+    $seen=@{}
+    foreach($line in Get-Content -LiteralPath "$PSScriptRoot\..\src\core\ui_icons.def"){
+        if($line -cnotmatch '^UI_ICON\([A-Z]+, "([a-z]{1,8}\.svg)"\)$'){throw "Bad SVG registry: $line"}
+        $name=$Matches[1]
+        if($seen.ContainsKey($name)){throw "Duplicate SVG: $name"}
+        $seen[$name]=$true
+        $name
+    }
+}

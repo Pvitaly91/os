@@ -104,7 +104,7 @@ static int rounded(int x,int y,int w,int h,unsigned rgb) {
     return 1;
 }
 static int icon(int x,int y,unsigned id,unsigned size,unsigned rgb) {
-    if(!canvas.pixels || !effects || (size!=22 && size!=44))return 0;
+    if(!canvas.pixels || !effects || (size<UIFX_ICON_MIN || size>UIFX_ICON_MAX))return 0;
     GdiRect r={x,y,(int)size,(int)size};
     return mask(r,effects->icon(id,size),size,size*size,rgb);
 }

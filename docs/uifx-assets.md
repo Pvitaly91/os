@@ -1,3 +1,5 @@
+> Stage 8 update: the fixed 22/44 px icon bitmap atlas described below belongs to the stage 0–7 baseline. Runtime SVG resources and the current contract are documented in [Unified Icons](unified-icons.md). PlutoSVG/PlutoVG can validate the shared SVG sources on the host; the guest uses a bounded vector parser. The old atlas hash is historical.
+
 # Підготовка ресурсів UIFX
 
 Звичайна збірка ОС працює офлайн з [готовим атласом](../src/graphics/uifx_assets.h).
@@ -13,7 +15,7 @@
 | PlutoVG | `e37550c3e921957a62b369d9315897c5695ab050` | [MIT](https://github.com/sammycage/plutovg/blob/e37550c3e921957a62b369d9315897c5695ab050/LICENSE) |
 | PlutoSVG | `fd8a080b3d0bccc41f1ae708d3785e7f08398a58` | [MIT](https://github.com/sammycage/plutosvg/blob/fd8a080b3d0bccc41f1ae708d3785e7f08398a58/LICENSE) |
 | AHEasing | `82d85f7183e207bf4405d427a723a8a85406ddf4` | [Unlicense](https://github.com/warrenm/AHEasing/blob/82d85f7183e207bf4405d427a723a8a85406ddf4/AHEasing/easing.c) |
-| Піктограми | [П'ять власних SVG](../tools/uifx/icons) | Код проєкту |
+| Піктограми | [П'ять власних SVG](../assets/icons) | Код проєкту |
 
 The host tool uses FreeType. Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.
 

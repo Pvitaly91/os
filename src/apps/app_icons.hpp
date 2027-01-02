@@ -91,12 +91,15 @@ inline void art(void (*fill)(int,int,int,int,unsigned),int x,int y,int kind,int 
         if(r>l && bot>t)fill(x+l,y+t,r-l,bot-t,s.color);
     };
     if(kind<0 || kind>=ArtCount || size<=0)return;
-    if(theme::decor && (size==22 || size==44)){
-        const int id=kind==FilesArt?UIFX_FOLDER:kind==EditorArt?UIFX_FILE:
-                     kind==SettingsArt?UIFX_SETTINGS:kind==PhotoArt?UIFX_PHOTO:-1;
+    if(theme::decor){
+        static constexpr unsigned ids[]={UIFX_FOLDER,UIFX_FILE,UIFX_SETTINGS,UIFX_SHORTCUT,
+            UIFX_DISPLAY,UIFX_MOUSE,UIFX_KEYBOARD,UIFX_INFO,UIFX_OTHER,UIFX_TASKS,
+            UIFX_ASSOC,UIFX_PHOTO,UIFX_DEVICES,UIFX_POWER};
+        static_assert(sizeof(ids)/sizeof(*ids)==ArtCount,"app icon registry");
+        const unsigned id=ids[kind];
         const unsigned ink=kind==FilesArt?0xe49b2b:kind==EditorArt?0x547eb4:
                            kind==PhotoArt?0x378b79:unsigned(theme::SelectedNavBorder);
-        if(id>=0 && theme::decor->icon(x,y,unsigned(id),size,ink))return;
+        if(theme::decor->icon(x,y,id,size,ink))return;
     }
     if(kind==SettingsArt && theme::aurora()){
         // Eight steel teeth and a recessed blue hub. Only filled runs are drawn.
@@ -163,6 +166,7 @@ inline void art(void (*fill)(int,int,int,int,unsigned),int x,int y,int kind,int 
 inline void application(void (*fill)(int,int,int,int,unsigned),int x,int y,module::Id id,int size) {
     const int kind=index(id);
     if(kind>=0){art(fill,x,y,kind,size);return;}
+    if(theme::decor && theme::decor->icon(x,y,UIFX_APP,size,theme::SelectedNavBorder))return;
     fill(x+1,y+2,size-2,size-4,0x456784);
     fill(x+2,y+3,size-4,size/4,0x8ab9d9);
     fill(x+2,y+3+size/4,size-4,size-6-size/4,0xe5eff8);

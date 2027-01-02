@@ -1,5 +1,6 @@
 #include "core/hal.hpp"
 #include "core/user_policy.hpp"
+#include "core/uifx.h"
 #include "core/smp_syscall.hpp"
 #include "core/clipboard_protocol.hpp"
 #include "core/fileops_protocol.hpp"
@@ -995,6 +996,36 @@ uint32_t userCall(uint32_t number,uint32_t arg) {
     case Call::StopRequested: return userStopping();
     case Call::ThemeState: return arg?BadArgument:themeState();
     case Call::UiProfile: return arg?BadArgument:uiProfile();
+    case Call::UiIconRead: {
+        LibraryView v{};
+        if(!uiEnabled(uiProfile()) || !uiClient(ctx.program,ctx.caps) ||
+           libraryInfo(module::Id::UiFx,module::Abi,v)!=Ok)return Denied;
+        UiIconRequest r{};
+        if(!request(arg,r)||!output<uint32_t>(r.out))return BadAddress;
+        if(r.id>=UIFX_RESOURCE_COUNT||r.capacity!=UIFX_SVG_LIMIT)return BadArgument;
+        if(!span(r.buffer,r.capacity,true))return BadAddress;
+        static constexpr const char* paths[]={
+#define UI_ICON(id,name) "C:\\OS\\Icons\\" name,
+#include "core/ui_icons.def"
+#undef UI_ICON
+        };
+        Path p;Entry e{};char data[UIFX_SVG_LIMIT];size_t n=0;
+        auto* disk=kernelFiles();
+        if(!disk||Path::parse(paths[r.id],p)!=Error::ok)return Unavailable;
+        storageCall(true);
+        const auto rc=disk->stat(p,e);
+        if(rc==Error::ok&&!e.directory&&e.size&&e.size<=r.capacity){
+            if(disk->read(p,data,size_t(e.size),n)!=Error::ok||n!=e.size)n=0;
+        }else if(rc==Error::ok&&!e.directory&&e.size>r.capacity)n=UIFX_SVG_LIMIT+1;
+        storageCall(false);
+        if(n&&n<=r.capacity){
+            memcpy(reinterpret_cast<void*>(r.buffer),data,n);
+#ifdef OS_UI_METRICS
+            runtime.log("UI ICON disk SVG\n");
+#endif
+        }
+        put(r.out,uint32_t(n));return Ok;
+    }
     case Call::UiReject: {
         // Only a mapped, built-in rendering client can report an ABI failure.
         LibraryView v{};

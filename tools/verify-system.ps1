@@ -155,7 +155,21 @@ try {
     $osFiles=@(Get-ShortEntries $os[0].First)
     $cfg=@($osFiles | Where-Object SFN -CEQ 'SETTINGSCFG')
     $configDir=@($osFiles | Where-Object SFN -CEQ 'CONFIGS    ')
-    if ($cfg.Count -gt 1 -or $configDir.Count -gt 1 -or $osFiles.Count -ne (7+$cfg.Count+$configDir.Count)) { throw 'Unexpected system entries' }
+    $iconDir=@($osFiles | Where-Object SFN -CEQ 'ICONS      ')
+    $hasIcons=Select-String -LiteralPath "$Guest\version.txt" -SimpleMatch 'Icon resources: SVG 1.0' -Quiet
+    if($iconDir.Count -ne [int]$hasIcons){throw 'Missing or unexpected icon directory'}
+    if($hasIcons){
+        if($iconDir[0].Attr -ne 0x14){throw 'Invalid icon directory attributes'}
+        $icons=@(Get-ShortEntries $iconDir[0].First)
+        $names=@(Get-UiIconNames)
+        if($icons.Count -ne $names.Count){throw 'Unexpected icon count'}
+        foreach($name in $names){
+            $parts=$name.ToUpperInvariant().Split('.')
+            Compare-SystemFile ($parts[0].PadRight(8)+$parts[1]) "icons\$name" 0x20 $icons
+        }
+        'PASS editable SVG icon catalog'
+    }
+    if ($cfg.Count -gt 1 -or $configDir.Count -gt 1 -or $osFiles.Count -ne (7+$cfg.Count+$configDir.Count+$iconDir.Count)) { throw 'Unexpected system entries' }
     if ($configDir.Count) {
         if ($configDir[0].Attr -ne 0x14 -and $configDir[0].Attr -ne 0x10) { throw 'Invalid OS\CONFIGS directory' }
         $configFiles=@(Get-ShortEntries $configDir[0].First)

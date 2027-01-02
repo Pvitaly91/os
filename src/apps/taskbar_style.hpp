@@ -18,6 +18,8 @@ inline void auroraTray(const Layout& l,Fill fill,unsigned mask){
     unsigned count=0;
     for(unsigned i=0;i<WINDOW_CAPACITY;++i)if(mask&(1u<<i))++count;
     if(l.desktopButton().w+int(count)*220>x-5)return;
+    if(theme::decor && theme::decor->icon(x-2,y-2,UIFX_NETWORK,16,AuroraInk) &&
+       theme::decor->icon(x+21,y-2,UIFX_VOLUME,16,AuroraInk))return;
     for(int i=0;i<3;++i){
         const int left=x+i*2,top=y+i*3,width=13-i*4;
         fill(left+2,top,width-4,1,AuroraInk);
@@ -54,7 +56,9 @@ inline void panelClock(const Layout& l,uint32_t time,Fill fill,Label label) {
         const int ty=r.y+(r.h-10)/2;
         const int nx=r.x-42;
         if(nx>l.desktopButton().w+4){
-            // Tiny network signal bars
+            if(!theme::decor || !theme::decor->icon(nx-3,ty-3,UIFX_NETWORK,16,theme::TrayIcon) ||
+               !theme::decor->icon(nx+15,ty-3,UIFX_VOLUME,16,theme::TrayIcon)){
+            // Tiny network signal bars (Basic fallback).
             fill(nx,ty+7,2,3,theme::TrayIcon);
             fill(nx+3,ty+5,2,5,theme::TrayIcon);
             fill(nx+6,ty+2,2,8,theme::TrayIcon);
@@ -64,6 +68,7 @@ inline void panelClock(const Layout& l,uint32_t time,Fill fill,Label label) {
             fill(sx+3,ty+1,2,8,theme::TrayIcon);
             fill(sx+6,ty+3,1,4,0x8ac9de);
             fill(sx+8,ty+1,1,8,0x8ac9de);
+            }
         }
     }
     char stamp[17];os::clock::format(time,stamp);

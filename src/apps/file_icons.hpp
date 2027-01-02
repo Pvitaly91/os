@@ -27,12 +27,13 @@ inline void scanGraphic(const Storage& fs,desktop::Items& items,unsigned page,As
 // A common icon renderer for file lists and the desktop at native sizes.
 inline void drawFileIcon(void (*fill)(int,int,int,int,unsigned),int x,int y,FileIcon kind,int size,bool link=false) {
     auto f=[&](int a,int b,int w,int h,unsigned c){int xx=a*size/16,yy=b*size/16;const int ww=(a+w)*size/16-xx,hh=(b+h)*size/16-yy;if(ww>0&&hh>0)fill(x+xx,y+yy,ww,hh,c);};
-    if(theme::decor && (size==22 || size==44)){
-        const int id=kind==FileIcon::Drive?UIFX_DRIVE:kind==FileIcon::Folder?UIFX_FOLDER:
-            kind==FileIcon::Image?UIFX_PHOTO:kind==FileIcon::Unknown || kind==FileIcon::Text?UIFX_FILE:-1;
+    if(theme::decor && unsigned(kind)<10){
+        static constexpr unsigned ids[]={UIFX_UNKNOWN,UIFX_DRIVE,UIFX_FOLDER,UIFX_FILE,
+            UIFX_APP,UIFX_LIBRARY,UIFX_BINARY,UIFX_DRIVER,UIFX_PHOTO,UIFX_USB};
+        const unsigned id=ids[unsigned(kind)];
         const unsigned ink=kind==FileIcon::Folder?0xe49b2b:kind==FileIcon::Image?0x378b79:
             kind==FileIcon::Drive?unsigned(theme::TextMuted):0x527bab;
-        if(id>=0 && theme::decor->icon(x,y,unsigned(id),size,ink)){
+        if(theme::decor->icon(x,y,id,size,ink)){
             if(link)icons::art(fill,x,y,icons::ShortcutArt,size);
             return;
         }

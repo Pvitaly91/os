@@ -127,3 +127,7 @@ Remove-Item Env:OS_QEMU_STOCK_GROUP
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\uifx\compare.ps1 -Baseline .\build\baseline\system-87cd5aa70c6d\accept-1ed792efe146\disks -Current .\build\uifx\system-26be753a9c75\accept-3f258129deb5\disks
 ```
+
+## Stage 8 — Unified Icon System & UI Resources
+
+See [Unified Icons](unified-icons.md) for the runtime SVG resource contract, cache, installation and tests. Stage 0–7 results above remain historical.

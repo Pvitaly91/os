@@ -37,6 +37,7 @@ void numbers(){
     for(auto e:entries){
         if(e.call==Call::UiProfile){CHECK(uint32_t(e.call)==0x0c15u && e.capability==Basic);continue;}
         if(e.call==Call::UiSelect){CHECK(uint32_t(e.call)==0x0c16u && e.capability==SystemUI);continue;}
+        if(e.call==Call::UiIconRead){CHECK(uint32_t(e.call)==0x0c18u && e.capability==Basic);continue;}
         if(e.call==Call::UiReject){CHECK(uint32_t(e.call)==0x0c17u && e.capability==Basic);continue;}
         if(e.call==Call::ThemeState){CHECK(uint32_t(e.call)==0x0c13u && e.capability==Basic);continue;}
         if(e.call==Call::ThemeSelect){CHECK(uint32_t(e.call)==0x0c14u && e.capability==SystemUI);continue;}
@@ -83,7 +84,7 @@ void numbers(){
         CHECK(requiredCapability(e.call)==e.capability);
         CHECK(e.capability && !(e.capability&(e.capability-1)));
     }
-    CHECK(sizeof(entries)/sizeof(entries[0])==156 && hash==0x467275cfu);
+    CHECK(sizeof(entries)/sizeof(entries[0])==157 && hash==0x467275cfu);
     for(uint32_t n=0;n<=0x1300;++n){
         uint32_t mask=0;unsigned matches=0;
         for(auto e:entries)if(uint32_t(e.call)==n){++matches;mask=e.capability;}
@@ -135,7 +136,7 @@ void policy(){
         for(auto e:entries)if(e.capability==Basic){
             bool safe=e.call==Call::Exit||e.call==Call::Current||e.call==Call::Log||e.call==Call::Version||e.call==Call::Capabilities;
             CHECK(serviceBasicAllowed(caps,e.call,false)==safe);
-            CHECK(serviceBasicAllowed(caps,e.call,true)==(safe||(i==0&&(e.call==Call::LibraryOpen||e.call==Call::LibraryInfo||e.call==Call::ThemeState||e.call==Call::UiProfile||e.call==Call::UiReject))));
+            CHECK(serviceBasicAllowed(caps,e.call,true)==(safe||(i==0&&(e.call==Call::LibraryOpen||e.call==Call::LibraryInfo||e.call==Call::ThemeState||e.call==Call::UiProfile||e.call==Call::UiReject||e.call==Call::UiIconRead))));
         }
     }
 }

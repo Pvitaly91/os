@@ -166,7 +166,7 @@ unsigned count(){return broker?host.count():0;}
 void close(uint32_t){if(broker)host.close();}
 int chooseFile(const FileDialogHost* h,const FileDialogRequest* q,FileDialogResult* r){return fileDialog(h,q,r,*g);}
 void fileIcon(int x,int y,int kind,int size,bool link){
-    if(size!=22 && size!=44)return;
+    if(size<int(UIFX_ICON_MIN) || size>int(UIFX_ICON_MAX))return;
     os::app::icons::drawFileIcon(g->fill,x,y,os::app::icons::FileIcon(kind),size,link);
 }
 void menuDraw(const os::menu::State* state){os::menu::impl::draw(state,*g);}

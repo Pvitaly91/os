@@ -28,6 +28,10 @@ inline bool openConio(const ConioHost& host,OsConio& out) {
 // Each client owns its own table. LibraryOpen pins the read-only image until
 // process exit. No service receives a callback or a pointer to the atlas.
 inline UiFx effects{};
+inline unsigned readUiIcon(unsigned id,char* data,unsigned capacity){
+    uint32_t size=0;const UiIconRequest r{id,address(data),capacity,address(&size)};
+    return invoke(Call::UiIconRead,address(&r))==Ok?size:0;
+}
 inline GdiDecor decoration{};
 inline bool checkedEffects=false;
 inline FileIconDraw fileIconDraw=nullptr;
@@ -42,9 +46,16 @@ inline const UiFx* openEffects() {
         const auto p=reinterpret_cast<uint32_t>(fn);
         return p>=v.base && p-v.base>=4096 && p-v.base<v.readOnlyBytes;
     };
-    if(validLibrary(v,module::Id::UiFx) && reinterpret_cast<UiFxStart>(v.entry)(&effects) &&
-        uifx_valid(&effects) && inside(effects.glyph) && inside(effects.icon) &&
-        inside(effects.corner) && inside(effects.ease))return &effects;
+    if(validLibrary(v,module::Id::UiFx)){
+        const auto start=reinterpret_cast<UiFxStart>(v.entry);
+        const auto valid=[&](const UiFx& f){return uifx_valid(&f) && inside(f.glyph) &&
+            inside(f.icon) && inside(f.corner) && inside(f.ease);};
+        UiFx2 extended{{OS_UIFX_SVG_ABI,sizeof(UiFx2)}};
+        if(start(&extended.base) && valid(extended.base) && inside(extended.configure) && inside(extended.stats)){
+            extended.configure(readUiIcon);effects=extended.base;return &effects;
+        }
+        if(start(&effects) && valid(effects))return &effects;
+    }
     effects={};invoke(Call::UiReject);return nullptr;
 }
 inline bool openGdi(const GdiHost* host,UserGdi& out) {

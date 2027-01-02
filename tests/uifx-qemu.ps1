@@ -81,7 +81,7 @@ function Assert-UiMaps([string]$label,[bool]$enhanced){
         if([regex]::Matches($trace,'UI TIMER START').Count -ne [regex]::Matches($trace,'UI TIMER STOP').Count){throw 'Animation timer not stopped'}
         $entries=$maps[0].Groups
         Record-Result "UIFX $label mapped=$($maps.Count) firstRO=$($entries[4].Value) privatePerClient=$($entries[5].Value)"
-    }elseif($trace -notmatch 'UI BOOT BASIC' -or $maps.Count -or $trace -match 'UIFX FALLBACK|UI TIMER START|UIFX FILES'){
+    }elseif($trace -notmatch 'UI BOOT BASIC' -or $maps.Count -or $trace -match 'UIFX FALLBACK|UI TIMER START|UIFX FILES|UI ICON disk SVG'){
         throw 'Basic attempted effects'
     }
 }
@@ -103,6 +103,10 @@ function Enable-UiProfile {
     Start-Sleep -Milliseconds 250
     Screenshot 'basic-next-enhanced'
     Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+}
+if($env:OS_UIFX_CASE -eq 'icons'){
+    . "$PSScriptRoot\uifx-icons.ps1"
+    return
 }
 if($env:OS_UIFX_CASE -in 'stress','low','modes'){
     . "$PSScriptRoot\uifx-stress.ps1"

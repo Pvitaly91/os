@@ -2,6 +2,7 @@
 #include "x86/modules.hpp"
 #include "core/provider_config.hpp"
 #include "core/boot_info.h"
+#include "core/uifx.h"
 #include "storage/partition.hpp"
 #include <filesystem>
 #include <cstdio>
@@ -62,6 +63,12 @@ static std::string installedPath(const os::module::Spec& spec) {
     char name[13];os::module::diskFilename(spec.id,name);
     return path+"/"+name;
 }
+static constexpr const char* iconNames[]={
+#define UI_ICON(id,name) name,
+#include "core/ui_icons.def"
+#undef UI_ICON
+};
+static_assert(sizeof(iconNames)/sizeof(*iconNames)==UIFX_RESOURCE_COUNT);
 struct SystemFiles {
     Bytes boot, kernel, version;
     std::vector<Bytes> modules;
@@ -69,6 +76,7 @@ struct SystemFiles {
     Bytes providerConfigs[os::app::config::PartCount];
     Bytes photo, demo[3];
     Bytes efi;
+    std::vector<Bytes> icons;
     bool populateDemo() const {
         const char* paths[]={"0:/Photos/Lake.bmp","0:/Photos/Mountain-lake.png","0:/Photos/Wildflowers.jpg"};
         if(f_mkdir("0:/Apps")!=FR_OK || f_mkdir("0:/Photos")!=FR_OK ||
@@ -107,6 +115,13 @@ struct SystemFiles {
             f_chmod("0:/OS",AM_SYS|AM_HID,flags)==FR_OK)) return false;
         for (auto dir : {"0:/OS/Drivers","0:/OS/Apps","0:/OS/System","0:/OS/Tools","0:/OS/Libs","0:/OS/Libs/FileTypes","0:/OS/Configs"}) {
             if (f_mkdir(dir)!=FR_OK || f_chmod(dir,AM_SYS,flags)!=FR_OK) return false;
+        }
+        if(!icons.empty()){
+            if(f_mkdir("0:/OS/Icons")!=FR_OK||f_chmod("0:/OS/Icons",AM_SYS,flags)!=FR_OK)return false;
+            for(unsigned k=0;k<icons.size();++k){
+                const auto path=std::string("0:/OS/Icons/")+iconNames[k];
+                if(!storeFile(path.c_str(),icons[k].data(),UINT(icons[k].size())))return false;
+            }
         }
         size_t i=0;bool settingsDir=false;
         for (const auto& spec : os::module::all) {
@@ -163,6 +178,16 @@ static bool uiFixture(const char* fault) {
     constexpr auto cfg="0:/OS/Configs/other.cfg";
     if(!std::strcmp(fault,"readonly"))return f_chmod(cfg,AM_RDO,AM_RDO)==FR_OK;
     if(f_unlink(cfg)!=FR_OK || !seed(cfg,"Version=1\nAccent=0\nStartGraphics=0\nStartupTheme=0\nEnhancedUI=1\n"))return false;
+    if(!std::strncmp(fault,"icon-",5)){
+        constexpr auto icon="0:/OS/Icons/drive.svg";
+        if(!std::strcmp(fault,"icon-default"))return true;
+        if(f_unlink(icon)!=FR_OK)return false;
+        if(!std::strcmp(fault,"icon-missing"))return true;
+        if(!std::strcmp(fault,"icon-invalid"))return seed(icon,"not an SVG");
+        if(!std::strcmp(fault,"icon-custom"))return seed(icon,
+            "<svg viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" d=\"M2 2 H22 V22 H2 Z\"/></svg>");
+        return false;
+    }
     const auto& spec=*os::module::find(os::module::Id::UiFx);
     const auto path=installedPath(spec);
     FILINFO info{};
@@ -419,6 +444,7 @@ int main(int argc, char** argv) try {
         const fs::path folder(argv[3]);
         os={input(folder/"diskboot.bin"),input(folder/"kernel.bin",SystemVolumeBytes),input(folder/"version.txt"),{}};
         os.loadModules(folder);
+        if(fs::exists(folder/"icons"))for(auto name:iconNames)os.icons.push_back(input(folder/"icons"/name,UIFX_SVG_LIMIT));
         if(fs::exists(folder/"BOOTX64.EFI")){
             os.efi=input(folder/"BOOTX64.EFI");
             if(os.efi.size()<64||le(os.efi.data(),2)!=0x5a4d)throw std::runtime_error("invalid EFI loader");

@@ -30,7 +30,8 @@ inline void command(const OsGdi& g,GdiRect cell,unsigned icon,const char* label,
     const unsigned ink=enabled?theme::TextPrimary:theme::TextMuted;
     const int width=int(strlen(label))*GUI_FONT_W;
     const int x=cell.x+(cell.w-width-20)/2,y=cell.y+(cell.h-14)/2;
-    for(int row=0;row<14;++row){
+    if(icon>=8)return;
+    if(!theme::decor || !theme::decor->icon(x,y-1,UIFX_UP+icon,16,ink))for(int row=0;row<14;++row){
         const unsigned bits=glyphs[icon][row];
         for(int i=0;i<16;){
             if(!(bits&(0x8000u>>i))){++i;continue;}
