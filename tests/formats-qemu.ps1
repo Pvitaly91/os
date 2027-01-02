@@ -31,6 +31,31 @@ function Assert-FormatSharing([string]$trace,[int]$slot) {
         if($trace -notmatch "(?m)^USER CALL id=$owner cpl=3\r?$"){throw "No Ring 3 marker for PID $owner"}
     }
 }
+if($env:OS_FORMAT_CASE -eq 'svg'){
+    Invoke-Guest 'formats-svg' {
+        Start-FormatsFiles
+        Send-Keys 'ret' 'OPEN C:\'
+        Send-Keys 'home down down down ret' 'OPEN C:\OS'
+        Send-Keys 'end ret' 'OPEN C:\OS\Icons'
+        Send-Keys 'home'
+        Send-Keys 'p' 'FILES PREVIEW ON'
+        Wait-Preview 'SVG' 'svg-preview'
+        Send-Keys 'ret' 'PHOTO OPEN C:\OS\Icons\drive.svg'
+        Wait-Serial 'PHOTO VIEWER READY'
+        if((Read-Serial) -notmatch 'PHOTO SVG RENDER 258x258'){throw 'SVG fit used native pixels instead of re-rendering'}
+        Screenshot 'svg-photo'
+        Send-Keys 'f2' 'PHOTO SVG RENDER 24x24'
+        Send-Keys 'f2' 'PHOTO SVG RENDER 258x258'
+        Send-Keys 'right' 'PHOTO OPEN C:\OS\Icons\folder.svg'
+        Screenshot 'svg-next'
+        Assert-FormatSharing (Read-Serial) 12
+        Send-Keys 'esc' 'PHOTO VIEWER CLOSED'
+        Send-Keys 'esc' 'SHELL 800x600x32 TASKBAR'
+        Send-Keys 'esc' 'DESKTOP READY'
+    } -ramMiB 64 -temporary
+    Record-Result 'PASS SVG preview, default association, Photo open/next and shared Ring 3 decoder'
+    return
+}
 if(!$env:OS_FORMAT_CASE -or $env:OS_FORMAT_CASE -eq 'panel'){
     Invoke-Guest 'formats-panel' {
         Start-FormatsFiles
@@ -38,7 +63,7 @@ if(!$env:OS_FORMAT_CASE -or $env:OS_FORMAT_CASE -eq 'panel'){
         Send-Keys 'down' 'SELECT Привіт.txt'
         Start-Sleep -Milliseconds 400
         Screenshot '01-before'
-        if((Read-Serial) -match 'PREVIEW\.APP|^PREVIEW |LIB MAP pid=\d+ slot=(?:6|7|8|9|10) '){throw 'Preview started with the panel disabled'}
+        if((Read-Serial) -match 'PREVIEW\.APP|^PREVIEW |LIB MAP pid=\d+ slot=(?:6|7|8|9|10|12) '){throw 'Preview started with the panel disabled'}
         Send-Keys 'p' 'FILES PREVIEW ON'
         Wait-Preview 'UTF-8' '02-ukrainian'
         Send-Keys 'f11' 'FILES GUI MAXIMIZED'
@@ -253,7 +278,7 @@ if(!$env:OS_FORMAT_CASE -or $env:OS_FORMAT_CASE -eq 'access'){
         Send-Keys 'end up ret' 'SYSCALL TEXT READY'
         Send-Keys 'f4' 'PREVIEW ACCESS DENIED PASS'
         Wait-Serial 'IPC CHECK PASS' 15
-        if((Read-Serial) -match 'PREVIEW\.APP|LIB MAP pid=\d+ slot=(?:6|7|8|9|10) '){throw 'Unauthorized client loaded preview'}
+        if((Read-Serial) -match 'PREVIEW\.APP|LIB MAP pid=\d+ slot=(?:6|7|8|9|10|12) '){throw 'Unauthorized client loaded preview'}
         Send-Keys 'esc' 'DESKTOP READY'
     }
     Record-Result 'PASS unauthorized connection, endpoint registration, send, reply and call rejected'
@@ -297,13 +322,13 @@ if(!$env:OS_FORMAT_CASE -or $env:OS_FORMAT_CASE -eq 'metadata'){
         Send-Keys 'home down down ret' 'OPEN C:\OS\Drivers'
         Start-Sleep -Milliseconds 400
         Screenshot '28-driver'
-        Send-Keys 'backspace end up ret' 'OPEN C:\OS\Libs'
+        if(Test-Path -LiteralPath "$guest\icons"){Send-Keys 'backspace end up up ret' 'OPEN C:\OS\Libs'}else{Send-Keys 'backspace end up ret' 'OPEN C:\OS\Libs'}
         if(Select-String -LiteralPath "$guest\version.txt" -SimpleMatch 'File types folder: LIBS\FileTypes' -Quiet){
             Send-Keys 'home down' 'SELECT conio.lib'
             Start-Sleep -Milliseconds 400
             Screenshot '29-library'
             Send-Keys 'home ret' 'OPEN C:\OS\Libs\FileTypes'
-            Send-Keys 'end' 'SELECT fmtjpeg.lib'
+            if(Test-Path -LiteralPath "$guest\FMTSVG.LIB"){Send-Keys 'end' 'SELECT fmtsvg.lib'}else{Send-Keys 'end' 'SELECT fmtjpeg.lib'}
             Send-Keys 'home' 'SELECT format.lib'
             Start-Sleep -Milliseconds 350
             Screenshot '35-filetypes'

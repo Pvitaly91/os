@@ -1,5 +1,6 @@
 #include "core/format_api.hpp"
 #include "core/identity.hpp"
+#include "core/svg_probe.hpp"
 #ifndef OS_FORMAT_HOST
 #include "apps/format_library.hpp"
 #endif
@@ -61,7 +62,8 @@ Status detect(const Source* src,Session* session){
     auto rc=readRange(*src,0,prefix,n);
     if(rc!=Status::Ok)return rc;
     for(const auto& reg:catalog){
-        if(reg.length && (reg.length>n || memcmp(prefix,reg.signature,reg.length)))continue;
+        if(reg.id==Svg){if(!os::svg::looksLike(prefix,n))continue;}
+        else if(reg.length && (reg.length>n || memcmp(prefix,reg.signature,reg.length)))continue;
         Handler h{};
         rc=resolve(reg,h);
         if(rc!=Status::Ok)return rc;
@@ -122,9 +124,16 @@ Status decodePreview(const Session* s,const Heap* heap,Preview* p){
 }
 Status decodeImage(const Session* s,const Heap* heap,Image* image){
     if(!live(s) || !image || image->pixels || !heap || !heap->allocate || !heap->release)return Status::Invalid;
+    const unsigned w=image->width,h=image->height;
     *image={};
     if(!(s->handler.capabilities&DecodeImage) || !s->handler.decodeImage)return Status::Unsupported;
-    return s->handler.decodeImage(s,heap,image);
+    if(s->handler.capabilities&DecodeAtSize){
+        if((w==0)!=(h==0))return Status::Invalid;
+        image->width=w;image->height=h;
+    }
+    const auto rc=s->handler.decodeImage(s,heap,image);
+    if(rc!=Status::Ok)*image={};
+    return rc;
 }
 }
 }

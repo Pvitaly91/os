@@ -17,7 +17,7 @@ inline constexpr char Defaults[]=
     TEXT_RULE("README") TEXT_RULE("LICENSE") TEXT_RULE("CHANGELOG") TEXT_RULE("MAKEFILE")
 #undef TEXT_RULE
 #define PHOTO_RULE(key) key "=D:\\Apps\\Photo.app\n"
-    PHOTO_RULE(".BMP") PHOTO_RULE(".PNG") PHOTO_RULE(".JPG") PHOTO_RULE(".JPEG")
+    PHOTO_RULE(".BMP") PHOTO_RULE(".PNG") PHOTO_RULE(".JPG") PHOTO_RULE(".JPEG") PHOTO_RULE(".SVG")
 #undef PHOTO_RULE
     ;
 inline bool reserved(const char* key) {

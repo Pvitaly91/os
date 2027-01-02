@@ -24,6 +24,7 @@ inline const char* description(const char* key){
     if(file_open::same(key,".BMP"))return "Bitmap image";
     if(file_open::same(key,".PNG"))return "PNG image";
     if(file_open::same(key,".JPG")||file_open::same(key,".JPEG"))return "JPEG image";
+    if(file_open::same(key,".SVG"))return "SVG vector image";
     return category(key)==Text?"Text document":"File type";
 }
 inline void icon(void (*fill)(int,int,int,int,unsigned),int x,int y,const user::ApplicationMetadataResult& m,int size){

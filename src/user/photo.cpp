@@ -26,6 +26,8 @@ struct Viewer {
     UserGdi gdi{};
     UserGui gui{};
     Image image{};
+    uint8_t* vectorData=nullptr;
+    uint32_t vectorBytes=0,nativeW=0,nativeH=0,attemptW=0,attemptH=0;
     Path file;
     menu::State context{};
     clipboard::Api clipboardApi{};
@@ -44,7 +46,25 @@ struct Viewer {
         const GdiSurface s{reinterpret_cast<uint32_t*>(surface.address),surface.width,surface.height,surface.stride,surface.bytes/4};
         return surface.width==win.width && surface.height==win.height && gdi.surface(&s);
     }
-    static format::Status decode(const format::Source& source,Image& next){
+    static void fitted(unsigned& w,unsigned& h,unsigned mw,unsigned mh){
+        if(!w||!h||!mw||!mh)return;
+        if(mw>4096)mw=4096;if(mh>4096)mh=4096;
+        if(w*mh>h*mw){h=h*mw/w;w=mw;}else{w=w*mh/h;h=mh;}
+        if(!w)w=1;if(!h)h=1;
+        while(w>4u*1024*1024/h){w=(w+1)/2;h=(h+1)/2;}
+    }
+    unsigned areaWidth()const{return win.width>12?win.width-12:0;}
+    unsigned areaHeight()const{return win.height>92?win.height-92:0;}
+    void clearVector(){
+        if(vectorData)photoRelease(vectorData);
+        vectorData=nullptr;vectorBytes=nativeW=nativeH=attemptW=attemptH=0;
+    }
+    void renderLog()const{
+        char text[48]="PHOTO SVG RENDER ";char* p=text+17;
+        number(p,image.width);*p++='x';number(p,image.height);*p++='\r';*p++='\n';*p=0;log(text);
+    }
+    static format::Status decode(const format::Source& source,Image& next,format::Info* info=nullptr,
+                                 unsigned mw=0,unsigned mh=0,uint8_t** keep=nullptr){
         using Result=format::Status;
         if(source.bytes>format::MaxFile)return Result::Limit;
         format::Api api{};
@@ -53,22 +73,40 @@ struct Viewer {
         format::Session session{};
         auto rc=api.open(&source,&session);
         if(rc!=Result::Ok)return rc;
-        rc=api.decodeImage(&session,&heap,&next);
+        if(info)*info=session.info;
+        uint8_t* retained=nullptr;
+        if(keep && (session.info.capabilities&format::DecodeAtSize)){
+            // Keep the validated source, not merely a low-resolution bitmap.
+            // Resizes re-render these bytes without another disk read.
+            if(source.bytes>format::MaxFile)rc=Result::Limit;
+            else{
+                retained=static_cast<uint8_t*>(photoAllocate(uint32_t(source.bytes)));
+                if(!retained)rc=Result::NoMemory;
+                else rc=format::readRange(source,0,retained,uint32_t(source.bytes));
+            }
+            api.close(&session);
+            if(rc==Result::Ok){const auto cached=format::memory(retained,uint32_t(source.bytes));rc=api.open(&cached,&session);}
+        }
+        if(rc==Result::Ok && mw&&mh&&(session.info.capabilities&format::DecodeAtSize)){
+            next.width=session.info.width;next.height=session.info.height;fitted(next.width,next.height,mw,mh);
+        }
+        if(rc==Result::Ok)rc=api.decodeImage(&session,&heap,&next);
         api.close(&session);
         if(rc==Result::Ok && (!next.pixels || !next.width || !next.height ||
              next.stride<next.width || next.height>next.capacity/next.stride))rc=Result::Invalid;
-        if(rc!=Result::Ok)discard(heap,next);
+        if(rc!=Result::Ok){discard(heap,next);if(retained)photoRelease(retained);}
+        else if(keep)*keep=retained;
         return rc;
     }
     bool load(const Path& path){
         using Result=format::Status;
         FormatFile input;
-        Image next{};
+        Image next{};format::Info info{};uint8_t* retained=nullptr;
         auto rc=input.open(path.text());
-        if(rc==Result::Ok)rc=decode(input.source,next);
+        if(rc==Result::Ok)rc=decode(input.source,next,&info,fit?areaWidth():0,fit?areaHeight():0,&retained);
         if(rc==Result::Ok)rc=input.check();
         if(rc!=Result::Ok){
-            discard(heap,next);
+            discard(heap,next);if(retained)photoRelease(retained);
             switch(rc){
             case Result::Limit:status="Image exceeds viewer limits";break;
             case Result::NoMemory:status="Not enough memory";break;
@@ -79,7 +117,8 @@ struct Viewer {
             }
             log("PHOTO DECODE REJECTED\r\n");return false;
         }
-        discard(heap,image);image=next;file=path;status=nullptr;panX=panY=0;
+        discard(heap,image);clearVector();image=next;file=path;status=nullptr;panX=panY=0;
+        if(retained){vectorData=retained;vectorBytes=uint32_t(input.source.bytes);nativeW=info.width;nativeH=info.height;renderLog();}
         log("PHOTO OPEN ");log(path.text());log("\r\n");return true;
     }
     bool adjacent(int direction){
@@ -107,7 +146,19 @@ struct Viewer {
         if(!target.drive()){status="No photos in this folder";return false;}
         return load(target);
     }
+    void refreshVector(){
+        if(!vectorData||!nativeW||!nativeH)return;
+        unsigned w=nativeW,h=nativeH;
+        if(fit)fitted(w,h,areaWidth(),areaHeight());
+        if((w==image.width&&h==image.height)||(w==attemptW&&h==attemptH))return;
+        attemptW=w;attemptH=h;
+        Image next{};auto source=format::memory(vectorData,vectorBytes);
+        const auto rc=decode(source,next,nullptr,fit?areaWidth():0,fit?areaHeight():0);
+        if(rc!=format::Status::Ok){status="Cannot render SVG at this size";return;}
+        discard(heap,image);image=next;status=nullptr;renderLog();
+    }
     bool draw(){
+        refreshVector();
         if(!acquire())return false;
         auto& d=gdi.draw;const int w=int(win.width),h=int(win.height);
         d.fill(0,0,w,h,0x192a3c);d.fill(0,0,w,60,0xe5edf3);
@@ -116,7 +167,7 @@ struct Viewer {
         d.label(8,36,w-16,0x243d51,file.drive()?file.text():image.pixels?"Clipboard image":"D:\\Photos");
         const int areaW=w-12,areaH=h-92;
         if(image.pixels && areaW>0 && areaH>0){
-            unsigned sw=image.width,sh=image.height;
+            unsigned sw=vectorData?nativeW:image.width,sh=vectorData?nativeH:image.height;
             if(fit){
                 if(sw*unsigned(areaH)>sh*unsigned(areaW)){sh=sh*unsigned(areaW)/sw;sw=unsigned(areaW);}
                 else {sw=sw*unsigned(areaH)/sh;sh=unsigned(areaH);}
@@ -135,7 +186,7 @@ struct Viewer {
         }else if(!image.pixels)d.caption(10,90,w-20,0xc6d8e5,"Open a photo");
         d.fill(0,h-24,w,24,0xe5edf3);
         char dims[80]{};char* end=dims;
-        if(image.pixels){number(end,image.width);*end++=' ';*end++='x';*end++=' ';number(end,image.height);*end++=' ';*end++=' ';copyText(end,fit?"Fit":"100%",sizeof dims-unsigned(end-dims));}
+        if(image.pixels){number(end,vectorData?nativeW:image.width);*end++=' ';*end++='x';*end++=' ';number(end,vectorData?nativeH:image.height);*end++=' ';*end++=' ';copyText(end,fit?"Fit":"100%",sizeof dims-unsigned(end-dims));}
         d.label(8,h-20,w-16,0x243d51,status?status:dims);
         gui.contextMenu->draw(&context);
         return surfaceSubmit(win.handle,surface,{0,0,w,h})==Ok;
@@ -164,7 +215,7 @@ struct Viewer {
     bool clipboardReady(){return clipboard::validApi(clipboardApi)||openClipboard(clipboardApi)==Ok;}
     void copyImage(){
         if(!image.pixels||!clipboardReady()){status="No image or clipboard unavailable";return;}
-        // Encode the displayed original pixels, not the desktop or scaled view.
+        // Encode original raster pixels (or the current SVG raster), never the desktop.
         const uint32_t row=(image.width*3+3)&~3u;
         if(!row||image.height>(clipboard::MaxBytes-54)/row){status="Image exceeds clipboard capacity (1 MiB)";return;}
         const uint32_t bytes=54+row*image.height;auto* data=static_cast<uint8_t*>(photoAllocate(bytes));if(!data){status="Not enough memory";return;}
@@ -181,7 +232,7 @@ struct Viewer {
         auto* data=static_cast<uint8_t*>(photoAllocate(snap.info.bytes));if(!data){status="Not enough memory";return;}
         const auto rc=clipboardApi.readData(&snap,data,snap.info.bytes,nullptr);Image next{};const bool ok=rc==Ok && decode(format::memory(data,snap.info.bytes),next)==format::Status::Ok;photoRelease(data);
         if(!ok){status=rc==clipboard::Stale?"Clipboard changed":"Cannot decode clipboard image";return;}
-        discard(heap,image);image=next;file={};panX=panY=0;status="Image pasted";log("PHOTO IMAGE PASTE PASS\r\n");
+        discard(heap,image);clearVector();image=next;file={};panX=panY=0;status="Image pasted";log("PHOTO IMAGE PASTE PASS\r\n");
     }
     bool openMenu(int x,int y){
         // Cut remains disabled. Keep the path commands, and expose separate
@@ -268,6 +319,6 @@ extern "C" void app_main(unsigned){
         }
         if(viewer.closing || (redraw && !viewer.draw()))break;
     }
-    viewer.gdi.surface(nullptr);discard(heap,viewer.image);windowClose(viewer.win.handle);
+    viewer.gdi.surface(nullptr);discard(heap,viewer.image);viewer.clearVector();windowClose(viewer.win.handle);
     log("PHOTO VIEWER CLOSED\r\n");os::user::exit();
 }

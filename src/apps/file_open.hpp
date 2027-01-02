@@ -11,7 +11,7 @@ inline bool extension(const char* name,const char* ext){
 }
 inline bool executable(const char* name){return extension(name,".APP");}
 inline bool portable(const Path& p){return p.drive() && !p.root() && executable(p.name()) && !systemPath(p);}
-inline bool image(const char* name){return extension(name,".BMP") || extension(name,".PNG") || extension(name,".JPG") || extension(name,".JPEG");}
+inline bool image(const char* name){return extension(name,".BMP") || extension(name,".PNG") || extension(name,".JPG") || extension(name,".JPEG") || extension(name,".SVG");}
 
 inline bool text(const char* name){
     const char* extensions[]={".TXT",".TEXT",".LOG",".MD",".INI",".CFG",".CONF",".CSV",".TSV",".JSON",".XML",".HTML",".HTM",".CSS",".JS",".C",".CPP",".H",".HPP",".ASM",".S",".PY",".YAML",".YML"};

@@ -115,6 +115,7 @@ void policy(){
         CHECK(os::module::userLibrary(id) && !os::module::residentLibrary(id));
         CHECK(os::module::userLibrarySlot(id)==slot++ && os::module::location(id)==os::module::Folder::FILETYPES);
     }
+    CHECK(os::module::userLibrarySlot(Id::FmtSvg)==12 && os::module::formatLibrary(Id::FmtSvg) && !os::module::residentLibrary(Id::FmtSvg));
     CHECK(programCapabilities(Id::Editor,false)==programCapabilities(Id::Manager,true));
     CHECK(programCapabilities(Id::Window,false)==(Basic|Windows|Shared|Surfaces));
     CHECK(programCapabilities(Id::TransferManager,false)==(Basic|Ipc|Shared|Windows|Surfaces));

@@ -3,3 +3,4 @@
 OS_IMAGE_FORMAT(Bmp, FmtBmp, "BM", "bmp")
 OS_IMAGE_FORMAT(Png, FmtPng, "\x89PNG\r\n\x1a\n", "png")
 OS_IMAGE_FORMAT(Jpeg, FmtJpeg, "\xff\xd8", "jpg;jpeg")
+OS_IMAGE_FORMAT(Svg, FmtSvg, "<svg", "svg")

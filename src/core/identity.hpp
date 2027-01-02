@@ -22,7 +22,7 @@ constexpr Folder location(Id id) {
 }
 // Only these libraries have a user-safe callback ABI and preserved fixups.
 // Stable slots are architecture-local virtual addresses, never caller-supplied.
-constexpr unsigned UserLibraryCount=12;
+constexpr unsigned UserLibraryCount=13;
 constexpr unsigned userLibrarySlot(Id id) {
     switch(id) {
     case Id::Conio:return 0;
@@ -37,6 +37,7 @@ constexpr unsigned userLibrarySlot(Id id) {
     case Id::FmtPng:return 9;
     case Id::FmtJpeg:return 10;
     case Id::UiFx:return 11;
+    case Id::FmtSvg:return 12;
     default:return UserLibraryCount;
     }
 }

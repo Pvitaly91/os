@@ -250,6 +250,7 @@ try {
     $preFileOps=Test-PreFileOpsBuild $Guest
     $modules=@(Get-ModuleSpecs | Where-Object { ($_.Name -cne 'ASSOC.APP' -or (Test-Path -LiteralPath "$Guest\assoc.cfg")) -and
         ($_.Name -cne 'CLIPBRD.APP' -or !$preClipboard) -and
+        ($_.Name -cne 'FMTSVG.LIB' -or !(Test-PreSvgBuild $Guest)) -and
         ($_.Name -cne 'UIFX.LIB' -or !(Test-PreUiFxBuild $Guest)) -and
         ($_.Name -cne 'SYSTEM.LIB' -or !(Test-PreSystemLibBuild $Guest)) -and
         ($_.Name -cne 'CLIPBRD.LIB' -or !$preClipboardLib) -and

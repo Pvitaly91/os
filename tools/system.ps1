@@ -16,7 +16,7 @@ function Find-SystemBuild([string]$Project,[string]$Marker,[string]$BuildRoot) {
         $mark=Join-Path $item.FullName $Marker
         if (Test-Path -LiteralPath $mark -PathType Leaf) {
             Assert-PlainPath $mark $false
-            if ([IO.File]::ReadAllText($mark) -cin @(if($Marker -ne 'modules-host-layout3.ok'){'OS-MODULES-v33-layout3';'OS-MODULES-v34-layout3'};'OS-MODULES-v36-dynamic1';'OS-MODULES-v37-pnp1','OS-MODULES-v38-resources1','OS-MODULES-v38-filetypes1','OS-MODULES-v38-uifx1','OS-MODULES-v38-icons1')) { Get-Item -LiteralPath $mark }
+            if ([IO.File]::ReadAllText($mark) -cin @(if($Marker -ne 'modules-host-layout3.ok'){'OS-MODULES-v33-layout3';'OS-MODULES-v34-layout3'};'OS-MODULES-v36-dynamic1';'OS-MODULES-v37-pnp1','OS-MODULES-v38-resources1','OS-MODULES-v38-filetypes1','OS-MODULES-v38-uifx1','OS-MODULES-v38-icons1','OS-MODULES-v38-svg1')) { Get-Item -LiteralPath $mark }
         }
     }
     $last=$complete | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
@@ -32,6 +32,7 @@ function Get-SystemArtifacts([string]$Build,[switch]$HddOnly) {
         foreach($name in Get-UiIconNames){$names+="guest\icons\$name"}
     }
     foreach ($spec in Get-ModuleSpecs) {
+        if($spec.Name -ceq 'FMTSVG.LIB' -and (Test-PreSvgBuild "$Build\guest")){continue}
         if($spec.Name -ceq 'UIFX.LIB' -and (Test-PreUiFxBuild "$Build\guest")){continue}
         # An already published pre-association build has neither artifact.
         # New builds still require both files and verify them against hashes.

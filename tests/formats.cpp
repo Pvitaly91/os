@@ -15,6 +15,7 @@
 #include "libs/format_bmp.cpp"
 #include "libs/format_png.cpp"
 #include "libs/format_jpeg.cpp"
+#include "libs/format_svg.cpp"
 namespace os::format {
 static module::Id missing{},wrongAbi{};
 static Status sampleProbe(const Source*,const uint8_t* p,uint32_t n,Info*){
@@ -28,6 +29,7 @@ static Status bindHandler(module::Id id,Handler& h){
     case module::Id::FmtBmp:ok=format_bmp_main(&h);break;
     case module::Id::FmtPng:ok=format_png_main(&h);break;
     case module::Id::FmtJpeg:ok=format_jpeg_main(&h);break;
+    case module::Id::FmtSvg:ok=format_svg_main(&h);break;
     default:
         if(id!=module::Id(900))return Status::Missing;
         ok=format_txt_main(&h);h.id=900;h.probe=sampleProbe;
@@ -69,6 +71,7 @@ int main(int argc,char** argv){
     CHECK(os::search::extensionMatches("PHOTO.JpEg",os::format::ImageExtensions));
     CHECK(os::search::extensionMatches("Lake.BmP",os::format::ImageExtensions));
     CHECK(!os::search::extensionMatches("picture.jpg.lnk",os::format::ImageExtensions));
+    CHECK(os::search::extensionMatches("Vector.SvG",os::format::ImageExtensions));
     Api old{0,sizeof(Api)},small{Abi,sizeof(Api)-1},api{Abi,sizeof(Api)};
     CHECK(!format_main(&old) && !format_main(&small) && !validApi(old));
     CHECK(format_main(&api) && validApi(api));
@@ -189,6 +192,54 @@ int main(int argc,char** argv){
             api.close(&s);
         }
     }
+    // The vector handler must be selected by content, not just the suffix.
+    const char svg[]="\xef\xbb\xbf  <?xml version='1.0'?>\n<!--sample--><svg xmlns='http://www.w3.org/2000/svg' width='120px' height='80' viewBox='0 0 120 80'>"
+        "<rect width='120' height='80' fill='#123456'/>"
+        "<rect x='10' y='10' width='30' height='30' fill='#f00'/>"
+        "<g transform='translate(60 10)'><circle cx='15' cy='15' r='12' fill='lime'/></g>"
+        "<path d='M5 60 Q20 42 35 60 T65 60' fill='none' stroke='white' stroke-width='3' stroke-linecap='round'/>"
+        "<path d='M85 65 A10 10 0 1 1 105 65 A10 10 0 1 1 85 65 Z' fill='blue'/>"
+        "</svg>";
+    auto vector=memory(svg,sizeof(svg)-1,"misleading.txt");
+    CHECK(api.open(&vector,&s)==Status::Ok && s.info.id==Svg && s.info.width==120 && s.info.height==80);
+    Image vec{};
+    CHECK(api.decodeImage(&s,&heap,&vec)==Status::Ok && vec.width==120 && vec.height==80 && liveBlocks==1);
+    CHECK(vec.pixels[0]==0x123456 && vec.pixels[20*120+20]==0xff0000 && vec.pixels[25*120+75]==0x00ff00);
+    CHECK(vec.pixels[65*120+95]==0x0000ff);
+    discard(heap,vec);CHECK(!liveBlocks);
+    CHECK((s.info.capabilities&DecodeAtSize)!=0);
+    vec.width=240;vec.height=160;
+    CHECK(api.decodeImage(&s,&heap,&vec)==Status::Ok&&vec.width==240&&vec.height==160&&vec.pixels[40*240+40]==0xff0000);
+    discard(heap,vec);CHECK(!liveBlocks);
+    vec.width=240;CHECK(api.decodeImage(&s,&heap,&vec)==Status::Invalid&&!vec.pixels&&!vec.width);
+    Preview tiny{pixels.data(),uint32_t(pixels.size()*4),60,60};
+    CHECK(api.decodePreview(&s,&heap,&tiny)==Status::Ok && tiny.width==60 && tiny.height==40 && tiny.peakBytes<PreviewBudget && !liveBlocks);
+    CHECK(pixels[10*60+10]==0xff0000 && pixels[12*60+37]==0x00ff00);
+    for(failOn=1;failOn<=3;++failOn){calls=0;CHECK(api.decodeImage(&s,&heap,&vec)==Status::NoMemory && !vec.pixels && !liveBlocks);}
+    failOn=0;api.close(&s);
+    const char icons[]="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill-rule='evenodd' d='M2 2 H22 V22 H2 Z M6 6 H18 V18 H6 Z'/></svg>";
+    vector=memory(icons,sizeof(icons)-1,"icon.svg");
+    CHECK(api.open(&vector,&s)==Status::Ok&&api.decodeImage(&s,&heap,&vec)==Status::Ok);
+    CHECK(vec.pixels[3*24+3]==0 && vec.pixels[12*24+12]==0xffffff);
+    CHECK(api.decodePreview(&s,&heap,&preview)==Status::Ok&&preview.width==240&&preview.height==240);
+    discard(heap,vec);api.close(&s);
+    const char unsafe[]="<svg viewBox='0 0 24 24'><image href='https://example.invalid/a.png'/></svg>";
+    vector=memory(unsafe,sizeof(unsafe)-1,"bad.svg");
+    CHECK(api.open(&vector,&s)==Status::Ok&&api.decodeImage(&s,&heap,&vec)==Status::Unsupported&&!vec.pixels&&!liveBlocks);
+    api.close(&s);
+    const char broken[]="<svg viewBox='0 0 24 24'><path d='M0 0 L24";
+    vector=memory(broken,sizeof(broken)-1,"bad.svg");
+    CHECK(api.open(&vector,&s)==Status::Ok&&api.decodeImage(&s,&heap,&vec)==Status::Corrupt&&!vec.pixels&&!liveBlocks);
+    api.close(&s);
+    const char huge[]="<svg width='4096' height='4096'/>";
+    vector=memory(huge,sizeof(huge)-1,"huge.svg");
+    CHECK(api.probe(&vector,&info)==Status::Limit);
+    missing=os::module::Id::FmtSvg;
+    vector=memory(icons,sizeof(icons)-1,"icon.svg");
+    CHECK(api.probe(&vector,&info)==Status::Missing);
+    vector=memory("ordinary XML",12,"a.txt");
+    CHECK(api.probe(&vector,&info)==Status::Ok && info.id==Utf8);
+    missing={};
     const char textData[]=u8"\ufeffПривіт, світе!\r\n";
     auto src=memory(textData,sizeof(textData)-1,"note.TXT");
     CHECK(api.open(&src,&s)==Status::Ok && s.info.id==Utf8 && api.validateText(&src)==Status::Ok);

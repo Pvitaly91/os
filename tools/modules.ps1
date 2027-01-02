@@ -18,7 +18,7 @@ function Get-ModuleSpecs {
         $entry=if ($role -eq 'Driver') { 'driver_main' } elseif ($role -eq 'Panel') { 'panel_main' } elseif ($role -eq 'Library') { "$($stem)_main" } else { 'app_main' }
         $source=if ($role -eq 'Driver') { "platform/x86/drivers/$stem.c" } elseif ($role -eq 'Library') { "src/libs/$stem.c" } else { "src/apps/$stem.cpp" }
         if ($name -ceq 'SYSTEM.LIB') { $source='src/libs/system_lib.cpp'; $stem='system_lib'; $entry='system_main' }
-        if ($name -ceq 'FORMAT.LIB' -or $name -cmatch '^FMT(TXT|BMP|PNG|JPEG)\.LIB$') {
+        if ($name -ceq 'FORMAT.LIB' -or $name -cmatch '^FMT(TXT|BMP|PNG|JPEG|SVG)\.LIB$') {
             if ($name -cne 'FORMAT.LIB') { $stem='format_'+$stem.Substring(3) }
             $source="src/libs/$stem.cpp"
             $entry="$($stem)_main"
@@ -144,4 +144,14 @@ function Get-UiIconNames {
         $seen[$name]=$true
         $name
     }
+}
+
+# Older immutable builds predate the SVG image handler.
+function Test-PreSvgBuild([string]$Guest) {
+    $manifest=Join-Path (Split-Path -Parent $Guest) 'artifacts.sha256'
+    $version=Join-Path $Guest 'version.txt'
+    return (Test-Path -LiteralPath $manifest -PathType Leaf) -and (Test-Path -LiteralPath $version -PathType Leaf) -and
+        !(Select-String -LiteralPath $version -SimpleMatch 'Image format: SVG 1.0' -Quiet) -and
+        !(Select-String -LiteralPath $manifest -SimpleMatch '  guest\FMTSVG.LIB' -Quiet) -and
+        !(Test-Path -LiteralPath (Join-Path $Guest 'FMTSVG.LIB'))
 }

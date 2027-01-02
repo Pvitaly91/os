@@ -44,7 +44,7 @@ void moduleTests() {
     {
         using namespace associations;
         associations::Catalog c;Path p;
-        REQUIRE(c.parse(Defaults) && c.count==32);
+        REQUIRE(c.parse(Defaults) && c.count==33);
         REQUIRE(c.lookup(Defaults,"a.JpG",p) && file_open::same(p.text(),"D:\\Apps\\Photo.app"));
         REQUIRE(c.lookup(Defaults,"readme",p) && file_open::same(p.text(),Editor));
         REQUIRE(!c.lookup(Defaults,"test.app",p) && !c.lookup(Defaults,"test.bin",p));
@@ -211,7 +211,7 @@ void moduleTests() {
         const char* names[]={"","DRIVERS","LIBS","APPS","SYSTEM","TOOLS","APPS\\SETTINGS","LIBS\\FILETYPES"};
         REQUIRE(std::string(spec.path)==std::string("C:\\OS\\")+names[unsigned(folder)]+"\\"+spec.name);
     }
-    REQUIRE(folders[1]==8 && folders[2]==7 && folders[3]==4 && folders[4]==12 && folders[5]==7 && folders[6]==9 && folders[7]==5);
+    REQUIRE(folders[1]==8 && folders[2]==7 && folders[3]==4 && folders[4]==12 && folders[5]==7 && folders[6]==9 && folders[7]==6);
     REQUIRE(m::location(Id::UiFx)==m::Folder::LIBS && !m::formatLibrary(Id::UiFx));
     {
         using namespace os::user;
@@ -640,7 +640,7 @@ Code load(Files&,Id id) {
     case Id::Gui: return nullptr; // user library is not loaded as a resident module
     case Id::ClipboardLib: return nullptr;
     case Id::SystemLib: return nullptr;
-    case Id::Format: case Id::FmtTxt: case Id::FmtBmp: case Id::FmtPng: case Id::FmtJpeg:
+    case Id::Format: case Id::FmtTxt: case Id::FmtBmp: case Id::FmtPng: case Id::FmtJpeg: case Id::FmtSvg:
     case Id::UiFx: case Id::Preview: return nullptr;
     case Id::Home: return reinterpret_cast<Code>(desktop_main);
     case Id::Manager: return reinterpret_cast<Code>(manager_main);

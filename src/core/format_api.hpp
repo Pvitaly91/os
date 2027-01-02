@@ -12,8 +12,8 @@ constexpr uint32_t MaxWidth=320, MaxHeight=240, MaxFile=16u*1024*1024;
 constexpr uint32_t PreviewBudget=4u*1024*1024;
 enum class Status:uint32_t {Ok,Unknown,Unsupported,Corrupt,Limit,NoMemory,Stale,Cancelled,Io,Missing,Incompatible,Invalid};
 enum class Kind:uint32_t {None,Text,Image};
-enum : uint32_t {Utf8=1,Bmp=2,Png=3,Jpeg=4};
-enum : uint32_t {Metadata=1,ReadText=2,DecodePreview=4,DecodeImage=8};
+enum : uint32_t {Utf8=1,Bmp=2,Png=3,Jpeg=4,Svg=5};
+enum : uint32_t {Metadata=1,ReadText=2,DecodePreview=4,DecodeImage=8,DecodeAtSize=16};
 struct Source {
     uint64_t bytes;
     void* context;
@@ -45,7 +45,9 @@ struct Info {
 static_assert(sizeof(Info)==56,"shared format metadata layout");
 struct Heap {void* (*allocate)(uint32_t);int (*release)(void*);};
 // Full decode transfers ownership of pixels to the caller until discard().
-// XRGB8888, stride and capacity in pixels. Input Image must start empty.
+// XRGB8888, stride and capacity in pixels. Input pixels must be null.
+// With DecodeAtSize, nonzero width AND height request a vector raster size;
+// zero width and height request native dimensions. Other handlers ignore dimensions.
 struct Image {uint32_t width,height;uint32_t* pixels;uint32_t stride,capacity;};
 inline void discard(const Heap& heap,Image& image){
     if(image.pixels)heap.release(image.pixels);

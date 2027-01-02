@@ -145,13 +145,13 @@ function Check-Memory([string]$name,[string]$seen,[int]$ramMiB) {
     Record-Result "PASS memory $name / $ramMiB MiB / managed=$total KiB / peak=$peak KiB / all blocks released"
 }
 function Check-Libraries([string]$name,[string]$seen) {
-    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0;5=0;6=0;7=0;8=0;9=0;10=0;11=0}; $opened=@{}
+    $active=@{}; $loaded=@{}; $peak=@{0=0;1=0;2=0;3=0;4=0;5=0;6=0;7=0;8=0;9=0;10=0;11=0;12=0}; $opened=@{}
     foreach($event in ($seen -split '\r?\n')) {
         if($event -match '^LIB MAP pid=(\d+) slot=(\d+) code=(\d+) data=(\d+) ro=(\d+) rw=(\d+) users=(\d+)$') {
             $tid=[long]$Matches[1]; $slot=[int]$Matches[2];$code=[long]$Matches[3];$data=[long]$Matches[4]
             $ro=[long]$Matches[5];$rw=[long]$Matches[6];$users=[int]$Matches[7]
             $key="$slot/$tid"
-            if($slot -notin 0,1,2,3,4,5,6,7,8,9,10,11 -or $active.ContainsKey($key) -or
+            if($slot -notin 0,1,2,3,4,5,6,7,8,9,10,11,12 -or $active.ContainsKey($key) -or
                $code -lt 1MB -or ($rw -and $data -lt 1MB) -or $code%4096 -or $data%4096 -or $ro%4096 -or $rw%4096 -or
                !$ro -or (!$rw -and ($slot -lt 5 -or $data)) -or ($rw -and $data -ge $code -and $data -lt $code+$ro)) {throw "Bad library map / $event"}
             if($loaded.ContainsKey($slot)) {
@@ -189,7 +189,7 @@ function Check-Libraries([string]$name,[string]$seen) {
     if($name -eq 'windows' -and ($peak[0] -lt 3 -or $peak[1] -lt 3 -or $peak[2] -lt 3 -or $peak[3] -lt 3)){throw 'No simultaneous shared document libraries'}
     if($name -eq 'libraries' -and ($peak[0] -lt 2 -or $peak[1] -lt 2 -or $peak[2] -lt 2 -or $peak[3] -lt 2)){throw 'No shared library probe'}
     if($name -eq 'clipboard-library' -and $peak[4] -lt 2){throw 'No simultaneous Clipboard library users'}
-    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|UIFX|CLIPBRD|SYSTEM|(?:FILETYPES\\)?(?:FORMAT|FMTTXT|FMTBMP|FMTPNG|FMTJPEG))\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
+    if($seen -match '(?m)^LOAD C:\\OS\\LIBS\\(?:GDI|GUI|UIFX|CLIPBRD|SYSTEM|(?:FILETYPES\\)?(?:FORMAT|FMTTXT|FMTBMP|FMTPNG|FMTJPEG|FMTSVG))\.LIB\r?$'){throw 'User-only library loaded in Ring 0'}
     foreach($m in [regex]::Matches($seen,'(?m)^TASK START id=(\d+) (?:SHELL|WINDOW)\.APP\r?$')) {
         $tid=$m.Groups[1].Value
         if(!$opened.ContainsKey("2/$tid")){throw "Graphics client $tid did not load GDI"}
@@ -1104,6 +1104,7 @@ if($preClipboard -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard'){throw 'Selected 
 if($preClipboardLib -and $env:OS_QEMU_STOCK_GROUP -eq 'clipboard-library'){throw 'Selected image predates clipboard library support'}
 foreach ($f in (@('kernel.bin','version.txt','diskboot.bin') + @((Get-ModuleSpecs).Name))) {
     if($preClipboard -and $f -ceq 'CLIPBRD.APP'){continue}
+    if($f -ceq 'FMTSVG.LIB' -and (Test-PreSvgBuild $guest)){continue}
     if($f -ceq 'UIFX.LIB' -and (Test-PreUiFxBuild $guest)){continue}
     if($f -ceq 'SYSTEM.LIB' -and (Test-PreSystemLibBuild $guest)){continue}
     if($preClipboardLib -and $f -ceq 'CLIPBRD.LIB'){continue}
